@@ -1,0 +1,462 @@
+// MeshCTests — автономный прогон тестов C-ядра (без XCTest: в CLT его нет).
+// Запуск: swift run MeshCTests  (exit 0 = все тесты пройдены)
+
+import Foundation
+import MeshC
+import MeshtasticProto
+import SwiftProtobuf
+
+// ---- Мини-харнес ----
+
+var failures: [String] = []
+var checksRun = 0
+
+func check(_ condition: Bool, _ message: String, line: Int = #line) {
+    checksRun += 1
+    if !condition {
+        failures.append("строка \(line): \(message)")
+    }
+}
+
+func expectEqual<T: Equatable>(_ a: T, _ b: T, _ label: String, line: Int = #line) {
+    checksRun += 1
+    if a != b {
+        failures.append("строка \(line): \(label): получено \(a), ожидалось \(b)")
+    }
+}
+
+func runTest(_ name: String, _ body: () throws -> Void) {
+    do {
+        try body()
+        print("  ✓ \(name)")
+    } catch {
+        failures.append("\(name): исключение \(error)")
+        print("  ✗ \(name): \(error)")
+    }
+}
+
+/// Детерминированный генератор для fuzz-тестов
+struct SplitMix64: RandomNumberGenerator {
+    var state: UInt64
+    init(seed: UInt64) { state = seed }
+    mutating func next() -> UInt64 {
+        state &+= 0x9E3779B97F4A7C15
+        var z = state
+        z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+        return z ^ (z >> 31)
+    }
+}
+
+/// Читает C-строку из события через аксессор (C-массивы в Swift — кортежи)
+func evtString(_ cap: Int, _ body: (UnsafeMutablePointer<CChar>) -> Int) -> String {
+    var buf = [Int8](repeating: 0, count: cap)
+    let n = buf.withUnsafeMutableBufferPointer { body($0.baseAddress!) }
+    return n > 0 ? String(cString: buf) : ""
+}
+
+// ---- Varint: golden vectors (ассемблерная реализация) ----
+
+func testVarintGoldenVectors() {
+    let vectors: [(UInt64, [UInt8])] = [
+        (0, [0x00]),
+        (1, [0x01]),
+        (127, [0x7F]),
+        (128, [0x80, 0x01]),
+        (300, [0xAC, 0x02]),
+        (16_383, [0xFF, 0x7F]),
+        (16_384, [0x80, 0x80, 0x01]),
+        (268_435_455, [0xFF, 0xFF, 0xFF, 0x7F]),       // 2^28-1 → 28 бит → 4 байта
+        (268_435_456, [0x80, 0x80, 0x80, 0x80, 0x01]), // 2^28 → 29 бит → 5 байт
+        (UInt64.max, [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]),
+    ]
+    for (value, expected) in vectors {
+        var out = [UInt8](repeating: 0, count: 12)
+        let n = out.withUnsafeMutableBufferPointer {
+            meshc_varint_encode(value, $0.baseAddress!)
+        }
+        expectEqual(Int(n), expected.count, "asm encode length for \(value)")
+        expectEqual(Array(out.prefix(Int(n))), expected, "asm encode for \(value)")
+
+        var decoded: UInt64 = 0
+        let dn = out.withUnsafeBufferPointer {
+            meshc_varint_decode($0.baseAddress!, Int(n), &decoded)
+        }
+        expectEqual(Int(dn), expected.count, "asm decode length for \(value)")
+        expectEqual(decoded, value, "asm roundtrip for \(value)")
+    }
+}
+
+// ---- Varint: fuzz ассемблер vs C-референс ----
+
+func testVarintAsmMatchesReference() {
+    var rng = SplitMix64(seed: 0xC0FFEE)
+    var outA = [UInt8](repeating: 0, count: 12)
+    var outB = [UInt8](repeating: 0, count: 12)
+
+    for i in 0..<200_000 {
+        // Первые 70 итераций — степени двойки и границы, остальные — случайные
+        let value: UInt64 = i < 70
+            ? (i < 64 ? (1 << UInt64(i)) : (UInt64.max - UInt64(i - 63)))
+            : rng.next()
+
+        outA = [UInt8](repeating: 0xAB, count: 12)
+        outB = [UInt8](repeating: 0xCD, count: 12)
+        let nA = outA.withUnsafeMutableBufferPointer {
+            meshc_varint_encode(value, $0.baseAddress!)
+        }
+        let nB = outB.withUnsafeMutableBufferPointer {
+            meshc_varint_encode_ref(value, $0.baseAddress!)
+        }
+        expectEqual(nA, nB, "encode length mismatch for \(value)")
+        expectEqual(Array(outA.prefix(Int(nA))), Array(outB.prefix(Int(nB))),
+                    "encode bytes mismatch for \(value)")
+
+        var decA: UInt64 = 0
+        var decB: UInt64 = 0
+        let dA = outA.withUnsafeBufferPointer {
+            meshc_varint_decode($0.baseAddress!, Int(nA), &decA)
+        }
+        let dB = outB.withUnsafeBufferPointer {
+            meshc_varint_decode_ref($0.baseAddress!, Int(nB), &decB)
+        }
+        expectEqual(dA, nA, "asm decode length for \(value)")
+        expectEqual(dB, nB, "ref decode length for \(value)")
+        expectEqual(decA, value, "asm decode value for \(value)")
+        expectEqual(decB, value, "ref decode value for \(value)")
+    }
+}
+
+// ---- Varint: ошибки декодирования ----
+
+func testVarintDecodeErrors() {
+    var out: UInt64 = 0x1234
+
+    let empty: [UInt8] = []
+    let n0 = empty.withUnsafeBufferPointer {
+        meshc_varint_decode($0.baseAddress, 0, &out)
+    }
+    expectEqual(n0, 0, "empty input")
+
+    let bad10 = [UInt8](repeating: 0x80, count: 10)
+    let n1 = bad10.withUnsafeBufferPointer {
+        meshc_varint_decode($0.baseAddress!, 10, &out)
+    }
+    expectEqual(n1, 0, "10 bytes with continuation")
+
+    let bad11 = [UInt8](repeating: 0x80, count: 11)
+    let n2 = bad11.withUnsafeBufferPointer {
+        meshc_varint_decode($0.baseAddress!, 11, &out)
+    }
+    expectEqual(n2, 0, "11 bytes")
+
+    let ok10: [UInt8] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]
+    var v: UInt64 = 0
+    let n3 = ok10.withUnsafeBufferPointer {
+        meshc_varint_decode($0.baseAddress!, 10, &v)
+    }
+    expectEqual(n3, 10, "valid 10 bytes length")
+    expectEqual(v, UInt64.max, "valid 10 bytes value")
+}
+
+// ---- Кросс-валидация кодирования: MeshC → SwiftProtobuf ----
+
+func testWantConfigIdCrossValidation() throws {
+    var buf = [UInt8](repeating: 0, count: 64)
+    let n = buf.withUnsafeMutableBufferPointer {
+        meshc_enc_want_config_id($0.baseAddress!, $0.count, 0xDEADBEEF)
+    }
+    check(n > 0, "want_config_id encoded")
+
+    let toRadio = try ToRadio(serializedBytes: Array(buf.prefix(Int(n))))
+    guard case .some(.wantConfigID(let id))? = toRadio.payloadVariant else {
+        failures.append("want_config_id: ожидали want_config_id")
+        return
+    }
+    expectEqual(id, UInt32(0xDEADBEEF), "want_config_id value")
+}
+
+func testTextMessageCrossValidation() throws {
+    let text = "Привет, mesh! 🌿 Test 123"
+    let packetID: UInt32 = 42
+    let dest: UInt32 = 0x12345678
+    let textBytes = Array(text.utf8)
+    var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+
+    let n = textBytes.withUnsafeBufferPointer { bytes -> Int in
+        var msg = MeshcTextMessage()
+        msg.packet_id = packetID
+        msg.to = dest
+        msg.channel = 1
+        msg.text = bytes.baseAddress
+        msg.text_len = bytes.count
+        msg.want_ack = true
+        msg.hop_limit = 3
+        return buf.withUnsafeMutableBufferPointer {
+            Int(meshc_enc_text_message($0.baseAddress!, $0.count, &msg))
+        }
+    }
+    check(n > 0, "text message encoded")
+
+    // MeshC-байты разбираются SwiftProtobuf-ом
+    let toRadio = try ToRadio(serializedBytes: Array(buf.prefix(Int(n))))
+    guard case .some(.packet(let pkt))? = toRadio.payloadVariant else {
+        failures.append("text: ожидали packet")
+        return
+    }
+    expectEqual(pkt.id, packetID, "pkt.id")
+    expectEqual(pkt.to, dest, "pkt.to")
+    expectEqual(pkt.channel, UInt32(1), "pkt.channel")
+    check(pkt.wantAck, "pkt.want_ack")
+    expectEqual(pkt.hopLimit, UInt32(3), "pkt.hop_limit")
+    expectEqual(pkt.decoded.portnum, PortNum.textMessageApp, "pkt.portnum")
+    expectEqual(String(data: pkt.decoded.payload, encoding: .utf8), text, "pkt payload text")
+
+    // Обратное направление: Swift-байты разбираются MeshC-ем
+    var fr = FromRadio()
+    fr.payloadVariant = .packet(pkt)
+    let swiftBytes = [UInt8](try fr.serializedData())
+    var evt = MeshcFromRadioEvent()
+    let ok = swiftBytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, swiftBytes.count, &evt)
+    }
+    check(ok, "MeshC decode of Swift bytes")
+    expectEqual(evt.pkt_id, packetID, "evt.pkt_id")
+    expectEqual(evt.pkt_to, dest, "evt.pkt_to")
+    expectEqual(evt.pkt_channel, UInt32(1), "evt.pkt_channel")
+    expectEqual(evt.pkt_portnum, UInt32(MESHC_PORT_TEXT_MESSAGE), "evt.pkt_portnum")
+    let payload = Data(bytes: evt.pkt_payload!, count: evt.pkt_payload_len)
+    expectEqual(String(data: payload, encoding: .utf8), text, "evt payload text")
+}
+
+func testBroadcastTextMessageCrossValidation() throws {
+    let textBytes = Array("group".utf8)
+    var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+    let n = textBytes.withUnsafeBufferPointer { bytes -> Int in
+        var msg = MeshcTextMessage()
+        msg.packet_id = 7
+        msg.to = MESHC_BROADCAST_ADDR
+        msg.channel = 0
+        msg.text = bytes.baseAddress
+        msg.text_len = bytes.count
+        msg.want_ack = false
+        msg.hop_limit = 3
+        return buf.withUnsafeMutableBufferPointer {
+            Int(meshc_enc_text_message($0.baseAddress!, $0.count, &msg))
+        }
+    }
+    check(n > 0, "broadcast encoded")
+    let toRadio = try ToRadio(serializedBytes: Array(buf.prefix(Int(n))))
+    guard case .some(.packet(let pkt))? = toRadio.payloadVariant else {
+        failures.append("broadcast: ожидали packet")
+        return
+    }
+    expectEqual(pkt.to, MESHC_BROADCAST_ADDR, "broadcast to")
+    check(!pkt.wantAck, "broadcast no ack")
+    expectEqual(pkt.channel, UInt32(0), "broadcast channel")
+}
+
+func testAdminSetChannelCrossValidation() throws {
+    let name = "LongFast"
+    let psk = Data((0..<32).map { UInt8($0 * 7 + 1) })
+    let nameBytes = Array(name.utf8)
+    var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+
+    let n = nameBytes.withUnsafeBufferPointer { nameBuf -> Int in
+        psk.withUnsafeBytes { pskBytes -> Int in
+            var ch = MeshcAdminChannel()
+            ch.packet_id = 99
+            ch.index = 2
+            ch.name = nameBuf.baseAddress
+            ch.name_len = nameBuf.count
+            ch.psk = pskBytes.bindMemory(to: UInt8.self).baseAddress
+            ch.psk_len = pskBytes.count
+            ch.role = 2
+            return buf.withUnsafeMutableBufferPointer {
+                Int(meshc_enc_admin_set_channel($0.baseAddress!, $0.count, 3148439428, &ch))
+            }
+        }
+    }
+    check(n > 0, "admin set_channel encoded")
+
+    let toRadio = try ToRadio(serializedBytes: Array(buf.prefix(Int(n))))
+    guard case .some(.packet(let pkt))? = toRadio.payloadVariant else {
+        failures.append("admin: ожидали packet")
+        return
+    }
+    expectEqual(pkt.id, UInt32(99), "admin pkt.id")
+    expectEqual(pkt.to, UInt32(3148439428), "admin pkt.to")
+    expectEqual(pkt.decoded.portnum, PortNum.adminApp, "admin portnum")
+    check(pkt.decoded.wantResponse, "admin wantResponse")
+
+    let admin = try AdminMessage(serializedBytes: pkt.decoded.payload)
+    guard case .some(.setChannel(let channel))? = admin.payloadVariant else {
+        failures.append("admin: ожидали set_channel")
+        return
+    }
+    expectEqual(channel.index, Int32(2), "channel.index")
+    expectEqual(channel.role, Channel.Role.secondary, "channel.role")
+    expectEqual(channel.settings.name, name, "channel.name")
+    expectEqual(channel.settings.psk, psk, "channel.psk")
+}
+
+// ---- Кросс-валидация декодирования: SwiftProtobuf → MeshC ----
+
+func testDecodeMyInfoNodeInfoChannelConfig() throws {
+    var myInfo = MyNodeInfo()
+    myInfo.myNodeNum = 3148439428
+    myInfo.rebootCount = 7
+    myInfo.nodedbCount = 42
+    var frMy = FromRadio()
+    frMy.payloadVariant = .myInfo(myInfo)
+
+    var user = User()
+    user.id = "!a1b2c3d4"
+    user.longName = "hbb_5f84"
+    user.shortName = "HB"
+    var nodeInfo = NodeInfo()
+    nodeInfo.num = 463725936
+    nodeInfo.user = user
+    nodeInfo.channel = 1
+    nodeInfo.lastHeard = 1234567
+    var frNode = FromRadio()
+    frNode.payloadVariant = .nodeInfo(nodeInfo)
+
+    var settings = ChannelSettings()
+    settings.name = "LongFast"
+    settings.psk = Data([1, 2, 3, 4])
+    var channel = Channel()
+    channel.index = 1
+    channel.settings = settings
+    channel.role = .secondary
+    var frChannel = FromRadio()
+    frChannel.payloadVariant = .channel(channel)
+
+    var frComplete = FromRadio()
+    frComplete.payloadVariant = .configCompleteID(0xFEEDFACE)
+
+    var btConfig = Config.BluetoothConfig()
+    btConfig.mode = .randomPin
+    var config = Config()
+    config.payloadVariant = .bluetooth(btConfig)
+    var frConfig = FromRadio()
+    frConfig.payloadVariant = .config(config)
+
+    var metadata = DeviceMetadata()
+    metadata.firmwareVersion = "2.7.19.a13d0a4"
+    var frMeta = FromRadio()
+    frMeta.payloadVariant = .metadata(metadata)
+
+    func decode(_ fr: FromRadio) throws -> MeshcFromRadioEvent {
+        let bytes = [UInt8](try fr.serializedData())
+        var evt = MeshcFromRadioEvent()
+        let ok = bytes.withUnsafeBufferPointer {
+            meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+        }
+        check(ok, "decode \(fr.payloadVariant != nil)")
+        return evt
+    }
+
+    var evt = try decode(frMy)
+    expectEqual(evt.my_node_num, UInt32(3148439428), "my_node_num")
+    expectEqual(evt.reboot_count, UInt32(7), "reboot_count")
+    expectEqual(evt.nodedb_count, UInt32(42), "nodedb_count")
+
+    evt = try decode(frNode)
+    expectEqual(evt.node_num, UInt32(463725936), "node_num")
+    expectEqual(evt.node_channel, UInt32(1), "node_channel")
+    expectEqual(evt.last_heard, UInt32(1234567), "last_heard")
+    expectEqual(evtString(64) { meshc_evt_long_name(&evt, $0, 64) }, "hbb_5f84", "long_name")
+    expectEqual(evtString(16) { meshc_evt_short_name(&evt, $0, 16) }, "HB", "short_name")
+    expectEqual(evtString(40) { meshc_evt_user_id(&evt, $0, 40) }, "!a1b2c3d4", "user_id")
+
+    evt = try decode(frChannel)
+    expectEqual(evt.ch_index, Int32(1), "ch_index")
+    expectEqual(evt.ch_role, Int32(2), "ch_role")
+    expectEqual(evtString(48) { meshc_evt_channel_name(&evt, $0, 48) }, "LongFast", "ch_name")
+    var pskBuf = [UInt8](repeating: 0, count: 32)
+    let pn = pskBuf.withUnsafeMutableBufferPointer { meshc_evt_psk(&evt, $0.baseAddress!, 32) }
+    expectEqual(pn, 4, "psk length")
+    expectEqual(Array(pskBuf.prefix(4)), [UInt8(1), 2, 3, 4], "psk bytes")
+
+    evt = try decode(frComplete)
+    expectEqual(evt.config_complete_id, UInt32(0xFEEDFACE), "config_complete_id")
+
+    evt = try decode(frConfig)
+    expectEqual(evt.bluetooth_mode, Int32(0), "bluetooth_mode (randomPin=0)")
+
+    evt = try decode(frMeta)
+    expectEqual(evtString(32) { meshc_evt_firmware_version(&evt, $0, 32) },
+                "2.7.19.a13d0a4", "firmware_version")
+}
+
+func testDecodeRoutingError() throws {
+    var routing = Routing()
+    routing.variant = .errorReason(.noChannel)
+    var data = DataMessage()
+    data.portnum = .routingApp
+    data.requestID = 555
+    data.payload = try routing.serializedData()
+    var pkt = MeshPacket()
+    pkt.id = 777
+    pkt.from = 463725936
+    pkt.to = 3148439428
+    pkt.decoded = data
+    var fr = FromRadio()
+    fr.payloadVariant = .packet(pkt)
+    let bytes = [UInt8](try fr.serializedData())
+
+    var evt = MeshcFromRadioEvent()
+    let ok = bytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+    }
+    check(ok, "routing decode")
+    expectEqual(evt.pkt_id, UInt32(777), "routing pkt.id")
+    expectEqual(evt.pkt_from, UInt32(463725936), "routing pkt.from")
+    expectEqual(evt.pkt_request_id, UInt32(555), "routing request_id")
+    expectEqual(evt.pkt_portnum, UInt32(MESHC_PORT_ROUTING), "routing portnum")
+    expectEqual(evt.routing_error, Int32(6), "routing error (NO_CHANNEL=6)")
+}
+
+func testDecodeUnknownFieldsAreSkipped() throws {
+    var myInfo = MyNodeInfo()
+    myInfo.myNodeNum = 111
+    var fr = FromRadio()
+    fr.payloadVariant = .myInfo(myInfo)
+    var bytes = [UInt8](try fr.serializedData())
+    // Дописываем незнакомое поле: field 99, varint, value 5
+    // tag = (99 << 3) | 0 = 792 → varint(792) = [0x98, 0x06]
+    bytes.append(contentsOf: [0x98, 0x06, 0x05])
+
+    var evt = MeshcFromRadioEvent()
+    let ok = bytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+    }
+    check(ok, "unknown-field decode")
+    expectEqual(evt.my_node_num, UInt32(111), "my_node_num after unknown field")
+}
+
+// ---- main ----
+
+print("MeshCTests: прогон C-ядра протокола")
+runTest("varint golden vectors (asm)") { try testVarintGoldenVectors() }
+runTest("varint fuzz asm vs C-ref (200k)") { try testVarintAsmMatchesReference() }
+runTest("varint decode errors") { try testVarintDecodeErrors() }
+runTest("encode: want_config_id → SwiftProtobuf") { try testWantConfigIdCrossValidation() }
+runTest("encode/decode: text message ↔ SwiftProtobuf") { try testTextMessageCrossValidation() }
+runTest("encode: broadcast text") { try testBroadcastTextMessageCrossValidation() }
+runTest("encode: admin set_channel → SwiftProtobuf") { try testAdminSetChannelCrossValidation() }
+runTest("decode: my_info/node_info/channel/config/metadata") { try testDecodeMyInfoNodeInfoChannelConfig() }
+runTest("decode: routing error") { try testDecodeRoutingError() }
+runTest("decode: unknown fields skipped") { try testDecodeUnknownFieldsAreSkipped() }
+
+print("")
+print("Проверок выполнено: \(checksRun)")
+if failures.isEmpty {
+    print("ВСЕ ТЕСТЫ ПРОЙДЕНЫ ✓")
+    exit(0)
+} else {
+    print("ПРОВАЛЕНО: \(failures.count)")
+    for f in failures { print("  ✗ \(f)") }
+    exit(1)
+}

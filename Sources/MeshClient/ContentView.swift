@@ -1,0 +1,406 @@
+import SwiftUI
+import MeshClientCore
+
+struct ContentView: View {
+    @EnvironmentObject var session: MeshSession
+
+    var body: some View {
+        // Фиксированный двухпанельный макет: список слева всегда виден и не
+        // меняется при выборе; данные о ноде/чаты — только в правой панели
+        HSplitView {
+            SidebarView()
+                .frame(minWidth: 250, idealWidth: 290, maxWidth: 420, maxHeight: .infinity)
+
+            NavigationStack {
+                switch session.selection {
+                case .node(let nodeNum):
+                    ChatView(nodeNum: nodeNum)
+                        .id(nodeNum)
+                case .channel(let channelIndex):
+                    GroupChatView(channelIndex: channelIndex)
+                        .id(channelIndex)
+                case .device:
+                    DeviceView()
+                case .none:
+                    DetailPlaceholder()
+                }
+            }
+            .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(minWidth: 760, minHeight: 480)
+        .navigationTitle("MeshClient")
+    }
+}
+
+// MARK: - Sidebar
+
+struct SidebarView: View {
+    @EnvironmentObject var session: MeshSession
+    @AppStorage("sidebarChannelsExpanded") private var channelsExpanded = true
+    @AppStorage("sidebarNodesExpanded") private var nodesExpanded = true
+    @State private var showChannelCreator = false
+
+    var body: some View {
+        List(selection: $session.selection) {
+            Section("Устройство") {
+                DeviceSection()
+                    .tag(ChatSelection.device)
+            }
+
+            Section(isExpanded: $channelsExpanded) {
+                if visibleChannels.isEmpty {
+                    Text(session.state == .connected || session.state == .connecting
+                         ? "Каналы появятся после загрузки конфигурации"
+                         : "Нет подключения к рации")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                } else {
+                    ForEach(visibleChannels, id: \.index) { info in
+                        ChannelRow(info: info,
+                                   lastMessage: session.channelMessages[info.index]?.last)
+                            .tag(ChatSelection.channel(info.index))
+                    }
+                }
+                Button {
+                    showChannelCreator = true
+                } label: {
+                    Label("Новый канал", systemImage: "plus.circle")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+                .disabled(session.state != .connected)
+            } header: {
+                Text("Каналы (\(visibleChannels.count))")
+            }
+
+            Section(isExpanded: $nodesExpanded) {
+                if visibleNodes.isEmpty {
+                    Text(configStatusText)
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                } else {
+                    ForEach(visibleNodes, id: \.num) { node in
+                        ConversationRow(nodeNum: node.num,
+                                        node: node,
+                                        lastMessage: session.conversations[node.num]?.last)
+                            .tag(ChatSelection.node(node.num))
+                    }
+                }
+            } header: {
+                Text("Узлы (\(visibleNodes.count))")
+            }
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom) {
+            StatusFooter()
+        }
+        .sheet(isPresented: $showChannelCreator) {
+            ChannelEditorView(mode: .create)
+                .environmentObject(session)
+        }
+    }
+
+    private var configStatusText: String {
+        if session.state != .connected && session.state != .connecting {
+            return "Нет подключения к рации. Нажмите «Найти рацию»."
+        }
+        if session.configReady {
+            return "Пока нет узлов. Они появятся, когда рация услышит другие ноды в mesh-сети."
+        }
+        return session.configPacketsReceived > 0
+            ? "Загружаю базу узлов… (\(session.configPacketsReceived) пакетов)"
+            : "Загружаю базу узлов…"
+    }
+
+    /// Все узлы mesh-сети, кроме нас самих — по клику открывается (или создаётся) чат
+    private var visibleNodes: [MeshNode] {
+        var result = session.nodes
+        // Чаты с узлами, чей node_info ещё не пришёл, не должны пропадать из списка
+        for (num, messages) in session.conversations where result[num] == nil && num != session.myNodeNum {
+            result[num] = MeshNode(num: num,
+                                   longName: "",
+                                   shortName: "",
+                                   userID: String(format: "!%08x", num),
+                                   lastHeard: messages.last?.date)
+        }
+        result.removeValue(forKey: session.myNodeNum)
+        return result.values.sorted {
+            $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+        }
+    }
+
+    /// Каналы из конфигурации (без отключённых) + каналы, в которых уже есть история
+    private var visibleChannels: [ChannelInfo] {
+        var result = session.channels
+        for (index, messages) in session.channelMessages where result[index] == nil {
+            result[index] = ChannelInfo(index: index, name: "Канал \(index)", uplinkEnabled: false, roleRaw: 2)
+        }
+        return result.values
+            .filter { !$0.isDisabled }
+            .sorted { $0.index < $1.index }
+    }
+}
+
+struct ChannelRow: View {
+    @EnvironmentObject var session: MeshSession
+    let info: ChannelInfo
+    let lastMessage: ChatMessage?
+
+    private var isSelected: Bool {
+        if case .channel(let index)? = session.selection { return index == info.index }
+        return false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Image(systemName: "person.3.fill")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(info.name)
+                    .font(.body)
+                    .fontWeight(isSelected ? .semibold : .regular)
+                    .lineLimit(1)
+                if info.isPrimary {
+                    Text("primary")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 4)
+                        .background(Capsule().fill(Color.secondary.opacity(0.15)))
+                }
+                Spacer()
+                if let lastMessage {
+                    Text(lastMessage.date, style: .time)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            if let lastMessage {
+                Text((lastMessage.isIncoming ? "" : "Вы: ") + lastMessage.text)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
+                HStack(spacing: 4) {
+                    Text("Групповой чат канала")
+                    Text("·")
+                    Text(info.keyKindText)
+                        .foregroundStyle(info.pskSize == 1 ? Color.orange : Color.secondary)
+                }
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.vertical, 2)
+        .padding(.horizontal, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+        )
+    }
+}
+
+struct DeviceSection: View {
+    @EnvironmentObject var session: MeshSession
+
+    private var isSelected: Bool {
+        if case .device? = session.selection { return true }
+        return false
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            switch session.state {
+            case .connected, .connecting:
+                HStack {
+                    Circle()
+                        .fill(session.configReady ? Color.green : Color.orange)
+                        .frame(width: 8, height: 8)
+                    Text(session.connectedDeviceName ?? "Meshtastic")
+                        .font(.headline)
+                        .fontWeight(isSelected ? .semibold : .regular)
+                    Image(systemName: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Spacer()
+                    Button("Отключить") { session.disconnect() }
+                        .buttonStyle(.bordered)
+                }
+                if let mode = session.pairingModeText {
+                    HStack(spacing: 6) {
+                        Image(systemName: session.pairingIsOpen ? "lock.open" : "lock.fill")
+                        Text("Спаривание: \(mode)")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(session.pairingIsOpen ? .orange : .secondary)
+                }
+                if let fw = session.firmwareVersion {
+                    Text("Прошивка: \(fw)")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            case .scanning:
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Text("Сканирую…")
+                    Spacer()
+                    Button("Стоп") { session.stopScanning() }
+                        .buttonStyle(.bordered)
+                }
+            default:
+                Button {
+                    session.scan()
+                } label: {
+                    Label("Найти рацию", systemImage: "magnifyingglass")
+                }
+                .buttonStyle(.borderedProminent)
+            }
+
+            if !session.devices.isEmpty && session.state != .connected {
+                ForEach(session.devices) { device in
+                    DeviceRow(device: device)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+        .padding(.horizontal, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+        )
+    }
+}
+
+struct DeviceRow: View {
+    @EnvironmentObject var session: MeshSession
+    let device: DiscoveredDevice
+
+    var body: some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(device.name)
+                    .font(.body)
+                Text("RSSI \(device.rssi) dBm")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Подключить") {
+                session.connect(device)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+struct ConversationRow: View {
+    @EnvironmentObject var session: MeshSession
+    let nodeNum: UInt32
+    let node: MeshNode?
+    let lastMessage: ChatMessage?
+
+    private var isSelected: Bool {
+        if case .node(let num)? = session.selection { return num == nodeNum }
+        return false
+    }
+
+    private var title: String {
+        node?.displayName ?? String(format: "!%08x", nodeNum)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text(title)
+                    .font(.body)
+                    .fontWeight(isSelected ? .semibold : .regular)
+                    .lineLimit(1)
+                Spacer()
+                if let lastMessage {
+                    Text(lastMessage.date, style: .time)
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            if let lastMessage {
+                Text((lastMessage.isIncoming ? "" : "Вы: ") + lastMessage.text)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
+                Text("Нет сообщений")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.vertical, 2)
+        .padding(.horizontal, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+        )
+    }
+}
+
+struct StatusFooter: View {
+    @EnvironmentObject var session: MeshSession
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
+                Text(session.statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                if session.myNodeNum != 0 {
+                    Text(String(format: "!%08x", session.myNodeNum))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            if let error = session.lastError {
+                Text(error)
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(.bar)
+    }
+
+    private var statusColor: Color {
+        switch session.state {
+        case .connected: return session.configReady ? .green : .orange
+        case .connecting, .scanning: return .orange
+        case .disconnected: return .red
+        default: return .gray
+        }
+    }
+}
+
+struct DetailPlaceholder: View {
+    @EnvironmentObject var session: MeshSession
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "antenna.radiowaves.left.and.right")
+                .font(.system(size: 44))
+                .foregroundStyle(.tertiary)
+            Text("MeshClient")
+                .font(.title2.bold())
+            Text("Найдите и подключитесь к рации Meshtastic по Bluetooth, затем выберите узел в списке чатов.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 380)
+        }
+    }
+}

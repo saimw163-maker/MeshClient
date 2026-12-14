@@ -1,0 +1,42 @@
+import Foundation
+
+/// Файловая диагностика: пишет в Application Support/MeshClient/diagnostics.log.
+/// Надёжнее NSLog/unified log (который на этой системе сообщения приложения не показывает).
+enum Diagnostics {
+    static let url: URL = {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        let dir = base.appendingPathComponent("MeshClient", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("diagnostics.log")
+    }()
+
+    private static let formatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let maxSize: UInt64 = 2 * 1024 * 1024
+
+    static func log(_ message: String) {
+        NSLog("MeshClient: %@", message)
+        let line = "[\(formatter.string(from: Date()))] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        DispatchQueue.global(qos: .utility).async {
+            // Ротация: если файл большой — начинаем заново
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? UInt64, size > maxSize {
+                try? FileManager.default.removeItem(at: url)
+            }
+            if FileManager.default.fileExists(atPath: url.path),
+               let fh = try? FileHandle(forWritingTo: url) {
+                defer { try? fh.close() }
+                _ = try? fh.seekToEnd()
+                try? fh.write(contentsOf: data)
+            } else {
+                try? data.write(to: url)
+            }
+        }
+    }
+}

@@ -1,0 +1,115 @@
+# MeshClient
+
+Нативный мессенджер для macOS, подключающийся к LoRa-рации **Meshtastic** по Bluetooth.
+Swift / SwiftUI / CoreBluetooth, протокол Meshtastic 2.x (protobuf `ToRadio`/`FromRadio`).
+
+## Возможности (MVP)
+
+- Поиск раций по BLE (сервис Meshtastic API) и подключение
+- Запрос и кэш базы узлов mesh-сети (`want_config_id` → `node_info`)
+- Персональные чаты с узлами: входящий текст, отправка с ACK-статусами
+  (⏳ отправлено → ✓ доставлено / ⚠ ошибка маршрутизации)
+- Групповые чаты каналов: отправка broadcast-пакетом всем участникам канала,
+  входящие маршрутизируются по каналу, имена отправителей в пузырях
+- История чатов в JSON (`~/Library/Application Support/MeshClient/chats.json`)
+- Авто-reconnect при обрыве связи
+- Отображение режима спаривания Bluetooth рации (`config.bluetooth.mode`:
+  Random PIN / Fixed PIN / No PIN — с предупреждением об открытом API)
+  и версии прошивки (`DeviceMetadata`)
+- **Настройки устройства** (клик по устройству → шестерёнка в тулбаре):
+  - имя узла (long/short) — `AdminMessage{set_owner}`;
+  - Bluetooth: режим спаривания + фиксированный PIN — `set_config{bluetooth}`;
+  - LoRa: регион, modem preset, hop limit — `set_config{lora}`.
+  Секции `set_config` заменяются целиком, поэтому приложение отправляет
+  полную изменённую копию текущей секции (copy-modify-send); смена
+  региона/preset может перезагрузить рацию — срабатывает авто-reconnect
+- Редактирование каналов (имя, PSK base64/hex, роль; создание secondary)
+- Обработка ошибок BLE с классификацией pairing-проблем (код 133, отказ
+  шифрования/аутентификации) с подсказкой «удалите устройство из настроек
+  Bluetooth и подключитесь заново»
+- Шифрование каналов выполняет прошивка: приложение передаёт
+  `decoded.payload` открытым текстом, рация шифрует под PSK канала
+  и расшифровывает входящие — локальная криптография не нужна
+
+## Сборка
+
+```bash
+./Scripts/make_app.sh   # swift build + упаковка в build/MeshClient.app + ad-hoc подпись
+open build/MeshClient.app
+```
+
+Требования: Swift 6.x toolchain (CLT или Xcode), macOS 14+.
+
+Если активны только Command Line Tools, скрипт автоматически подключает
+плагин SwiftUI-макросов из `/Applications/Xcode.app/.../MacOSX.platform/.../plugins`
+(иначе `@State`/`@StateObject` не компилируются). Альтернатива — принять лицензию
+Xcode (`sudo xcodebuild -license accept`) и переключить `xcode-select` на Xcode.
+
+`.app`-бандл нужен, чтобы macOS показала запрос разрешения на Bluetooth (TCC).
+
+## Структура
+
+```
+Sources/
+  MeshC/                 # C-ядро протокола + ARM64 asm varint (гибрид)
+    include/               mesh_proto.h, mesh_codec.h
+    src/                   mesh_proto.c, mesh_codec.c, mesh_varint_asm.s
+  MeshtasticProto/     # сгенерированный protobuf (meshtastic/protobufs)
+  MeshClientCore/
+    MeshtasticBLE.swift  # BLE-транспорт: скан, коннект, GATT, цикл чтения FromRadio
+    MeshSession.swift    # протокольная сессия: конфиг, узлы, каналы, чаты, ACK
+    Models.swift         # MeshNode, ChatMessage, MessageStatus, ChannelInfo
+    ChatStore.swift      # персистентность истории (JSON)
+  MeshClient/           # SwiftUI: sidebar (устройства/чаты), чат, статус
+Tests/
+  MeshCTests/          # автономный прогон тестов MeshC (swift run MeshCTests)
+Scripts/make_app.sh     # сборка .app-бандла
+third_party/meshtastic-protobufs/  # proto-источники (клонируется отдельно)
+tools/                          # protoc + swift-protobuf (инструменты генерации)
+```
+
+## Тесты C-ядра
+
+```bash
+swift run MeshCTests   # golden vectors + fuzz asm-vs-ref + кросс-валидация SwiftProtobuf
+```
+
+Кодирование исходящих пакетов в `MeshSession` уже идёт через C-ядро (`MeshC`);
+декодирование FromRadio пока выполняет SwiftProtobuf (интеграция MeshC-декодера —
+следующий инкремент, кодек написан и покрыт тестами).
+
+## Протокол (кратко)
+
+GATT-сервис `6ba1b218-15a8-461f-9fa8-5dcae273eafd`:
+
+| Характеристика | UUID | Направление |
+|---|---|---|
+| ToRadio   | `f75c76d2-129e-4dad-a1dd-7866124401e7` | write (withResponse), чанками ≤ MTU-3 |
+| FromRadio | `2c55e69e-4993-11ed-b878-0242ac120002` (новая прошивка) / `8ba2bcc2-…` (legacy) | read-цикл до пустого ответа |
+| FromNum   | `ed9da18c-a800-4f66-a670-aa7547e34453` | notify — сигнал «есть пакеты» |
+
+Поток после подключения: `ToRadio{want_config_id}` → `FromRadio{my_info, node_info*, channel*, config_complete_id}`.
+Входящие mesh-пакеты приходят как `FromRadio.packet` с заполненным `decoded`
+(прошивка расшифровывает). Text: `PortNum.TEXT_MESSAGE_APP`, payload — UTF-8.
+ACK/NAK: `PortNum.ROUTING_APP`, `decoded.request_id` = id исходного пакета,
+ошибка — в `Routing.error_reason` (payload).
+
+## Регенерация protobuf
+
+```bash
+cd third_party/meshtastic-protobufs
+../../tools/protoc/bin/protoc \
+  --plugin=protoc-gen-swift=../../tools/swift-protobuf/.build/release/protoc-gen-swift \
+  --swift_opt=Visibility=Public \
+  --swift_out=../../Sources/MeshtasticProto/Generated \
+  -I. meshtastic/*.proto nanopb.proto
+```
+
+## Планы (не в MVP)
+
+- Редактирование остальных секций конфигурации (position, power, security)
+
+- Позиции узлов на карте, статус батареи, SNR
+- PKC-шифрование (admin/secure-каналы, curve25519 + AES)
+- Menu-bar режим и нативные уведомления о новых сообщениях
+- Маршрутизация: traceroute, статистика hop'ов

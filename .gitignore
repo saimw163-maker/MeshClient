@@ -1,0 +1,9 @@
+.build/
+build/
+DerivedData/
+.DS_Store
+tools/swift-protobuf/.build/
+tools/swift-protobuf/.swiftpm-cache/
+tools/swift-protobuf/.clang-cache/
+tools/protoc/
+tools/protoc.zip

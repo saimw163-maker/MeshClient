@@ -1,0 +1,51 @@
+// swift-tools-version:6.2
+import PackageDescription
+
+let package = Package(
+    name: "MeshClient",
+    platforms: [
+        .macOS(.v14)
+    ],
+    dependencies: [
+        // Локальный клон apple/swift-protobuf (сборка без сети)
+        .package(path: "tools/swift-protobuf")
+    ],
+    targets: [
+        // Сгенерированный код protobuf Meshtastic (third_party/meshtastic-protobufs)
+        .target(
+            name: "MeshtasticProto",
+            dependencies: [
+                .product(name: "SwiftProtobuf", package: "swift-protobuf")
+            ],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        // BLE-транспорт + протокольная сессия + модель данных
+        .target(
+            name: "MeshClientCore",
+            dependencies: ["MeshtasticProto", "MeshC"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        // C-ядро протокола Meshtastic + ARM64 asm varint ("машинный" остров)
+        .target(
+            name: "MeshC",
+            path: "Sources/MeshC",
+            publicHeadersPath: "include"
+        ),
+        .executableTarget(
+            name: "MeshCTests",
+            dependencies: [
+                "MeshC",
+                "MeshtasticProto",
+                .product(name: "SwiftProtobuf", package: "swift-protobuf"),
+            ],
+            path: "Tests/MeshCTests",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        // SwiftUI-приложение
+        .executableTarget(
+            name: "MeshClient",
+            dependencies: ["MeshClientCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+    ]
+)

@@ -1,0 +1,182 @@
+import Foundation
+
+/// Узел mesh-сети
+public struct MeshNode: Identifiable, Hashable {
+    public let num: UInt32
+    public var longName: String
+    public var shortName: String
+    public var userID: String
+    public var lastHeard: Date?
+    /// Канал узла из NodeInfo.channel (0 = неизвестен)
+    public var channel: UInt32
+    // Детали из NodeInfo (заполняются по мере поступления)
+    public var latitude: Double?
+    public var longitude: Double?
+    public var altitude: Int32?
+    public var snr: Float?
+    public var hopsAway: UInt32?
+    public var batteryLevel: UInt32?
+    public var voltage: Float?
+    public var channelUtilization: Float?
+    public var airUtilTx: Float?
+    public var hwModelText: String?
+    public var roleText: String?
+    public var viaMqtt = false
+
+    public init(num: UInt32, longName: String, shortName: String, userID: String,
+                lastHeard: Date?, channel: UInt32 = 0) {
+        self.num = num
+        self.longName = longName
+        self.shortName = shortName
+        self.userID = userID
+        self.lastHeard = lastHeard
+        self.channel = channel
+    }
+
+    public var id: UInt32 { num }
+
+    /// Короткий человекочитаемый ID вида !a1b2c3d4
+    public var nodeIDString: String {
+        String(format: "!%08x", num)
+    }
+
+    public var displayName: String {
+        longName.isEmpty ? nodeIDString : longName
+    }
+
+    /// Текст уровня батареи по правилам Meshtastic (101 = USB, 1001 = неизвестно)
+    public var batteryText: String? {
+        guard let batteryLevel else { return nil }
+        switch batteryLevel {
+        case 101: return "Питание USB"
+        case 1001: return "Неизвестно"
+        case 0...100: return "\(batteryLevel)%"
+        default: return String(batteryLevel)
+        }
+    }
+}
+
+/// Статус исходящего сообщения
+public enum MessageStatus: String, Codable {
+    case sending   // отправлено в рацию, ждём ACK
+    case delivered // получены ACK/подтверждение маршрутизации
+    case failed    // NAK / ошибка маршрутизации
+}
+
+/// Сообщение чата с узлом
+public struct ChatMessage: Identifiable, Hashable, Codable {
+    /// id пакета meshtastic (для корреляции ACK)
+    public var packetID: UInt32
+    /// node-отправителя (наш узел — myNodeNum)
+    public var fromNode: UInt32
+    public var text: String
+    public var date: Date
+    public var isIncoming: Bool
+    public var status: MessageStatus
+    public var channelIndex: Int32
+
+    public var id: String {
+        "\(fromNode)-\(packetID)-\(date.timeIntervalSince1970)"
+    }
+}
+
+/// Информация о канале (из Channel settings)
+public struct ChannelInfo: Hashable {
+    public let index: Int32
+    public let name: String
+    public let uplinkEnabled: Bool
+    /// Role как сырой код: 0=disabled, 1=primary, 2=secondary
+    public let roleRaw: Int32
+    /// Размер PSK: 0 — без шифрования, 1 — дефолтный ключ Meshtastic, >1 — свой ключ
+    public let pskSize: Int
+    /// Полный PSK канала (для редактирования)
+    public let psk: Data
+
+    public var isDisabled: Bool { roleRaw == 0 }
+    public var isPrimary: Bool { roleRaw == 1 }
+    public var keyKindText: String {
+        if pskSize == 0 { return "без шифрования" }
+        if pskSize == 1 { return "дефолтный ключ" }
+        return "свой ключ"
+    }
+
+    public init(index: Int32, name: String, uplinkEnabled: Bool, roleRaw: Int32,
+                pskSize: Int = 0, psk: Data = Data()) {
+        self.index = index
+        self.name = name
+        self.uplinkEnabled = uplinkEnabled
+        self.roleRaw = roleRaw
+        self.pskSize = pskSize
+        self.psk = psk
+    }
+}
+
+/// Роль канала в редакторе (зеркалит Channel.Role)
+public enum ChannelRole: Int32, CaseIterable, Identifiable {
+    case disabled = 0
+    case primary = 1
+    case secondary = 2
+
+    public var id: Int32 { rawValue }
+
+    public var label: String {
+        switch self {
+        case .disabled: return "Отключён"
+        case .primary: return "Primary"
+        case .secondary: return "Secondary"
+        }
+    }
+}
+
+/// Выбор в sidebar: личный чат с узлом или групповой чат канала
+public enum ChatSelection: Hashable {
+    case node(UInt32)
+    case channel(Int32)
+    case device
+}
+
+/// Информация о подключённой рации (для панели «Устройство»)
+public struct DeviceInfo {
+    public var name: String
+    public var nodeNum: UInt32?
+    public var firmwareVersion: String?
+    public var firmwareEdition: String?
+    public var pairingModeText: String?
+    public var pairingIsOpen: Bool
+    public var rebootCount: UInt32?
+    public var nodedbCount: UInt32?
+    public var deviceID: String?
+    public var connectedAt: Date?
+
+    public init(name: String = "", nodeNum: UInt32? = nil, firmwareVersion: String? = nil,
+                firmwareEdition: String? = nil, pairingModeText: String? = nil,
+                pairingIsOpen: Bool = false, rebootCount: UInt32? = nil,
+                nodedbCount: UInt32? = nil, deviceID: String? = nil, connectedAt: Date? = nil) {
+        self.name = name
+        self.nodeNum = nodeNum
+        self.firmwareVersion = firmwareVersion
+        self.firmwareEdition = firmwareEdition
+        self.pairingModeText = pairingModeText
+        self.pairingIsOpen = pairingIsOpen
+        self.rebootCount = rebootCount
+        self.nodedbCount = nodedbCount
+        self.deviceID = deviceID
+        self.connectedAt = connectedAt
+    }
+}
+
+/// Ошибка маршрутизации из Routing.Error
+func routingErrorText(_ raw: Int) -> String {
+    switch raw {
+    case 1: return "нет маршрута"
+    case 2: return "получен NAK"
+    case 3: return "таймаут"
+    case 4: return "нет интерфейса"
+    case 5: return "исчерпан лимит ретрансляций"
+    case 6: return "канал отключён"
+    case 7: return "пакет слишком большой"
+    case 8: return "нет ответа"
+    case 9: return "лимит duty cycle"
+    default: return "ошибка \(raw)"
+    }
+}

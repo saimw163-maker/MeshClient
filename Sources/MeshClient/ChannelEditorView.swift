@@ -1,0 +1,142 @@
+import SwiftUI
+import MeshClientCore
+
+/// Режим открытия редактора канала
+enum ChannelEditorMode: Equatable {
+    case edit(ChannelInfo)
+    case create
+}
+
+/// Редактор канала: имя, PSK (base64/hex), роль.
+/// Сохранение — AdminMessage{set_channel} на локальную рацию.
+struct ChannelEditorView: View {
+    @EnvironmentObject var session: MeshSession
+    @Environment(\.dismiss) private var dismiss
+    let mode: ChannelEditorMode
+
+    @State private var name = ""
+    @State private var pskText = ""
+    @State private var role: ChannelRole = .secondary
+    @State private var errorMsg: String?
+    @State private var warningMsg: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.headline)
+
+            Form {
+                TextField("Имя канала", text: $name)
+                TextField("PSK (base64 или hex)", text: $pskText)
+                    .font(.body.monospaced())
+
+                Picker("Роль", selection: $role) {
+                    ForEach(ChannelRole.allCases) { r in
+                        Text(r.label).tag(r)
+                    }
+                }
+                .disabled(mode == .create)
+
+                if let warningMsg {
+                    Text(warningMsg)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                if let errorMsg {
+                    Text(errorMsg)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+
+                Text(hintText)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Отмена") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Сохранить") { save() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 420, minHeight: 300)
+        .onAppear(perform: prefill)
+    }
+
+    private var title: String {
+        switch mode {
+        case .edit(let info): return "Канал \(info.index): \(info.name)"
+        case .create: return "Новый канал"
+        }
+    }
+
+    private var hintText: String {
+        switch mode {
+        case .edit(let info):
+            return "Ключ: \(info.keyKindText). PSK можно скопировать из приложения Meshtastic с другого устройства сети — он должен совпадать у всех участников канала."
+        case .create:
+            return "Новый канал будет secondary на первом свободном индексе. Укажите тот же PSK, что у канала вашей сети (например, LongFast), чтобы сообщения доходили до других нод."
+        }
+    }
+
+    private func prefill() {
+        if case .edit(let info) = mode {
+            name = info.name.hasPrefix("channel ") ? "" : info.name
+            if !info.psk.isEmpty {
+                pskText = info.psk.base64EncodedString()
+            }
+            role = ChannelRole(rawValue: info.roleRaw) ?? .secondary
+        }
+    }
+
+    private func save() {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return }
+
+        let pskInput = pskText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var psk = Data()
+        if !pskInput.isEmpty {
+            if let decoded = Data(base64Encoded: pskInput) {
+                psk = decoded
+            } else if let decoded = Self.dataFromHex(pskInput) {
+                psk = decoded
+            } else {
+                errorMsg = "Не удалось декодировать PSK — ожидается base64 или hex"
+                return
+            }
+            if psk.count != 16 && psk.count != 32 && psk.count != 1 {
+                warningMsg = "Нестандартный размер ключа (\(psk.count) байт) — сохранено, но проверьте ключ"
+            }
+        }
+
+        switch mode {
+        case .edit(let info):
+            session.setChannel(index: info.index, name: trimmedName, psk: psk, role: role)
+        case .create:
+            session.createChannel(name: trimmedName, psk: psk)
+        }
+        dismiss()
+    }
+
+    /// Hex-строка → Data (с необязательным префиксом 0x)
+    private static func dataFromHex(_ string: String) -> Data? {
+        var hex = string.hasPrefix("0x") || string.hasPrefix("0X") ? String(string.dropFirst(2)) : string
+        if hex.hasPrefix(" ") { hex = String(hex.drop(while: { $0 == " " })) }
+        guard hex.count % 2 == 0, !hex.isEmpty else { return nil }
+        var data = Data()
+        var idx = hex.startIndex
+        while idx < hex.endIndex {
+            let next = hex.index(idx, offsetBy: 2)
+            guard let byte = UInt8(hex[idx..<next], radix: 16) else { return nil }
+            data.append(byte)
+            idx = next
+        }
+        return data
+    }
+}
