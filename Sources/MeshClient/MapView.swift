@@ -1,0 +1,154 @@
+import SwiftUI
+import MapKit
+import MeshClientCore
+
+/// Карта узлов mesh-сети: позиции из NodeInfo.position.
+/// Клик по аннотации открывает личный чат узла.
+struct MapView: View {
+    @EnvironmentObject var session: MeshSession
+    @State private var cameraPosition: MapCameraPosition = .automatic
+    @State private var hasCentered = false
+
+    private struct PositionedNode: Identifiable {
+        /// id включает координаты — аннотация пересоздаётся при смене позиции
+        /// (иначе SwiftUI Map может показать устаревшее положение)
+        let id: String
+        let nodeNum: UInt32
+        let name: String
+        let coordinate: CLLocationCoordinate2D
+        let isMine: Bool
+        let isSelected: Bool
+    }
+
+    private var positionedNodes: [PositionedNode] {
+        session.nodes.values.compactMap { node in
+            guard let lat = node.latitude, let lon = node.longitude else { return nil }
+            if lat == 0 && lon == 0 { return nil } // нулевая позиция = не задана
+            return PositionedNode(id: "\(node.num)-\(Int((lat * 1e5).rounded()))-\(Int((lon * 1e5).rounded()))-\(node.num == session.highlightedNodeNum ? 1 : 0)",
+                                  nodeNum: node.num,
+                                  name: node.displayName,
+                                  coordinate: CLLocationCoordinate2D(latitude: lat,
+                                                                     longitude: lon),
+                                  isMine: node.num == session.myNodeNum,
+                                  isSelected: node.num == session.highlightedNodeNum)
+        }
+    }
+
+    var body: some View {
+        Map(position: $cameraPosition) {
+            ForEach(positionedNodes) { node in
+                Annotation(node.name, coordinate: node.coordinate) {
+                    annotationView(node)
+                }
+            }
+        }
+        .mapStyle(.standard(elevation: .flat))
+        .navigationTitle("Карта")
+        .navigationSubtitle(positionedNodes.isEmpty
+                            ? "Нет узлов с позицией"
+                            : "Узлов с позицией: \(positionedNodes.count)")
+        .toolbar {
+            ToolbarItem {
+                Button {
+                    centerOnAll()
+                } label: {
+                    Label("Показать все", systemImage: "scope")
+                }
+                .help("Вписать все узлы с позициями в вид")
+                .disabled(positionedNodes.isEmpty)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if positionedNodes.isEmpty {
+                Text(session.state == .connected || session.state == .connecting
+                     ? "Узлы появятся здесь, как только рация услышит ноды с GPS-позицией"
+                     : "Подключитесь к рации — карта заполнится позициями узлов")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(10)
+                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    .padding(12)
+            }
+        }
+        .onAppear {
+            if !hasCentered {
+                hasCentered = true
+                centerOnFocus()
+            }
+        }
+        .onChange(of: session.mapFocusNodeNum) {
+            centerOnFocus()
+        }
+    }
+
+    // MARK: - Аннотации
+
+    @ViewBuilder
+    private func annotationView(_ node: PositionedNode) -> some View {
+        VStack(spacing: 2) {
+            Circle()
+                .fill(dotColor(node))
+                .frame(width: node.isSelected ? 16 : 12,
+                       height: node.isSelected ? 16 : 12)
+                .overlay(Circle().strokeBorder(Color.white, lineWidth: node.isSelected ? 2 : 1.5))
+                .shadow(radius: 1)
+                .onTapGesture {
+                    session.mapFocusNodeNum = node.nodeNum
+                    session.selection = .node(node.nodeNum)
+                }
+            Text(node.name)
+                .font(.caption2.weight(node.isSelected ? .bold : .medium))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Capsule().fill(.thinMaterial))
+        }
+    }
+
+    /// Выбранная нода — красная (отличается от соседних), своя — зелёная
+    private func dotColor(_ node: PositionedNode) -> Color {
+        if node.isSelected { return .red }
+        if node.isMine { return .green }
+        return .accentColor
+    }
+
+    // MARK: - Камера
+
+    private func centerOnFocus() {
+        guard let focus = session.mapFocusNodeNum,
+              let node = session.nodes[focus],
+              let lat = node.latitude, let lon = node.longitude else {
+            centerOnAll()
+            return
+        }
+        cameraPosition = .region(MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+            span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)))
+    }
+
+    private func centerOnAll() {
+        let nodes = positionedNodes
+        guard !nodes.isEmpty else {
+            cameraPosition = .automatic
+            return
+        }
+        if nodes.count == 1 {
+            cameraPosition = .region(MKCoordinateRegion(
+                center: nodes[0].coordinate,
+                span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)))
+            return
+        }
+        let lats = nodes.map { $0.coordinate.latitude }
+        let lons = nodes.map { $0.coordinate.longitude }
+        let minLat = lats.min() ?? 0
+        let maxLat = lats.max() ?? 0
+        let minLon = lons.min() ?? 0
+        let maxLon = lons.max() ?? 0
+        let center = CLLocationCoordinate2D(
+            latitude: (minLat + maxLat) / 2,
+            longitude: (minLon + maxLon) / 2)
+        let span = MKCoordinateSpan(
+            latitudeDelta: max((maxLat - minLat) * 1.4, 0.02),
+            longitudeDelta: max((maxLon - minLon) * 1.4, 0.02))
+        cameraPosition = .region(MKCoordinateRegion(center: center, span: span))
+    }
+}

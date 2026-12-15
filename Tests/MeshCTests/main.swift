@@ -390,6 +390,45 @@ func testDecodeMyInfoNodeInfoChannelConfig() throws {
                 "2.7.19.a13d0a4", "firmware_version")
 }
 
+func testReplyIdCrossValidation() throws {
+    let textBytes = Array("reply!".utf8)
+    var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+    let n = textBytes.withUnsafeBufferPointer { bytes -> Int in
+        var msg = MeshcTextMessage()
+        msg.packet_id = 5
+        msg.to = 1234
+        msg.channel = 0
+        msg.text = bytes.baseAddress
+        msg.text_len = bytes.count
+        msg.want_ack = true
+        msg.hop_limit = 3
+        msg.reply_id = 0xABCD1234
+        msg.has_reply_id = true
+        return buf.withUnsafeMutableBufferPointer {
+            Int(meshc_enc_text_message($0.baseAddress!, $0.count, &msg))
+        }
+    }
+    check(n > 0, "reply message encoded")
+
+    let toRadio = try ToRadio(serializedBytes: Array(buf.prefix(Int(n))))
+    guard case .some(.packet(let pkt))? = toRadio.payloadVariant else {
+        failures.append("reply: ожидали packet")
+        return
+    }
+    expectEqual(pkt.decoded.replyID, UInt32(0xABCD1234), "decoded.replyID")
+
+    // Обратное направление: Swift-байты с reply_id разбираются MeshC
+    var fr = FromRadio()
+    fr.payloadVariant = .packet(pkt)
+    let swiftBytes = [UInt8](try fr.serializedData())
+    var evt = MeshcFromRadioEvent()
+    let ok = swiftBytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, swiftBytes.count, &evt)
+    }
+    check(ok, "MeshC decode of reply bytes")
+    expectEqual(evt.pkt_id, UInt32(5), "reply pkt.id")
+}
+
 func testDecodeRoutingError() throws {
     var routing = Routing()
     routing.variant = .errorReason(.noChannel)
@@ -446,6 +485,7 @@ runTest("encode: want_config_id → SwiftProtobuf") { try testWantConfigIdCrossV
 runTest("encode/decode: text message ↔ SwiftProtobuf") { try testTextMessageCrossValidation() }
 runTest("encode: broadcast text") { try testBroadcastTextMessageCrossValidation() }
 runTest("encode: admin set_channel → SwiftProtobuf") { try testAdminSetChannelCrossValidation() }
+runTest("encode/decode: reply_id ↔ SwiftProtobuf") { try testReplyIdCrossValidation() }
 runTest("decode: my_info/node_info/channel/config/metadata") { try testDecodeMyInfoNodeInfoChannelConfig() }
 runTest("decode: routing error") { try testDecodeRoutingError() }
 runTest("decode: unknown fields skipped") { try testDecodeUnknownFieldsAreSkipped() }

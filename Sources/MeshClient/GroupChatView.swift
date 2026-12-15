@@ -9,6 +9,7 @@ struct GroupChatView: View {
     @State private var draft = ""
     @FocusState private var inputFocused: Bool
     @State private var showEditor = false
+    @State private var replyTarget: ChatMessage?
 
     private var channelInfo: ChannelInfo {
         session.channels[channelIndex] ?? ChannelInfo(index: channelIndex,
@@ -32,6 +33,11 @@ struct GroupChatView: View {
                                 message: message,
                                 senderName: message.isIncoming
                                     ? senderName(for: message.fromNode)
+                                    : nil,
+                                replyExcerpt: replyExcerpt(for: message),
+                                onReply: { replyTarget = message },
+                                hopsAway: message.isIncoming
+                                    ? session.nodes[message.fromNode]?.hopsAway
                                     : nil
                             )
                             .id(message.id)
@@ -45,6 +51,10 @@ struct GroupChatView: View {
                         proxy.scrollTo(last.id, anchor: .bottom)
                     }
                 }
+            }
+
+            if let reply = replyTarget {
+                replyBanner(reply)
             }
 
             Divider()
@@ -75,6 +85,44 @@ struct GroupChatView: View {
         return String(format: "!%08x", nodeNum)
     }
 
+    /// Цитата исходного сообщения для ответа (если исходник ещё в истории канала)
+    private func replyExcerpt(for message: ChatMessage) -> String? {
+        guard let replyID = message.replyID,
+              let original = messages.first(where: { $0.packetID == replyID }) else {
+            return nil
+        }
+        let head = String(original.text.prefix(80))
+        return original.text.count > 80 ? head + "…" : head
+    }
+
+    @ViewBuilder
+    private func replyBanner(_ reply: ChatMessage) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrowshape.turn.up.left.fill")
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Ответ • \(senderName(for: reply.fromNode))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(String(reply.text.prefix(80)))
+                    .font(.caption)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button {
+                replyTarget = nil
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Отменить ответ")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.12))
+    }
+
     private var inputBar: some View {
         HStack(spacing: 8) {
             TextField("Сообщение в канал…", text: $draft, axis: .vertical)
@@ -99,7 +147,8 @@ struct GroupChatView: View {
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        session.sendText(toChannel: channelIndex, text: text)
+        session.sendText(toChannel: channelIndex, text: text, replyToID: replyTarget?.packetID)
+        replyTarget = nil
         draft = ""
     }
 }

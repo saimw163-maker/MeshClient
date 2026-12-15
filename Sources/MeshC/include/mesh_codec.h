@@ -38,6 +38,8 @@ typedef struct {
     size_t text_len;
     bool want_ack;
     uint32_t hop_limit;
+    uint32_t reply_id;    /* id сообщения, на которое отвечает (0 = нет) */
+    bool has_reply_id;
 } MeshcTextMessage;
 
 /* ToRadio { packet: MeshPacket { decoded: Data { TEXT_MESSAGE_APP, text } } } */

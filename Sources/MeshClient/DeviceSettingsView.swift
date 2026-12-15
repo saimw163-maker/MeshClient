@@ -18,6 +18,11 @@ struct DeviceSettingsView: View {
     @State private var loraRegionRaw: Int32 = 0
     @State private var modemPresetRaw: Int32 = 0
     @State private var hopLimitValue = 3
+    // Координаты
+    @State private var latText = ""
+    @State private var lonText = ""
+    @State private var altText = ""
+    @State private var posError: String?
 
     /// Регионы LoRa (raw value из proto RegionCode)
     static let regionOptions: [(Int32, String)] = [
@@ -81,6 +86,41 @@ struct DeviceSettingsView: View {
                     .disabled(fixedPinInvalid)
             }
 
+            Section("Координаты") {
+                if let manual = session.manualPosition {
+                    Label(String(format: "Позиция зафиксирована вручную: %.5f, %.5f — карта жёстко использует эти координаты",
+                                 manual.latitude, manual.longitude),
+                          systemImage: "lock.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                }
+                TextField("Широта (напр. 53.195718)", text: $latText)
+                TextField("Долгота (напр. 50.100193)", text: $lonText)
+                TextField("Высота, м (необязательно)", text: $altText)
+                if let posError {
+                    Text(posError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                HStack {
+                    Button("Сохранить координаты") { savePosition() }
+                        .disabled(parseCoord(latText) == nil || parseCoord(lonText) == nil)
+                    Button("Сбросить фиксированную позицию") {
+                        session.removeFixedPosition()
+                        latText = ""
+                        lonText = ""
+                        altText = ""
+                    }
+                    .disabled(session.positionConfig?.fixedPosition != true
+                              && session.manualPosition == nil)
+                }
+                Text(session.positionConfig?.fixedPosition == true || session.manualPosition != nil
+                     ? "Рация распространяет фиксированную позицию в mesh-сеть. «Сбросить» снимет фиксацию на рации и снова начнёт принимать позиции по GPS/broadcast."
+                     : "Фиксированная позиция не задана (используется GPS, если он есть). После сохранения координаты жёстко фиксируются на карте: broadcast-позиции своей ноды будут игнорироваться, пока не нажмёте «Сбросить».")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("LoRa") {
                 Picker("Регион", selection: $loraRegionRaw) {
                     ForEach(DeviceSettingsView.regionOptions, id: \.0) { option in
@@ -133,10 +173,51 @@ struct DeviceSettingsView: View {
                         hopLimit: UInt32(hopLimitValue))
     }
 
+    private func parseCoord(_ text: String) -> Double? {
+        let normalized = text.trimmingCharacters(in: .whitespaces)
+            .replacingOccurrences(of: ",", with: ".")
+        guard !normalized.isEmpty, let value = Double(normalized), value.isFinite else {
+            return nil
+        }
+        return value
+    }
+
+    private func savePosition() {
+        posError = nil
+        guard let lat = parseCoord(latText), lat >= -90, lat <= 90 else {
+            posError = "Широта: число от -90 до 90 (запятая допустима как разделитель)"
+            return
+        }
+        guard let lon = parseCoord(lonText), lon >= -180, lon <= 180 else {
+            posError = "Долгота: число от -180 до 180"
+            return
+        }
+        var alt: Int32?
+        let altTrimmed = altText.trimmingCharacters(in: .whitespaces)
+        if !altTrimmed.isEmpty {
+            guard let parsed = Int32(altTrimmed) else {
+                posError = "Высота: целое число метров"
+                return
+            }
+            alt = parsed
+        }
+        session.setFixedPosition(latitude: lat, longitude: lon, altitude: alt)
+    }
+
     private func prefill() {
         if let my = session.nodes[session.myNodeNum] {
             longName = my.longName
             shortName = my.shortName
+        }
+        // Ручная фиксация приоритетнее broadcast-позиции
+        if let manual = session.manualPosition {
+            latText = String(format: "%.6f", manual.latitude)
+            lonText = String(format: "%.6f", manual.longitude)
+            altText = manual.altitude.map { String($0) } ?? ""
+        } else if let my = session.nodes[session.myNodeNum] {
+            if let lat = my.latitude { latText = String(format: "%.6f", lat) }
+            if let lon = my.longitude { lonText = String(format: "%.6f", lon) }
+            if let alt = my.altitude { altText = String(alt) }
         }
         if let bt = session.bluetoothConfig {
             btModeRaw = Int32(bt.mode.rawValue)

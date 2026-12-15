@@ -1,5 +1,6 @@
 import SwiftUI
 import MeshClientCore
+import AppKit
 
 struct ChatView: View {
     @EnvironmentObject var session: MeshSession
@@ -7,6 +8,7 @@ struct ChatView: View {
     @State private var draft = ""
     @FocusState private var inputFocused: Bool
     @State private var showNodeInfo = true
+    @State private var replyTarget: ChatMessage?
 
     private var node: MeshNode? {
         //Fallback-заглушка: панель информации показываем всегда при выборе ноды,
@@ -36,7 +38,12 @@ struct ChatView: View {
                 ScrollView {
                     LazyVStack(spacing: 8) {
                         ForEach(messages) { message in
-                            MessageBubble(message: message)
+                            MessageBubble(message: message,
+                                          replyExcerpt: replyExcerpt(for: message),
+                                          onReply: { replyTarget = message },
+                                          hopsAway: message.isIncoming
+                                              ? session.nodes[message.fromNode]?.hopsAway
+                                              : nil)
                                 .id(message.id)
                         }
                     }
@@ -48,6 +55,10 @@ struct ChatView: View {
                         proxy.scrollTo(last.id, anchor: .bottom)
                     }
                 }
+            }
+
+            if let reply = replyTarget {
+                replyBanner(reply)
             }
 
             Divider()
@@ -83,8 +94,45 @@ struct ChatView: View {
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        session.sendText(to: nodeNum, text: text)
+        session.sendText(to: nodeNum, text: text, replyToID: replyTarget?.packetID)
+        replyTarget = nil
         draft = ""
+    }
+
+    /// Цитата исходного сообщения для ответа (если исходник ещё в истории)
+    private func replyExcerpt(for message: ChatMessage) -> String? {
+        guard let replyID = message.replyID,
+              let original = messages.first(where: { $0.packetID == replyID }) else {
+            return nil
+        }
+        let head = String(original.text.prefix(80))
+        return original.text.count > 80 ? head + "…" : head
+    }
+
+    @ViewBuilder
+    private func replyBanner(_ reply: ChatMessage) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrowshape.turn.up.left.fill")
+                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Ответ").font(.caption2).foregroundStyle(.secondary)
+                Text(String(reply.text.prefix(80)))
+                    .font(.caption)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button {
+                replyTarget = nil
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Отменить ответ")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.accentColor.opacity(0.12))
     }
 }
 
@@ -94,9 +142,19 @@ struct MessageBubble: View {
     let message: ChatMessage
     /// Имя отправителя (показывается во входящих пузырях группового чата)
     var senderName: String? = nil
+    /// Цитата сообщения, на который это ответ (если исходник в истории)
+    var replyExcerpt: String? = nil
+    /// Колбэк «Ответить» (пункт контекст-меню пузыря)
+    var onReply: (() -> Void)? = nil
+    /// Хопов от отправителя (NodeInfo.hopsAway; показывается у входящих)
+    var hopsAway: UInt32? = nil
 
     private var bubbleTextColor: Color {
         message.isIncoming ? .primary : .white
+    }
+
+    private var quoteColor: Color {
+        message.isIncoming ? .secondary : .white.opacity(0.8)
     }
 
     var body: some View {
@@ -109,20 +167,14 @@ struct MessageBubble: View {
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 4)
                 }
-                Text(message.text)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14)
-                            .fill(message.isIncoming
-                                  ? Color(nsColor: .unemphasizedSelectedContentBackgroundColor)
-                                  : Color.accentColor.opacity(0.85))
-                    )
-                    .foregroundStyle(bubbleTextColor)
+                bubbleContent
 
                 HStack(spacing: 4) {
                     Text(message.date, format: .dateTime.hour().minute())
+                    if message.isIncoming, let hopsAway {
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                        Text("\(hopsAway) хоп.")
+                    }
                     if !message.isIncoming {
                         statusIcon
                     }
@@ -131,6 +183,49 @@ struct MessageBubble: View {
                 .foregroundStyle(.tertiary)
             }
             if !message.isIncoming { Spacer() }
+        }
+    }
+
+    private var bubbleContent: some View {
+        VStack(alignment: message.isIncoming ? .leading : .trailing, spacing: 4) {
+            if let replyExcerpt {
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 1.5)
+                        .fill(quoteColor.opacity(0.6))
+                        .frame(width: 3)
+                    Text(replyExcerpt)
+                        .font(.caption2)
+                        .foregroundStyle(quoteColor)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(message.isIncoming ? .leading : .trailing)
+                }
+            }
+            Text(message.text)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 14)
+                .fill(message.isIncoming
+                      ? Color(nsColor: .unemphasizedSelectedContentBackgroundColor)
+                      : Color.accentColor.opacity(0.85))
+        )
+        .foregroundStyle(bubbleTextColor)
+        .contextMenu {
+            if let onReply {
+                Button {
+                    onReply()
+                } label: {
+                    Label("Ответить", systemImage: "arrowshape.turn.up.left")
+                }
+            }
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(message.text, forType: .string)
+            } label: {
+                Label("Копировать", systemImage: "doc.on.doc")
+            }
         }
     }
 
@@ -151,6 +246,7 @@ struct MessageBubble: View {
 
 /// Панель полной информации о ноде (данные из NodeInfo)
 struct NodeInfoPanel: View {
+    @EnvironmentObject var session: MeshSession
     let node: MeshNode
 
     var body: some View {
@@ -172,7 +268,16 @@ struct NodeInfoPanel: View {
                         if let alt = node.altitude {
                             Text("выс. \(alt) м").foregroundStyle(.secondary)
                         }
-                        Link("На карте", destination: mapURL(lat: lat, lon: lon))
+                        if node.num == session.myNodeNum, session.manualPosition != nil {
+                            Label("зафиксирована вручную", systemImage: "lock.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.green)
+                        }
+                        Button("На карте") {
+                            session.mapFocusNodeNum = node.num
+                            session.selection = .map
+                        }
+                        .buttonStyle(.link)
                     }
                 }
             }
@@ -219,10 +324,5 @@ struct NodeInfoPanel: View {
             Text(title).foregroundStyle(.secondary)
             Text(value)
         }
-    }
-
-    private func mapURL(lat: Double, lon: Double) -> URL {
-        URL(string: "https://www.openstreetmap.org/?mlat=\(lat)&mlon=\(lon)#map=15/\(lat)/\(lon)")
-            ?? URL(string: "https://www.openstreetmap.org")!
     }
 }

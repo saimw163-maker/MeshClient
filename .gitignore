@@ -1,5 +1,7 @@
 .build/
 build/
+build/AppIcon.icns
+build/MeshClient.iconset/
 DerivedData/
 .DS_Store
 tools/swift-protobuf/.build/

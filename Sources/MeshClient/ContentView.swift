@@ -21,6 +21,8 @@ struct ContentView: View {
                         .id(channelIndex)
                 case .device:
                     DeviceView()
+                case .map:
+                    MapView()
                 case .none:
                     DetailPlaceholder()
                 }
@@ -29,6 +31,17 @@ struct ContentView: View {
         }
         .frame(minWidth: 760, minHeight: 480)
         .navigationTitle("MeshClient")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    session.selection = .map
+                } label: {
+                    Label("Карта", systemImage: "map")
+                }
+                .help("Карта узлов mesh-сети (позиции из NodeInfo)")
+                .disabled(session.state != .connected && session.state != .connecting)
+            }
+        }
     }
 }
 
@@ -302,8 +315,9 @@ struct ConversationRow: View {
     let lastMessage: ChatMessage?
 
     private var isSelected: Bool {
-        if case .node(let num)? = session.selection { return num == nodeNum }
-        return false
+        // Выделение живёт отдельно от выбора правой панели:
+        // сохраняется и когда открыта карта
+        session.highlightedNodeNum == nodeNum
     }
 
     private var title: String {

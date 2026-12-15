@@ -74,6 +74,8 @@ public struct ChatMessage: Identifiable, Hashable, Codable {
     public var isIncoming: Bool
     public var status: MessageStatus
     public var channelIndex: Int32
+    /// id пакета сообщения, на которое это ответ (Data.reply_id; nil — обычный)
+    public var replyID: UInt32? = nil
 
     public var id: String {
         "\(fromNode)-\(packetID)-\(date.timeIntervalSince1970)"
@@ -111,6 +113,21 @@ public struct ChannelInfo: Hashable {
     }
 }
 
+/// Вручную заданная позиция своей ноды.
+/// Пока не сброшена (removeFixedPosition), имеет жёсткий приоритет:
+/// входящие nodeinfo/POSITION_APP не переопределяют её на карте.
+public struct ManualPosition: Hashable {
+    public var latitude: Double
+    public var longitude: Double
+    public var altitude: Int32?
+
+    public init(latitude: Double, longitude: Double, altitude: Int32? = nil) {
+        self.latitude = latitude
+        self.longitude = longitude
+        self.altitude = altitude
+    }
+}
+
 /// Роль канала в редакторе (зеркалит Channel.Role)
 public enum ChannelRole: Int32, CaseIterable, Identifiable {
     case disabled = 0
@@ -133,6 +150,7 @@ public enum ChatSelection: Hashable {
     case node(UInt32)
     case channel(Int32)
     case device
+    case map
 }
 
 /// Информация о подключённой рации (для панели «Устройство»)

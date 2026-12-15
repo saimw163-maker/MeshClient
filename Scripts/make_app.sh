@@ -22,6 +22,14 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/MeshClient"
 
+# Иконка приложения (генерируется при первой сборке)
+if [ ! -f build/AppIcon.icns ]; then
+    echo "==> генерация иконки"
+    swift Scripts/make_icon.swift build/MeshClient.iconset >/dev/null
+    iconutil -c icns build/MeshClient.iconset -o build/AppIcon.icns
+fi
+cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -31,6 +39,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>CFBundleDisplayName</key>       <string>MeshClient</string>
     <key>CFBundleIdentifier</key>        <string>local.meshclient.MeshClient</string>
     <key>CFBundleExecutable</key>        <string>MeshClient</string>
+    <key>CFBundleIconFile</key>          <string>AppIcon</string>
     <key>CFBundlePackageType</key>       <string>APPL</string>
     <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>CFBundleVersion</key>           <string>1</string>

@@ -42,9 +42,17 @@ public final class MeshSession: ObservableObject {
     @Published public var firmwareVersion: String?
     /// Сводная информация о подключённой рации (для панели «Устройство»)
     @Published public var deviceInfo = DeviceInfo()
+    /// Узел, на который нужно отцентрировать карту (nil — вписать все узлы)
+    @Published public var mapFocusNodeNum: UInt32?
+    /// Вручную заданная позиция своей ноды: жёсткий приоритет на карте,
+    /// пока не сброшена через removeFixedPosition()
+    @Published public var manualPosition: ManualPosition?
+    /// Нода, подсвеченная в sidebar: выделение сохраняется при открытии карты
+    @Published public var highlightedNodeNum: UInt32?
     /// Текущие секции конфигурации рации (заполняются из дампа config)
     @Published public var bluetoothConfig: Config.BluetoothConfig?
     @Published public var loraConfig: Config.LoRaConfig?
+    @Published public var positionConfig: Config.PositionConfig?
     /// Счётчик принятых пакетов во время дампа конфигурации (для прогресса)
     @Published public var configPacketsReceived = 0
 
@@ -68,11 +76,30 @@ public final class MeshSession: ObservableObject {
     private var adminRequests: [UInt32: String] = [:]
     private var reconnectTask: Task<Void, Never>?
     private var lastConnectedDevice: DiscoveredDevice?
+    private var cancellables = Set<AnyCancellable>()
 
     public init() {
         let archive = store.load()
         conversations = archive.direct
         channelMessages = archive.channels
+
+        // Выделение в sidebar отдельно от правой панели:
+        // .node → подсветить ноду; .map → сохранить подсветку ноды;
+        // .channel/.device → снять подсветку
+        $selection
+            .removeDuplicates()
+            .sink { [weak self] newValue in
+                guard let self else { return }
+                switch newValue {
+                case .node(let num):
+                    self.highlightedNodeNum = num
+                case .map:
+                    break // карта открыта — выделение ноды сохраняем
+                default:
+                    self.highlightedNodeNum = nil
+                }
+            }
+            .store(in: &cancellables)
 
         ble.onStateChanged = { [weak self] newState in
             Task { @MainActor in self?.handleStateChange(newState) }
@@ -136,8 +163,9 @@ public final class MeshSession: ObservableObject {
         deviceInfo.connectedAt = nil
     }
 
-    /// Отправить текстовое сообщение узлу
-    public func sendText(to nodeNum: UInt32, text: String) {
+    /// Отправить личное сообщение; `replyToID` — id пакета сообщения,
+    /// на который это ответ (Data.reply_id)
+    public func sendText(to nodeNum: UInt32, text: String, replyToID: UInt32? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, state == .connected else {
             Diagnostics.log("sendText(to=\(nodeNum)) dropped: empty=\(trimmed.isEmpty), state=\(state.rawValue)")
@@ -145,7 +173,7 @@ public final class MeshSession: ObservableObject {
         }
         let channel = sendChannelFor(nodeNum: nodeNum)
         let packetID = UInt32.random(in: 1...UInt32.max)
-        Diagnostics.log("sendText(to=\(nodeNum), канал \(channel), \(trimmed.count) chars) [MeshC]")
+        Diagnostics.log("sendText(to=\(nodeNum), канал \(channel), \(trimmed.count) chars, reply=\(replyToID.map(String.init) ?? "nil")) [MeshC]")
 
         // Кодирование через MeshC (C-ядро + asm varint)
         let textBytes = Array(trimmed.utf8)
@@ -159,6 +187,8 @@ public final class MeshSession: ObservableObject {
             msg.text_len = bytes.count
             msg.want_ack = true
             msg.hop_limit = 3
+            msg.reply_id = replyToID ?? 0
+            msg.has_reply_id = replyToID != nil
             return buf.withUnsafeMutableBufferPointer {
                 Int(meshc_enc_text_message($0.baseAddress!, $0.count, &msg))
             }
@@ -175,7 +205,8 @@ public final class MeshSession: ObservableObject {
                                   date: Date(),
                                   isIncoming: false,
                                   status: .sending,
-                                  channelIndex: Int32(channel)),
+                                  channelIndex: Int32(channel),
+                                  replyID: replyToID),
                       to: nodeNum)
     }
 
@@ -352,15 +383,64 @@ public final class MeshSession: ObservableObject {
         sendAdminMessage(admin, description: "set_config lora region=\(region) preset=\(modemPreset) hop=\(hopLimit)")
     }
 
-    /// Отправить сообщение в групповой чат канала (broadcast всем участникам канала)
-    public func sendText(toChannel channelIndex: Int32, text: String) {
+    /// Фиксированные координаты рации: AdminMessage{set_fixed_position}.
+    /// Прошивка включает fixed_position и распространяет новую позицию в mesh-сеть.
+    public func setFixedPosition(latitude: Double, longitude: Double, altitude: Int32?) {
+        guard latitude >= -90, latitude <= 90,
+              longitude >= -180, longitude <= 180 else {
+            lastError = "Координаты вне диапазона (широта ±90, долгота ±180)"
+            return
+        }
+        var position = Position()
+        position.latitudeI = Int32((latitude * 1e7).rounded())
+        position.longitudeI = Int32((longitude * 1e7).rounded())
+        if let altitude {
+            position.altitude = altitude
+        }
+        position.time = UInt32(Date().timeIntervalSince1970)
+
+        var admin = AdminMessage()
+        admin.payloadVariant = .setFixedPosition(position)
+
+        // Жёсткая фиксация: пока пользователь не сбросит позицию,
+        // входящие broadcast-координаты своей ноды её не переопределяют
+        manualPosition = ManualPosition(latitude: latitude, longitude: longitude, altitude: altitude)
+
+        // Оптимистично обновляем свою ноду — карта отреагирует сразу
+        if myNodeNum != 0, var myNode = nodes[myNodeNum] {
+            myNode.latitude = latitude
+            myNode.longitude = longitude
+            myNode.altitude = altitude
+            myNode.lastHeard = Date()
+            nodes[myNodeNum] = myNode
+        }
+        Diagnostics.log(String(format: "position: manual lock set → %.6f, %.6f (alt %@)",
+                               latitude, longitude, altitude.map { String($0) } ?? "nil"))
+        sendAdminMessage(admin, description: String(format: "set_fixed_position %.5f,%.5f", latitude, longitude))
+    }
+
+    /// Сброс фиксированных координат: AdminMessage{remove_fixed_position}
+    public func removeFixedPosition() {
+        // Снимаем жёсткую локальную фиксацию — снова принимаем broadcast-позиции
+        if manualPosition != nil {
+            manualPosition = nil
+            Diagnostics.log("position: manual lock released")
+        }
+        var admin = AdminMessage()
+        admin.payloadVariant = .removeFixedPosition(true)
+        sendAdminMessage(admin, description: "remove_fixed_position")
+    }
+
+    /// Отправить сообщение в групповой чат канала (broadcast всем участникам канала);
+    /// `replyToID` — id пакета сообщения, на который это ответ
+    public func sendText(toChannel channelIndex: Int32, text: String, replyToID: UInt32? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, state == .connected else {
             Diagnostics.log("sendText(channel=\(channelIndex)) dropped: empty=\(trimmed.isEmpty), state=\(state.rawValue)")
             return
         }
         let packetID = UInt32.random(in: 1...UInt32.max)
-        Diagnostics.log("sendText(channel=\(channelIndex), \(trimmed.count) chars) [MeshC]")
+        Diagnostics.log("sendText(channel=\(channelIndex), \(trimmed.count) chars, reply=\(replyToID.map(String.init) ?? "nil")) [MeshC]")
 
         // Broadcast без ACK: подтверждения от всех нод затопили бы сеть
         let textBytes = Array(trimmed.utf8)
@@ -374,6 +454,8 @@ public final class MeshSession: ObservableObject {
             msg.text_len = bytes.count
             msg.want_ack = false
             msg.hop_limit = 3
+            msg.reply_id = replyToID ?? 0
+            msg.has_reply_id = replyToID != nil
             return buf.withUnsafeMutableBufferPointer {
                 Int(meshc_enc_text_message($0.baseAddress!, $0.count, &msg))
             }
@@ -389,7 +471,8 @@ public final class MeshSession: ObservableObject {
                                          date: Date(),
                                          isIncoming: false,
                                          status: .delivered,
-                                         channelIndex: channelIndex),
+                                         channelIndex: channelIndex,
+                                         replyID: replyToID),
                              channel: channelIndex)
     }
 
@@ -537,11 +620,19 @@ public final class MeshSession: ObservableObject {
             // Полная информация о ноде
             if info.hasPosition {
                 let p = info.position
-                if p.hasLatitudeI, p.hasLongitudeI {
+                // Жёстко заданная вручную позиция своей ноды приоритетнее broadcast
+                let ownNodeLocked = (info.num == myNodeNum && manualPosition != nil)
+                if p.hasLatitudeI, p.hasLongitudeI, !ownNodeLocked {
                     node.latitude = Double(p.latitudeI) / 1e7
                     node.longitude = Double(p.longitudeI) / 1e7
+                    if info.num == myNodeNum {
+                        Diagnostics.log(String(format: "nodeinfo: own node position → %.6f, %.6f",
+                                               node.latitude ?? 0, node.longitude ?? 0))
+                    }
+                } else if ownNodeLocked, p.hasLatitudeI, p.hasLongitudeI {
+                    Diagnostics.log("nodeinfo: own node position IGNORED (manual lock)")
                 }
-                if p.hasAltitude { node.altitude = p.altitude }
+                if p.hasAltitude, !ownNodeLocked { node.altitude = p.altitude }
             }
             if info.snr != 0 { node.snr = info.snr }
             if info.hasHopsAway { node.hopsAway = info.hopsAway }
@@ -593,8 +684,10 @@ public final class MeshSession: ObservableObject {
             case .lora(let lora):
                 loraConfig = lora
                 Diagnostics.log("MeshSession: config lora, region=\(lora.region.rawValue) preset=\(lora.modemPreset.rawValue) hopLimit=\(lora.hopLimit)")
+            case .position(let position):
+                positionConfig = position
             default:
-                break // device/position/power/network/display/security — не редактируем
+                break // device/power/network/display/security/device_ui — не редактируем
             }
 
         case .metadata(let metadata):
@@ -695,12 +788,30 @@ public final class MeshSession: ObservableObject {
                                   date: Date(),
                                   isIncoming: true,
                                   status: .delivered,
-                                  channelIndex: Int32(packet.channel))
+                                  channelIndex: Int32(packet.channel),
+                                  replyID: decoded.replyID != 0 ? decoded.replyID : nil)
             if packet.to == Self.broadcastAddr {
                 // Групповое сообщение — в чат канала
                 appendChannelMessage(msg, channel: Int32(packet.channel))
             } else {
                 appendMessage(msg, to: packet.from)
+            }
+
+        case .positionApp:
+            // Позиционный broadcast — обновляем свою ноду авторитетными
+            // координатами от рации (после set_fixed_position прошивка
+            // шлёт sendOurPosition)
+            if packet.from == myNodeNum, myNodeNum != 0, manualPosition == nil,
+               let pos = try? Position(serializedBytes: decoded.payload),
+               pos.hasLatitudeI, pos.hasLongitudeI,
+               var myNode = nodes[myNodeNum] {
+                myNode.latitude = Double(pos.latitudeI) / 1e7
+                myNode.longitude = Double(pos.longitudeI) / 1e7
+                if pos.hasAltitude { myNode.altitude = pos.altitude }
+                myNode.lastHeard = Date()
+                nodes[myNodeNum] = myNode
+                Diagnostics.log(String(format: "position: own node updated from POSITION_APP → %.6f, %.6f",
+                                       myNode.latitude ?? 0, myNode.longitude ?? 0))
             }
 
         case .routingApp:
