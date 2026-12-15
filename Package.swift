@@ -22,7 +22,7 @@ let package = Package(
         // BLE-транспорт + протокольная сессия + модель данных
         .target(
             name: "MeshClientCore",
-            dependencies: ["MeshtasticProto", "MeshC"],
+            dependencies: ["MeshC"],
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
         // C-ядро протокола Meshtastic + ARM64 asm varint ("машинный" остров)

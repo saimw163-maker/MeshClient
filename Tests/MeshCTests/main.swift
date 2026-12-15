@@ -776,6 +776,178 @@ func testDecodeUnknownLenFields() throws {
     expectEqual(longName, "with-pubkey", "long_name preserved")
 }
 
+
+// MARK: - Этап 2 Android-порта: admin-кодеры MeshC ↔ SwiftProtobuf
+
+func testAdminEncodersCrossValidation() throws {
+    /// ToRadio → packet → decoded(ADMIN_APP) → AdminMessage (+ проверка пакета)
+    func decodeAdmin(_ bytes: [UInt8], expectedID: UInt32) throws -> (AdminMessage, MeshPacket) {
+        let toRadio = try ToRadio(serializedBytes: bytes)
+        guard case .some(.packet(let pkt))? = toRadio.payloadVariant else {
+            failures.append("admin: ожидали packet")
+            throw URLError(.badServerResponse)
+        }
+        expectEqual(pkt.id, expectedID, "admin: packet id")
+        expectEqual(pkt.to, UInt32(42), "admin: packet to=my_node_num")
+        expectEqual(pkt.from, UInt32(0), "admin: from=0 (local admin)")
+        check(!pkt.wantAck, "admin: want_ack=false")
+        guard case .some(.decoded(let data))? = pkt.payloadVariant else {
+            failures.append("admin: ожидали decoded")
+            throw URLError(.badServerResponse)
+        }
+        expectEqual(data.portnum, .adminApp, "admin: portnum")
+        check(data.wantResponse, "admin: want_response=true")
+        return (try AdminMessage(serializedBytes: data.payload), pkt)
+    }
+
+    var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+
+    // 1. set_owner: AdminMessage{32: User{id, long_name, short_name}}
+    let longName = "Test Long Name"
+    let shortName = "TLN"
+    let userID = "!a1b2c3d4"
+    let nOwner = longName.withCString { longPtr in
+        shortName.withCString { shortPtr in
+            userID.withCString { idPtr in
+                var o = MeshcAdminOwner()
+                o.packet_id = 101
+                o.my_node_num = 42
+                o.user_id = idPtr
+                o.user_id_len = userID.utf8.count
+                o.long_name = longPtr
+                o.long_name_len = longName.utf8.count
+                o.short_name = shortPtr
+                o.short_name_len = shortName.utf8.count
+                return buf.withUnsafeMutableBufferPointer {
+                    meshc_enc_admin_set_owner($0.baseAddress!, $0.count, &o)
+                }
+            }
+        }
+    }
+    check(nOwner > 0, "set_owner закодирован")
+    let (adminOwner, _) = try decodeAdmin(Array(buf.prefix(nOwner)), expectedID: 101)
+    guard case .some(.setOwner(let u))? = adminOwner.payloadVariant else {
+        failures.append("set_owner: ожидали setOwner")
+        return
+    }
+    expectEqual(u.id, userID, "set_owner id")
+    expectEqual(u.longName, longName, "set_owner long_name")
+    expectEqual(u.shortName, shortName, "set_owner short_name")
+
+    // 2. set_bluetooth: Config{7: BluetoothConfig{enabled, mode, fixed_pin}}
+    var bt = MeshcAdminBluetooth()
+    bt.packet_id = 102
+    bt.my_node_num = 42
+    bt.enabled = true
+    bt.mode = 1
+    bt.fixed_pin = 123456
+    let nBt = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+        meshc_enc_admin_set_bluetooth(ptr.baseAddress!, ptr.count, &bt)
+    }
+    check(nBt > 0, "set_bluetooth закодирован")
+    let (adminBt, _) = try decodeAdmin(Array(buf.prefix(nBt)), expectedID: 102)
+    guard case .some(.setConfig(let cfgBt))? = adminBt.payloadVariant,
+          case .some(.bluetooth(let btc))? = cfgBt.payloadVariant else {
+        failures.append("set_bluetooth: ожидали Config.bluetooth")
+        return
+    }
+    check(btc.enabled, "bt.enabled")
+    expectEqual(btc.mode.rawValue, 1, "bt.mode")
+    expectEqual(btc.fixedPin, UInt32(123456), "bt.fixed_pin")
+
+    // 3. set_lora: полная секция со всеми ненулевыми полями
+    let ignoreIncoming: [UInt32] = [7, 8]
+    let nLora = ignoreIncoming.withUnsafeBufferPointer { iiPtr -> Int in
+        var lora = MeshcAdminLora()
+        lora.packet_id = 103
+        lora.my_node_num = 42
+        lora.use_preset = true
+        lora.modem_preset = 4
+        lora.bandwidth = 250000
+        lora.spread_factor = 9
+        lora.coding_rate = 8
+        lora.frequency_offset = 125.5
+        lora.region = 9
+        lora.hop_limit = 7
+        lora.tx_enabled = true
+        lora.tx_power = 27
+        lora.channel_num = 5
+        lora.override_duty_cycle = true
+        lora.sx126x_rx_boosted_gain = true
+        lora.override_frequency = 869.5
+        lora.pa_fan_disabled = true
+        lora.ignore_incoming = iiPtr.baseAddress
+        lora.ignore_incoming_count = UInt8(iiPtr.count)
+        lora.ignore_mqtt = true
+        lora.config_ok_to_mqtt = true
+        lora.fem_lna_mode = 1
+        lora.serial_hal_only = false
+        lora.transparent_mode = false
+        return buf.withUnsafeMutableBufferPointer { ptr in
+            meshc_enc_admin_set_lora(ptr.baseAddress!, ptr.count, &lora)
+        }
+    }
+    check(nLora > 0, "set_lora закодирован")
+    let (adminLora, _) = try decodeAdmin(Array(buf.prefix(nLora)), expectedID: 103)
+    guard case .some(.setConfig(let cfgLora))? = adminLora.payloadVariant,
+          case .some(.lora(let l))? = cfgLora.payloadVariant else {
+        failures.append("set_lora: ожидали Config.lora")
+        return
+    }
+    check(l.usePreset, "lora.use_preset")
+    expectEqual(l.modemPreset.rawValue, 4, "lora.modem_preset")
+    expectEqual(l.bandwidth, UInt32(250000), "lora.bandwidth")
+    expectEqual(l.spreadFactor, UInt32(9), "lora.spread_factor")
+    expectEqual(l.codingRate, UInt32(8), "lora.coding_rate")
+    expectEqual(l.frequencyOffset, Float(125.5), "lora.frequency_offset")
+    expectEqual(l.region.rawValue, 9, "lora.region")
+    expectEqual(l.hopLimit, UInt32(7), "lora.hop_limit")
+    check(l.txEnabled, "lora.tx_enabled")
+    expectEqual(l.txPower, Int32(27), "lora.tx_power")
+    expectEqual(l.channelNum, UInt32(5), "lora.channel_num")
+    check(l.overrideDutyCycle, "lora.override_duty_cycle")
+    check(l.sx126XRxBoostedGain, "lora.sx126x_rx_boosted_gain")
+    expectEqual(l.overrideFrequency, Float(869.5), "lora.override_frequency")
+    check(l.paFanDisabled, "lora.pa_fan_disabled")
+    expectEqual(l.ignoreIncoming, [UInt32(7), UInt32(8)], "lora.ignore_incoming (repeated)")
+    check(l.ignoreMqtt, "lora.ignore_mqtt")
+    check(l.configOkToMqtt, "lora.config_ok_to_mqtt")
+    expectEqual(l.femLnaMode.rawValue, 1, "lora.fem_lna_mode")
+    check(!l.serialHalOnly, "lora.serial_hal_only (ноль — пропущен)")
+    check(!l.transparentMode, "lora.transparent_mode (ноль — пропущен)")
+
+    // 4. set_fixed_position: AdminMessage{41: Position{lat, lon, alt, time}}
+    let nPos = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+        meshc_enc_admin_set_fixed_position(ptr.baseAddress!, ptr.count,
+                                           104, 42,
+                                           532443100, 501858300,
+                                           true, 150,
+                                           1700000000)
+    }
+    check(nPos > 0, "set_fixed_position закодирован")
+    let (adminPos, _) = try decodeAdmin(Array(buf.prefix(nPos)), expectedID: 104)
+    guard case .some(.setFixedPosition(let pos))? = adminPos.payloadVariant else {
+        failures.append("set_fixed_position: ожидали setFixedPosition")
+        return
+    }
+    expectEqual(pos.latitudeI, Int32(532443100), "pos latitude_i")
+    expectEqual(pos.longitudeI, Int32(501858300), "pos longitude_i")
+    expectEqual(pos.altitude, Int32(150), "pos altitude")
+    expectEqual(pos.time, UInt32(1700000000), "pos time")
+
+    // 5. remove_fixed_position: AdminMessage{42: true}
+    let nRm = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+        meshc_enc_admin_remove_fixed_position(ptr.baseAddress!, ptr.count, 105, 42)
+    }
+    check(nRm > 0, "remove_fixed_position закодирован")
+    let (adminRm, _) = try decodeAdmin(Array(buf.prefix(nRm)), expectedID: 105)
+    guard case .some(.removeFixedPosition(let flag))? = adminRm.payloadVariant else {
+        failures.append("remove_fixed_position: ожидали removeFixedPosition")
+        return
+    }
+    check(flag, "remove_fixed_position = true")
+}
+
 // ---- main ----
 
 print("MeshCTests: прогон C-ядра протокола")
@@ -796,6 +968,7 @@ runTest("decode: config sections (lora/position/bluetooth)") { try testDecodeCon
 runTest("decode: POSITION_APP payload") { try testDecodePositionApp() }
 runTest("decode: reply_id Swift→MeshC") { try testDecodeReplyId() }
 runTest("codec: tapback reaction round-trip") { try testReactionCodecRoundTrip() }
+runTest("codec: admin encoders ↔ SwiftProtobuf (этап 2)") { try testAdminEncodersCrossValidation() }
 runTest("decode: captured failing packets (regression)") { try testDecodeCapturedFailingPackets() }
 runTest("decode: unknown LEN fields (pio_env, public_key)") { try testDecodeUnknownLenFields() }
 

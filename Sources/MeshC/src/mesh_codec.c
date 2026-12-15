@@ -178,6 +178,212 @@ size_t meshc_enc_admin_set_channel(uint8_t *buf, size_t cap,
     }
 }
 
+/* ---- Admin-обёртка (этап 2): Data{ADMIN_APP, want_response} +
+   MeshPacket{to=my_node_num, channel=0, id, want_ack=false} + ToRadio.
+   Локальный admin: from==0 (доверенный пакет своей же рации). ---- */
+static size_t enc_admin_packet(uint8_t *buf, size_t cap,
+                               uint32_t my_node_num, uint32_t packet_id,
+                               const uint8_t *admin, size_t admin_len) {
+    uint8_t data_buf[MESHC_MAX_MSG_LEN];
+    size_t data_len = enc_data(data_buf, sizeof(data_buf),
+                               MESHC_PORT_ADMIN,
+                               admin, admin_len,
+                               true, 0, false,
+                               0, false, 0);
+    if (data_len == 0) return 0;
+    uint8_t pkt_buf[MESHC_MAX_MSG_LEN];
+    size_t pkt_len = enc_mesh_packet(pkt_buf, sizeof(pkt_buf),
+                                     my_node_num, 0, packet_id,
+                                     data_buf, data_len,
+                                     false, 0);
+    if (pkt_len == 0) return 0;
+    return enc_to_radio_packet(buf, cap, pkt_buf, pkt_len);
+}
+
+static uint32_t float_to_fixed32(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+size_t meshc_enc_admin_set_owner(uint8_t *buf, size_t cap, const MeshcAdminOwner *o) {
+    /* User { id=1, long_name=2, short_name=3 } */
+    uint8_t user_buf[192];
+    MeshcWriter u;
+    meshc_writer_init(&u, user_buf, sizeof(user_buf));
+    if (o->user_id_len > 0 && o->user_id != NULL) {
+        meshc_writer_put_message(&u, 1, (const uint8_t *)o->user_id, o->user_id_len);
+    }
+    if (o->long_name_len > 0 && o->long_name != NULL) {
+        meshc_writer_put_message(&u, 2, (const uint8_t *)o->long_name, o->long_name_len);
+    }
+    if (o->short_name_len > 0 && o->short_name != NULL) {
+        meshc_writer_put_message(&u, 3, (const uint8_t *)o->short_name, o->short_name_len);
+    }
+    if (u.overflow) return 0;
+
+    /* AdminMessage { set_owner=32 } */
+    uint8_t admin_buf[384];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_message(&a, 32, user_buf, u.len);
+    if (a.overflow) return 0;
+
+    return enc_admin_packet(buf, cap, o->my_node_num, o->packet_id, admin_buf, a.len);
+}
+
+size_t meshc_enc_admin_set_bluetooth(uint8_t *buf, size_t cap, const MeshcAdminBluetooth *bt) {
+    /* BluetoothConfig { enabled=1, mode=2, fixed_pin=3 }; нули пропускаем (proto3) */
+    uint8_t bt_buf[32];
+    MeshcWriter b;
+    meshc_writer_init(&b, bt_buf, sizeof(bt_buf));
+    if (bt->enabled) {
+        meshc_writer_put_tag(&b, 1, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&b, 1);
+    }
+    if (bt->mode != 0) {
+        meshc_writer_put_tag(&b, 2, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&b, bt->mode);
+    }
+    if (bt->fixed_pin != 0) {
+        meshc_writer_put_tag(&b, 3, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&b, bt->fixed_pin);
+    }
+    if (b.overflow) return 0;
+
+    /* Config { bluetooth=7 } → AdminMessage { set_config=34 } */
+    uint8_t cfg_buf[64];
+    MeshcWriter c;
+    meshc_writer_init(&c, cfg_buf, sizeof(cfg_buf));
+    meshc_writer_put_message(&c, 7, bt_buf, b.len);
+    if (c.overflow) return 0;
+
+    uint8_t admin_buf[128];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_message(&a, 34, cfg_buf, c.len);
+    if (a.overflow) return 0;
+
+    return enc_admin_packet(buf, cap, bt->my_node_num, bt->packet_id, admin_buf, a.len);
+}
+
+size_t meshc_enc_admin_set_lora(uint8_t *buf, size_t cap, const MeshcAdminLora *l) {
+    /* LoRaConfig — полная секция; поля в порядке возрастания номеров,
+       нулевые значения пропускаются (proto3 default omission). */
+#define MESHCL_PUT_VARINT(field, value) do { \
+        if ((value) != 0) { \
+            meshc_writer_put_tag(&w, (uint32_t)(field), MESHC_WIRE_VARINT); \
+            meshc_writer_put_varint(&w, (uint64_t)(value)); \
+        } \
+    } while (0)
+#define MESHCL_PUT_BOOL(field, value) MESHCL_PUT_VARINT((field), (value) ? 1u : 0u)
+#define MESHCL_PUT_FLOAT(field, value) do { \
+        if ((value) != 0.0f) { \
+            meshc_writer_put_tag(&w, (uint32_t)(field), MESHC_WIRE_FIXED32); \
+            meshc_writer_put_fixed32(&w, float_to_fixed32((value))); \
+        } \
+    } while (0)
+    uint8_t lora_buf[128];
+    MeshcWriter w;
+    meshc_writer_init(&w, lora_buf, sizeof(lora_buf));
+    MESHCL_PUT_BOOL(1, l->use_preset);
+    MESHCL_PUT_VARINT(2, l->modem_preset);
+    MESHCL_PUT_VARINT(3, l->bandwidth);
+    MESHCL_PUT_VARINT(4, l->spread_factor);
+    MESHCL_PUT_VARINT(5, l->coding_rate);
+    MESHCL_PUT_FLOAT(6, l->frequency_offset);
+    MESHCL_PUT_VARINT(7, l->region);
+    MESHCL_PUT_VARINT(8, l->hop_limit);
+    MESHCL_PUT_BOOL(9, l->tx_enabled);
+    if (l->tx_power != 0) {
+        meshc_writer_put_tag(&w, 10, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&w, (uint64_t)(int64_t)l->tx_power); /* знаковое расширение */
+    }
+    MESHCL_PUT_VARINT(11, l->channel_num);
+    MESHCL_PUT_BOOL(12, l->override_duty_cycle);
+    MESHCL_PUT_BOOL(13, l->sx126x_rx_boosted_gain);
+    MESHCL_PUT_FLOAT(14, l->override_frequency);
+    MESHCL_PUT_BOOL(15, l->pa_fan_disabled);
+    if (l->ignore_incoming != NULL) {
+        uint8_t ii_max = l->ignore_incoming_count < 4 ? l->ignore_incoming_count : 4;
+        for (uint8_t ii = 0; ii < ii_max; ii++) {
+            if (l->ignore_incoming[ii] != 0) {
+                meshc_writer_put_tag(&w, 103, MESHC_WIRE_VARINT);
+                meshc_writer_put_varint(&w, l->ignore_incoming[ii]);
+            }
+        }
+    }
+    MESHCL_PUT_BOOL(104, l->ignore_mqtt);
+    MESHCL_PUT_BOOL(105, l->config_ok_to_mqtt);
+    MESHCL_PUT_VARINT(106, l->fem_lna_mode);
+    MESHCL_PUT_BOOL(107, l->serial_hal_only);
+    MESHCL_PUT_BOOL(108, l->transparent_mode);
+#undef MESHCL_PUT_VARINT
+#undef MESHCL_PUT_BOOL
+#undef MESHCL_PUT_FLOAT
+    if (w.overflow) return 0;
+
+    /* Config { lora=6 } → AdminMessage { set_config=34 } */
+    uint8_t cfg_buf[192];
+    MeshcWriter c;
+    meshc_writer_init(&c, cfg_buf, sizeof(cfg_buf));
+    meshc_writer_put_message(&c, 6, lora_buf, w.len);
+    if (c.overflow) return 0;
+
+    uint8_t admin_buf[256];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_message(&a, 34, cfg_buf, c.len);
+    if (a.overflow) return 0;
+
+    return enc_admin_packet(buf, cap, l->my_node_num, l->packet_id, admin_buf, a.len);
+}
+
+size_t meshc_enc_admin_set_fixed_position(uint8_t *buf, size_t cap,
+                                          uint32_t packet_id, uint32_t my_node_num,
+                                          int32_t lat_i, int32_t lon_i,
+                                          bool has_alt, int32_t alt,
+                                          uint32_t time) {
+    /* Position { latitude_i=1 sfixed32, longitude_i=2 sfixed32,
+       altitude=3 int32, time=4 fixed32 } */
+    uint8_t pos_buf[32];
+    MeshcWriter p;
+    meshc_writer_init(&p, pos_buf, sizeof(pos_buf));
+    meshc_writer_put_tag(&p, 1, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&p, (uint32_t)lat_i);
+    meshc_writer_put_tag(&p, 2, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&p, (uint32_t)lon_i);
+    if (has_alt) {
+        meshc_writer_put_tag(&p, 3, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&p, (uint64_t)(int64_t)alt);
+    }
+    meshc_writer_put_tag(&p, 4, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&p, time);
+    if (p.overflow) return 0;
+
+    /* AdminMessage { set_fixed_position=41 } */
+    uint8_t admin_buf[64];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_message(&a, 41, pos_buf, p.len);
+    if (a.overflow) return 0;
+
+    return enc_admin_packet(buf, cap, my_node_num, packet_id, admin_buf, a.len);
+}
+
+size_t meshc_enc_admin_remove_fixed_position(uint8_t *buf, size_t cap,
+                                             uint32_t packet_id, uint32_t my_node_num) {
+    /* AdminMessage { remove_fixed_position=42: true } */
+    uint8_t admin_buf[16];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_tag(&a, 42, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&a, 1);
+    if (a.overflow) return 0;
+
+    return enc_admin_packet(buf, cap, my_node_num, packet_id, admin_buf, a.len);
+}
+
 /* ============================ Decode ============================ */
 
 static void copy_str(char *dst, size_t dst_cap, const uint8_t *src, size_t src_len) {
@@ -613,21 +819,48 @@ static bool parse_config(const uint8_t *msg, size_t len,
                 }
                 if (b.error) return false;
             }
-        } else if (field == 6) { /* lora: modem_preset=2, region=7, hop_limit=8 */
+        } else if (field == 6) { /* lora: полная секция (copy-modify-send) */
             sawLora = true;
             MeshcReader l;
             meshc_reader_init(&l, p, n);
             while (meshc_reader_has_more(&l)) {
                 uint32_t lf, lw;
                 if (!meshc_reader_read_tag(&l, &lf, &lw)) return false;
-                if (lw == MESHC_WIRE_VARINT && (lf == 2 || lf == 7 || lf == 8)) {
+                if (lw == MESHC_WIRE_VARINT) {
                     uint64_t v = meshc_reader_read_varint(&l);
-                    if (lf == 2) {
-                        evt->lora_modem_preset = (int32_t)v;
-                    } else if (lf == 7) {
-                        evt->lora_region = (int32_t)v;
+                    switch (lf) {
+                    case 1:   evt->lora_use_preset = v != 0; break;             /* use_preset */
+                    case 2:   evt->lora_modem_preset = (int32_t)v; break;       /* modem_preset */
+                    case 3:   evt->lora_bandwidth = (uint32_t)v; break;         /* bandwidth */
+                    case 4:   evt->lora_spread_factor = (uint32_t)v; break;     /* spread_factor */
+                    case 5:   evt->lora_coding_rate = (uint32_t)v; break;       /* coding_rate */
+                    case 7:   evt->lora_region = (int32_t)v; break;             /* region */
+                    case 8:   evt->lora_hop_limit = (uint32_t)v; break;         /* hop_limit */
+                    case 9:   evt->lora_tx_enabled = v != 0; break;             /* tx_enabled */
+                    case 10:  evt->lora_tx_power = (int32_t)(int64_t)v; break;  /* tx_power */
+                    case 11:  evt->lora_channel_num = (uint32_t)v; break;       /* channel_num */
+                    case 12:  evt->lora_override_duty_cycle = v != 0; break;
+                    case 13:  evt->lora_sx126x_rx_boosted_gain = v != 0; break;
+                    case 104: evt->lora_ignore_mqtt = v != 0; break;
+                    case 107: evt->lora_serial_hal_only = v != 0; break;
+                    case 108: evt->lora_transparent_mode = v != 0; break;
+                    case 15:  evt->lora_pa_fan_disabled = v != 0; break;
+                    case 103: /* ignore_incoming (repeated) */
+                        if (evt->lora_ignore_incoming_count < 4) {
+                            evt->lora_ignore_incoming[evt->lora_ignore_incoming_count] = (uint32_t)v;
+                            evt->lora_ignore_incoming_count += 1;
+                        }
+                        break;
+                    case 105: evt->lora_config_ok_to_mqtt = v != 0; break;
+                    case 106: evt->lora_fem_lna_mode = (uint32_t)v; break;
+                    default: break;
+                    }
+                } else if (lw == MESHC_WIRE_FIXED32 && (lf == 6 || lf == 14)) {
+                    uint32_t bits = meshc_reader_read_fixed32(&l);
+                    if (lf == 6) {
+                        evt->lora_frequency_offset = fixed32_to_float(bits);
                     } else {
-                        evt->lora_hop_limit = (uint32_t)v;
+                        evt->lora_override_frequency = fixed32_to_float(bits);
                     }
                 } else if (!meshc_reader_skip_field(&l, lw)) {
                     return false;
@@ -702,6 +935,8 @@ bool meshc_dec_from_radio(const uint8_t *data, size_t len, MeshcFromRadioEvent *
     evt->lora_modem_preset = -1;
     evt->lora_hop_limit = UINT32_MAX;
     evt->position_fixed = -1;
+    evt->lora_frequency_offset = NAN;
+    evt->lora_override_frequency = NAN;
 
     MeshcReader r;
     meshc_reader_init(&r, data, len);
@@ -780,6 +1015,12 @@ static size_t copy_field(const char *src, char *out, size_t cap) {
     if (n > cap - 1) n = cap - 1;
     memcpy(out, src, n);
     out[n] = '\0';
+    return n;
+}
+uint8_t meshc_evt_lora_ignore_incoming(const MeshcFromRadioEvent *evt,
+                                       uint32_t *out, uint8_t cap) {
+    uint8_t n = evt->lora_ignore_incoming_count < cap ? evt->lora_ignore_incoming_count : cap;
+    for (uint8_t i = 0; i < n; i++) out[i] = evt->lora_ignore_incoming[i];
     return n;
 }
 

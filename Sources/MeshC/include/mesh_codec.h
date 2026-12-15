@@ -63,6 +63,75 @@ size_t meshc_enc_admin_set_channel(uint8_t *buf, size_t cap,
                                    uint32_t my_node_num,
                                    const MeshcAdminChannel *ch);
 
+/* ---- Admin-кодирование (этап 2 Android-порта: без protobuf в клиенте) ----
+   Все функции возвращают готовые ToRadio-байты (полный пакет), либо 0 при
+   ошибке. packet_id задаёт вызывающий (корреляция ACK/NAK), my_node_num —
+   адресат (локальная нода, from==0 — доверенный локальный admin). */
+
+/* AdminMessage{set_owner=32}: User { id=1, long_name=2, short_name=3 } */
+typedef struct {
+    uint32_t packet_id;
+    uint32_t my_node_num;
+    const char *user_id;    size_t user_id_len;
+    const char *long_name;  size_t long_name_len;
+    const char *short_name; size_t short_name_len;
+} MeshcAdminOwner;
+size_t meshc_enc_admin_set_owner(uint8_t *buf, size_t cap, const MeshcAdminOwner *o);
+
+/* AdminMessage{set_config=34}: Config{bluetooth=7}:
+   BluetoothConfig { enabled=1, mode=2, fixed_pin=3 } */
+typedef struct {
+    uint32_t packet_id;
+    uint32_t my_node_num;
+    bool enabled;
+    uint32_t mode;      /* PairingMode: 0=random, 1=fixed, 2=no-pin */
+    uint32_t fixed_pin;
+} MeshcAdminBluetooth;
+size_t meshc_enc_admin_set_bluetooth(uint8_t *buf, size_t cap, const MeshcAdminBluetooth *bt);
+
+/* AdminMessage{set_config=34}: Config{lora=6}: полная LoRa-секция.
+   Поля пишутся только при ненулевых значениях (proto3 default omission) —
+   семантика «полной копии секции» как при copy-modify-send в SwiftProtobuf. */
+typedef struct {
+    uint32_t packet_id;
+    uint32_t my_node_num;
+    bool use_preset;
+    uint32_t modem_preset;
+    uint32_t bandwidth;
+    uint32_t spread_factor;
+    uint32_t coding_rate;
+    float frequency_offset;
+    uint32_t region;
+    uint32_t hop_limit;
+    bool tx_enabled;
+    int32_t tx_power;
+    uint32_t channel_num;
+    bool override_duty_cycle;
+    bool sx126x_rx_boosted_gain;
+    float override_frequency;
+    bool ignore_mqtt;
+    bool serial_hal_only;
+    bool transparent_mode;
+    bool pa_fan_disabled;
+    uint32_t fem_lna_mode;
+    const uint32_t *ignore_incoming; /* ≤4 элементов, может быть NULL */
+    uint8_t ignore_incoming_count;
+    bool config_ok_to_mqtt;
+} MeshcAdminLora;
+size_t meshc_enc_admin_set_lora(uint8_t *buf, size_t cap, const MeshcAdminLora *lora);
+
+/* AdminMessage{set_fixed_position=41}: Position { latitude_i=1 sfixed32,
+   longitude_i=2 sfixed32, altitude=3 int32, time=4 fixed32 } */
+size_t meshc_enc_admin_set_fixed_position(uint8_t *buf, size_t cap,
+                                          uint32_t packet_id, uint32_t my_node_num,
+                                          int32_t lat_i, int32_t lon_i,
+                                          bool has_alt, int32_t alt,
+                                          uint32_t time);
+
+/* AdminMessage{remove_fixed_position=42}: true */
+size_t meshc_enc_admin_remove_fixed_position(uint8_t *buf, size_t cap,
+                                             uint32_t packet_id, uint32_t my_node_num);
+
 /* ---- Декодирование FromRadio ---- */
 
 /* Типы событий FromRadio. Именно #define, а не C-enum: Swift-импортёр
@@ -128,6 +197,26 @@ typedef struct {
     int32_t lora_region;         /* -1 = не передано */
     int32_t lora_modem_preset;   /* -1 = не передано */
     uint32_t lora_hop_limit;     /* UINT32_MAX = не передано */
+    /* config lora — полная секция (для copy-modify-send set_config) */
+    bool lora_use_preset;
+    uint32_t lora_bandwidth;
+    uint32_t lora_spread_factor;
+    uint32_t lora_coding_rate;
+    float lora_frequency_offset;   /* NaN = не передано */
+    bool lora_tx_enabled;
+    int32_t lora_tx_power;
+    uint32_t lora_channel_num;
+    bool lora_override_duty_cycle;
+    bool lora_sx126x_rx_boosted_gain;
+    float lora_override_frequency; /* NaN = не передано */
+    bool lora_ignore_mqtt;
+    bool lora_serial_hal_only;
+    bool lora_transparent_mode;
+    bool lora_pa_fan_disabled;
+    uint32_t lora_fem_lna_mode;
+    uint32_t lora_ignore_incoming[4];
+    uint8_t lora_ignore_incoming_count;
+    bool lora_config_ok_to_mqtt;
     int32_t position_fixed;      /* -1 = не передано */
 
     /* metadata */
@@ -170,6 +259,9 @@ size_t meshc_evt_firmware_version(const MeshcFromRadioEvent *evt, char *out, siz
 size_t meshc_evt_psk(const MeshcFromRadioEvent *evt, uint8_t *out, size_t cap);
 /* device_id своей ноды в hex (строчными, без префикса); возвращает длину. */
 size_t meshc_evt_device_id_hex(const MeshcFromRadioEvent *evt, char *out, size_t cap);
+/// repeated ignore_incoming: записывает до cap значений, возвращает число
+uint8_t meshc_evt_lora_ignore_incoming(const MeshcFromRadioEvent *evt,
+                                       uint32_t *out, uint8_t cap);
 
 #ifdef __cplusplus
 }

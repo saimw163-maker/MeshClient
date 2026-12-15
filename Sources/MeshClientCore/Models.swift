@@ -191,11 +191,59 @@ public struct RadioLoraInfo: Hashable {
     /// raw-значение ModemPreset (0=LongFast, 4=MediumFast, ...)
     public var modemPresetRaw: Int32
     public var hopLimit: UInt32
+    // Полная секция LoRaConfig — для copy-modify-send (set_config заменяет
+    // секцию целиком; нулевые значения на проводе опускаются, proto3)
+    public var usePreset: Bool
+    public var bandwidth: UInt32
+    public var spreadFactor: UInt32
+    public var codingRate: UInt32
+    public var frequencyOffset: Float
+    public var txEnabled: Bool
+    public var txPower: Int32
+    public var channelNum: UInt32
+    public var overrideDutyCycle: Bool
+    public var sx126xRxBoostedGain: Bool
+    public var overrideFrequency: Float
+    public var ignoreMqtt: Bool
+    public var serialHalOnly: Bool
+    public var transparentMode: Bool
+    public var paFanDisabled: Bool
+    public var femLnaMode: UInt32
+    /// repeated ignore_incoming (≤4)
+    public var ignoreIncoming: [UInt32]
+    public var configOkToMqtt: Bool
 
-    public init(regionRaw: Int32, modemPresetRaw: Int32, hopLimit: UInt32) {
+    public init(regionRaw: Int32, modemPresetRaw: Int32, hopLimit: UInt32,
+                usePreset: Bool = false, bandwidth: UInt32 = 0,
+                spreadFactor: UInt32 = 0, codingRate: UInt32 = 0,
+                frequencyOffset: Float = 0, txEnabled: Bool = false,
+                txPower: Int32 = 0, channelNum: UInt32 = 0,
+                overrideDutyCycle: Bool = false, sx126xRxBoostedGain: Bool = false,
+                overrideFrequency: Float = 0, ignoreMqtt: Bool = false,
+                serialHalOnly: Bool = false, transparentMode: Bool = false,
+                paFanDisabled: Bool = false, femLnaMode: UInt32 = 0,
+                ignoreIncoming: [UInt32] = [], configOkToMqtt: Bool = false) {
         self.regionRaw = regionRaw
         self.modemPresetRaw = modemPresetRaw
         self.hopLimit = hopLimit
+        self.usePreset = usePreset
+        self.bandwidth = bandwidth
+        self.spreadFactor = spreadFactor
+        self.codingRate = codingRate
+        self.frequencyOffset = frequencyOffset
+        self.txEnabled = txEnabled
+        self.txPower = txPower
+        self.channelNum = channelNum
+        self.overrideDutyCycle = overrideDutyCycle
+        self.sx126xRxBoostedGain = sx126xRxBoostedGain
+        self.overrideFrequency = overrideFrequency
+        self.ignoreMqtt = ignoreMqtt
+        self.serialHalOnly = serialHalOnly
+        self.transparentMode = transparentMode
+        self.paFanDisabled = paFanDisabled
+        self.femLnaMode = femLnaMode
+        self.ignoreIncoming = ignoreIncoming
+        self.configOkToMqtt = configOkToMqtt
     }
 }
 

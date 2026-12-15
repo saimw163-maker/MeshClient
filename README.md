@@ -109,10 +109,14 @@ golden/fuzz/errors varint, реальные сбойные пакеты из ж�
 reactions/routing/nodeinfo. Те же тесты собираются под Android NDK и Linux —
 этап порта описан в `ANDROID_PORT_ANALYSIS.md`.
 
-Кодирование исходящих пакетов и **декодирование входящего потока `FromRadio`**
-в `MeshSession` выполняются через C-ядро (`MeshC`, инкремент 2). SwiftProtobuf
-остался как fallback при ошибке разбора (логируется) и для кодирования
-`set_owner`/`set_config` (полная fidelity секций при copy-modify-send).
+Кодирование исходящих пакетов, **декодирование входящего потока `FromRadio`** и
+**все admin-сообщения** (`set_owner`, `set_config` bluetooth/lora полной секции,
+`set_fixed_position`, `remove_fixed_position`) выполняются через C-ядро (`MeshC`,
+инкремент 2 + этап 2 Android-порта). SwiftProtobuf/protobuf-генерация **полностью
+удалены из клиента** (MeshtasticProto остался только в тестах для кросс-валидации):
+бинарник 12.7 МБ → 1.94 МБ. При ошибке разбора пакета — лог + hex-дамп в
+diagnostics (fallback-путь удалён; MeshC верифицирован живым дампом firmware 2.7.19
+и регрессионными тестами на реальных байтах).
 
 ## Протокол (кратко)
 

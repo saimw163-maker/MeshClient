@@ -57,7 +57,7 @@
 | Этап | Содержание | Оценка |
 |---|---|---|
 | 1. C-ядро под NDK ✅ **ВЫПОЛНЕНО** | CMake-сборка MeshC (`Sources/MeshC/CMakeLists.txt`), фикс asm-символов (`.S` + условный префикс `MESHC_SYM`), pure-C тесты (`Tests/MeshCCtests`, 800 099 проверок), скрипт `Scripts/run_ctests.sh` (host-прогон + ELF-кросс-сборка asm). Попутно найден и исправлен реальный баг: asm-декодер varint не проверял границы ввода (чтение за конец буфера на обрезанных данных) | 1–2 дня |
-| 2. Расширение MeshC | кодирование set_owner/set_config (убирает protobuf-зависимость клиента) | 2–3 дня |
+| 2. Расширение MeshC ✅ **ВЫПОЛНЕНО** | кодирование set_owner/set_config (bluetooth+lora полной секции, включая repeated ignore_incoming, pa_fan_disabled, fem_lna_mode, config_ok_to_mqtt)/set_fixed_position/remove_fixed_position; fallback-декодер и protobuf из MeshClientCore удалены (MeshtasticProto остался только в тестах для кросс-валидации); **бинарник 12.7 МБ → 1.94 МБ (-85%)**, bundle 14 МБ → 3.6 МБ; кросс-тест C-кодеров ↔ SwiftProtobuf | 2–3 дня |
 | 3. JNI-мост | byte[]/JSON-поверхность, артефакты AAR | 2–3 дня |
 | 4. Kotlin BLE + сессия | BluetoothGatt-транспорт (дренаж/пробник/watchdog/MTU), порт MeshSession | 1.5–2 недели |
 | 5. Foreground service + уведомления | connectedDevice-FS, каналы уведомлений | 3–5 дней |
