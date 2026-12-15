@@ -316,6 +316,72 @@ static void test_routing_and_nodeinfo(void) {
     EXPECT_U64(evt2.node_hops_away, 2, "nodeinfo: hops_away");
 }
 
+
+/* ------------------------------------------------------------------ */
+/* JSON-сериализация событий (JNI-мост, этап 3)                        */
+/* ------------------------------------------------------------------ */
+static void test_event_to_json(void) {
+    char buf[2048];
+    MeshcFromRadioEvent evt;
+
+    /* my_info с pio_env (перехваченный пакет из регрессии) */
+    static const uint8_t myInfo[] = {0x1a, 0x15, 0x08, 0x84, 0xbf, 0xa5, 0xdd, 0x0b, 0x40, 0x0c,
+                                     0x58, 0xf8, 0xeb, 0x01, 0x6a, 0x05,
+                                     't','b','e','a','m','x','n'};
+    bool ok = meshc_dec_from_radio(myInfo, sizeof(myInfo), &evt);
+    CHECK(ok, "json: my_info декодирован");
+    size_t n = meshc_event_to_json(&evt, buf, sizeof(buf));
+    CHECK(n > 0, "json: my_info сериализован");
+    CHECK(strstr(buf, "\"type\":1") != NULL, "json: type=MY_INFO");
+    CHECK(strstr(buf, "\"my_node_num\":3148439428") != NULL, "json: my_node_num");
+    CHECK(strstr(buf, "\"reboot_count\":12") != NULL, "json: reboot_count");
+
+    /* moduleConfig → type NONE → только {"type":0} */
+    static const uint8_t modCfg[] = {0x4a, 0x02, 0x42, 0x00};
+    ok = meshc_dec_from_radio(modCfg, sizeof(modCfg), &evt);
+    CHECK(ok, "json: moduleConfig декодирован");
+    n = meshc_event_to_json(&evt, buf, sizeof(buf));
+    CHECK(n > 0 && strcmp(buf, "{\"type\":0}") == 0, "json: NONE = только type");
+
+    /* MeshPacket: routing NAK (собираем как в test_routing_and_nodeinfo) */
+    uint8_t routing[8];
+    MeshcWriter rw;
+    meshc_writer_init(&rw, routing, sizeof(routing));
+    meshc_writer_put_tag(&rw, 3, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&rw, 3);
+    uint8_t data[32];
+    MeshcWriter dw;
+    meshc_writer_init(&dw, data, sizeof(data));
+    meshc_writer_put_tag(&dw, 1, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&dw, 5);
+    meshc_writer_put_message(&dw, 2, routing, rw.len);
+    uint8_t pkt[96];
+    MeshcWriter pw;
+    meshc_writer_init(&pw, pkt, sizeof(pkt));
+    meshc_writer_put_tag(&pw, 1, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, 555);
+    meshc_writer_put_tag(&pw, 6, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, 22);
+    meshc_writer_put_message(&pw, 4, data, dw.len);
+    uint8_t fr[160];
+    MeshcWriter fw;
+    meshc_writer_init(&fw, fr, sizeof(fr));
+    meshc_writer_put_message(&fw, 2, pkt, pw.len);
+    ok = meshc_dec_from_radio(fr, fw.len, &evt);
+    CHECK(ok, "json: routing-пакет декодирован");
+    n = meshc_event_to_json(&evt, buf, sizeof(buf));
+    CHECK(n > 0, "json: routing-пакет сериализован");
+    CHECK(strstr(buf, "\"pkt_from\":555") != NULL, "json: pkt_from");
+    CHECK(strstr(buf, "\"pkt_portnum\":5") != NULL, "json: pkt_portnum");
+    CHECK(strstr(buf, "\"routing_error\":3") != NULL, "json: routing_error");
+    CHECK(strstr(buf, "\"pkt_payload\":\"") != NULL, "json: payload hex");
+
+    /* Переполнение буфера → 0 */
+    char small[8];
+    n = meshc_event_to_json(&evt, small, sizeof(small));
+    CHECK(n == 0, "json: переполнение → 0");
+}
+
 int main(void) {
     printf("MeshCCtests: pure-C прогон ядра MeshC (host/Android)\n");
     test_varint_golden();
@@ -326,6 +392,7 @@ int main(void) {
     test_encode_goldens();
     test_reaction_decode();
     test_routing_and_nodeinfo();
+    test_event_to_json();
     printf("\nПроверок выполнено: %d\n", g_checks);
     if (g_failures == 0) {
         printf("ВСЕ C-ТЕСТЫ ПРОЙДЕНЫ ✓\n");

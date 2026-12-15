@@ -1024,6 +1024,190 @@ uint8_t meshc_evt_lora_ignore_incoming(const MeshcFromRadioEvent *evt,
     return n;
 }
 
+/* ---- Сериализация события в JSON ( JNI-мост) ---- */
+#include <stdarg.h>
+#include <stdio.h>
+
+typedef struct {
+    char *buf;
+    size_t cap;
+    size_t pos;
+    bool overflow;
+} MeshcJson;
+
+static void json_append(MeshcJson *j, const char *fmt, ...) {
+    if (j->overflow || j->pos >= j->cap) { j->overflow = true; return; }
+    va_list args;
+    va_start(args, fmt);
+    int n = vsnprintf(j->buf + j->pos, j->cap - j->pos, fmt, args);
+    va_end(args);
+    if (n < 0 || (size_t)n >= j->cap - j->pos) { j->overflow = true; return; }
+    j->pos += (size_t)n;
+}
+
+/* JSON-строка с экранированием " \ и управляющих символов; UTF-8 как есть */
+static void json_escape_str(MeshcJson *j, const char *s) {
+    json_append(j, "\"");
+    for (const uint8_t *p = (const uint8_t *)s; *p != 0 && !j->overflow; p++) {
+        if (*p == '"' || *p == '\\') {
+            json_append(j, "\\%c", (char)*p);
+        } else if (*p < 0x20) {
+            json_append(j, "\\u%04x", (unsigned)*p);
+        } else {
+            json_append(j, "%c", (char)*p);
+        }
+    }
+    json_append(j, "\"");
+}
+
+static void json_key_str(MeshcJson *j, const char *key, const char *val) {
+    json_append(j, ",\"%s\":", key);
+    json_escape_str(j, val);
+}
+
+static void json_hex(MeshcJson *j, const char *key, const uint8_t *data, size_t len) {
+    static const char digits[] = "0123456789abcdef";
+    json_append(j, ",\"%s\":\"", key);
+    for (size_t i = 0; i < len && !j->overflow; i++) {
+        json_append(j, "%c%c", digits[data[i] >> 4], digits[data[i] & 0xFu]);
+    }
+    json_append(j, "\"");
+}
+
+size_t meshc_event_to_json(const MeshcFromRadioEvent *evt, char *out, size_t cap) {
+    MeshcJson j = { .buf = out, .cap = cap, .pos = 0, .overflow = false };
+    json_append(&j, "{");
+    json_append(&j, "\"type\":%d", (int)evt->type);
+    switch (evt->type) {
+    case MESHC_EVT_MY_INFO:
+        json_append(&j, ",\"my_node_num\":%u", evt->my_node_num);
+        json_append(&j, ",\"reboot_count\":%u", evt->reboot_count);
+        json_append(&j, ",\"nodedb_count\":%u", evt->nodedb_count);
+        if (evt->device_id_len > 0) {
+            json_hex(&j, "device_id", evt->device_id, evt->device_id_len);
+        }
+        if (evt->firmware_edition >= 0) {
+            json_append(&j, ",\"firmware_edition\":%d", evt->firmware_edition);
+        }
+        break;
+    case MESHC_EVT_NODE_INFO:
+        json_append(&j, ",\"node_num\":%u", evt->node_num);
+        json_key_str(&j, "long_name", evt->long_name);
+        json_key_str(&j, "short_name", evt->short_name);
+        json_key_str(&j, "user_id", evt->user_id);
+        if (evt->node_channel > 0) json_append(&j, ",\"channel\":%u", evt->node_channel);
+        if (evt->snr != 0.0f) json_append(&j, ",\"snr\":%.2f", evt->snr);
+        if (evt->last_heard > 0) json_append(&j, ",\"last_heard\":%u", evt->last_heard);
+        if (evt->node_hops_away >= 0) {
+            json_append(&j, ",\"hops_away\":%d", evt->node_hops_away);
+        }
+        json_append(&j, ",\"via_mqtt\":%s", evt->via_mqtt ? "true" : "false");
+        if (evt->has_position) {
+            if (evt->has_latitude) json_append(&j, ",\"latitude_i\":%d", evt->latitude_i);
+            if (evt->has_longitude) json_append(&j, ",\"longitude_i\":%d", evt->longitude_i);
+            if (evt->has_altitude) json_append(&j, ",\"altitude\":%d", evt->altitude);
+        }
+        if (evt->has_device_metrics) {
+            if (evt->battery_level != UINT32_MAX) {
+                json_append(&j, ",\"battery_level\":%u", evt->battery_level);
+            }
+            if (!isnan(evt->voltage)) json_append(&j, ",\"voltage\":%.3f", evt->voltage);
+            if (!isnan(evt->channel_utilization)) {
+                json_append(&j, ",\"channel_utilization\":%.3f", evt->channel_utilization);
+            }
+            if (!isnan(evt->air_util_tx)) json_append(&j, ",\"air_util_tx\":%.3f", evt->air_util_tx);
+        }
+        if (evt->hw_model >= 0) json_append(&j, ",\"hw_model\":%d", evt->hw_model);
+        if (evt->role >= 0) json_append(&j, ",\"role\":%d", evt->role);
+        break;
+    case MESHC_EVT_CHANNEL:
+        json_append(&j, ",\"ch_index\":%u", evt->ch_index);
+        json_append(&j, ",\"ch_role\":%u", evt->ch_role);
+        json_key_str(&j, "ch_name", evt->ch_name);
+        if (evt->ch_psk_len > 0) json_hex(&j, "ch_psk", evt->ch_psk, evt->ch_psk_len);
+        break;
+    case MESHC_EVT_CONFIG_COMPLETE:
+        json_append(&j, ",\"config_complete_id\":%u", evt->config_complete_id);
+        break;
+    case MESHC_EVT_CONFIG:
+        if (evt->bluetooth_mode >= 0) {
+            json_append(&j, ",\"bluetooth_mode\":%d", evt->bluetooth_mode);
+            if (evt->bluetooth_fixed_pin != UINT32_MAX) {
+                json_append(&j, ",\"bluetooth_fixed_pin\":%u", evt->bluetooth_fixed_pin);
+            }
+        }
+        if (evt->lora_region >= 0) json_append(&j, ",\"lora_region\":%d", evt->lora_region);
+        if (evt->lora_modem_preset >= 0) {
+            json_append(&j, ",\"lora_modem_preset\":%d", evt->lora_modem_preset);
+        }
+        if (evt->lora_hop_limit != UINT32_MAX) {
+            json_append(&j, ",\"lora_hop_limit\":%u", evt->lora_hop_limit);
+        }
+        if (evt->lora_use_preset) json_append(&j, ",\"lora_use_preset\":true");
+        if (evt->lora_bandwidth != 0) json_append(&j, ",\"lora_bandwidth\":%u", evt->lora_bandwidth);
+        if (evt->lora_spread_factor != 0) json_append(&j, ",\"lora_spread_factor\":%u", evt->lora_spread_factor);
+        if (evt->lora_coding_rate != 0) json_append(&j, ",\"lora_coding_rate\":%u", evt->lora_coding_rate);
+        if (!isnan(evt->lora_frequency_offset) && evt->lora_frequency_offset != 0.0f) {
+            json_append(&j, ",\"lora_frequency_offset\":%.3f", evt->lora_frequency_offset);
+        }
+        if (evt->lora_tx_enabled) json_append(&j, ",\"lora_tx_enabled\":true");
+        if (evt->lora_tx_power != 0) json_append(&j, ",\"lora_tx_power\":%d", evt->lora_tx_power);
+        if (evt->lora_channel_num != 0) json_append(&j, ",\"lora_channel_num\":%u", evt->lora_channel_num);
+        if (evt->lora_override_duty_cycle) json_append(&j, ",\"lora_override_duty_cycle\":true");
+        if (evt->lora_sx126x_rx_boosted_gain) {
+            json_append(&j, ",\"lora_sx126x_rx_boosted_gain\":true");
+        }
+        if (evt->lora_pa_fan_disabled) json_append(&j, ",\"lora_pa_fan_disabled\":true");
+        if (evt->lora_ignore_incoming_count > 0) {
+            json_append(&j, ",\"lora_ignore_incoming\":[");
+            for (uint8_t i = 0; i < evt->lora_ignore_incoming_count && !j.overflow; i++) {
+                if (i > 0) json_append(&j, ",");
+                json_append(&j, "%u", evt->lora_ignore_incoming[i]);
+            }
+            json_append(&j, "]");
+        }
+        if (evt->lora_ignore_mqtt) json_append(&j, ",\"lora_ignore_mqtt\":true");
+        if (evt->lora_config_ok_to_mqtt) json_append(&j, ",\"lora_config_ok_to_mqtt\":true");
+        if (evt->lora_fem_lna_mode != 0) json_append(&j, ",\"lora_fem_lna_mode\":%u", evt->lora_fem_lna_mode);
+        if (evt->lora_serial_hal_only) json_append(&j, ",\"lora_serial_hal_only\":true");
+        if (evt->lora_transparent_mode) json_append(&j, ",\"lora_transparent_mode\":true");
+        if (evt->position_fixed >= 0) json_append(&j, ",\"position_fixed\":%d", evt->position_fixed);
+        break;
+    case MESHC_EVT_METADATA:
+        json_key_str(&j, "firmware_version", evt->firmware_version);
+        break;
+    case MESHC_EVT_MESH_PACKET:
+        json_append(&j, ",\"pkt_from\":%u", evt->pkt_from);
+        json_append(&j, ",\"pkt_to\":%u", evt->pkt_to);
+        json_append(&j, ",\"pkt_channel\":%u", evt->pkt_channel);
+        json_append(&j, ",\"pkt_id\":%u", evt->pkt_id);
+        json_append(&j, ",\"pkt_portnum\":%u", evt->pkt_portnum);
+        if (evt->pkt_payload != NULL && evt->pkt_payload_len > 0) {
+            json_hex(&j, "pkt_payload", evt->pkt_payload, evt->pkt_payload_len);
+        }
+        if (evt->pkt_request_id != 0) json_append(&j, ",\"pkt_request_id\":%u", evt->pkt_request_id);
+        if (evt->pkt_reply_id != 0) json_append(&j, ",\"pkt_reply_id\":%u", evt->pkt_reply_id);
+        if (evt->pkt_emoji_flag != 0) json_append(&j, ",\"pkt_emoji_flag\":%u", evt->pkt_emoji_flag);
+        if (evt->routing_error >= 0) json_append(&j, ",\"routing_error\":%d", evt->routing_error);
+        if (evt->is_admin_response) json_append(&j, ",\"is_admin_response\":true");
+        if (evt->has_pos_payload) {
+            json_append(&j, ",\"pos_latitude_i\":%d", evt->pos_latitude_i);
+            json_append(&j, ",\"pos_longitude_i\":%d", evt->pos_longitude_i);
+            if (evt->has_pos_altitude) json_append(&j, ",\"pos_altitude\":%d", evt->pos_altitude);
+        }
+        break;
+    default:
+        break; /* NONE и прочие — только type */
+    }
+    json_append(&j, "}");
+    if (j.overflow) {
+        out[0] = '\0';
+        return 0;
+    }
+    out[j.pos] = '\0';
+    return j.pos;
+}
+
 size_t meshc_evt_long_name(const MeshcFromRadioEvent *evt, char *out, size_t cap) {
     return copy_field(evt->long_name, out, cap);
 }

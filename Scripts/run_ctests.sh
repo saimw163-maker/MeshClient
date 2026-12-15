@@ -1,13 +1,15 @@
 #!/bin/bash
-# Сборка и прогон pure-C тестов MeshC на хосте +
-# компиляционная проверка всего ядра под Android (aarch64-linux-android24).
-# Полный прогон на устройстве/эмуляторе — после установки NDK (этап 3+).
+# Тесты ядра MeshC:
+#   1. Host-прогон pure-C тестов (clang, C11)
+#   2. Host-тест JNI-моста (JDK + dylib, если найден JDK с jni.h)
+#   3. Кросс-сборка под Android (NDN toolchain + cmake: libmeshc.a + libmeshc_jni.so)
+#      или compile-only проверка asm, если NDK не установлен.
 set -e
 cd "$(dirname "$0")/.."
 OUT=.build/ctests
 mkdir -p "$OUT"
 
-echo "=== Хост-сборка (clang, C11) ==="
+echo "=== 1. Хост-сборка pure-C тестов (clang, C11) ==="
 xcrun clang -std=c11 -O1 -Wall -Wextra \
     -ISources/MeshC/include \
     Sources/MeshC/src/mesh_proto.c \
@@ -15,35 +17,60 @@ xcrun clang -std=c11 -O1 -Wall -Wextra \
     Sources/MeshC/src/mesh_varint_asm.S \
     Tests/MeshCCtests/main.c \
     -o "$OUT/meshc_ctests_host"
-
 echo "=== Прогон (host) ==="
 "$OUT/meshc_ctests_host"
 
 echo
-echo "=== Кросс-компиляция под Android (compile-only, без NDK) ==="
-xcrun clang -target aarch64-linux-android24 -c Sources/MeshC/src/mesh_varint_asm.S \
-    -o "$OUT/mesh_varint_asm.android.o"
-SYMS=$(xcrun nm "$OUT/mesh_varint_asm.android.o" | grep varint | awk '{print $3}' | tr '\n' ' ')
-echo "  OK: mesh_varint_asm.S (ELF-символы: $SYMS)"
-
-# C-источники: полный cross-check требует заголовков Bionic (NDK).
-# Ядро — чистый C11 (только stdint/stdbool/stddef/string/math), поэтому
-# здесь выполняется компиляционная проверка через NDK, если он установлен.
-if [ -n "$ANDROID_NDK_HOME" ] && [ -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang" ]; then
-    NDJ_CLANG="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang"
-    for f in Sources/MeshC/src/mesh_proto.c Sources/MeshC/src/mesh_codec.c Tests/MeshCCtests/main.c; do
-        "$NDJ_CLANG" --target=aarch64-linux-android24 -std=c11 -O2 -Wall -Wextra \
-            -ISources/MeshC/include -c "$f" -o "$OUT/$(basename "$f" .c).android.o"
-        echo "  OK (NDK): $f"
-    done
+echo "=== 2. JNI-мост: host-тест (JDK) ==="
+JAVA_HOME_DETECTED="${JAVA_HOME:-}"
+if [ -z "$JAVA_HOME_DETECTED" ]; then
+    JAVA_HOME_DETECTED="$(/usr/libexec/java_home 2>/dev/null || true)"
+fi
+if [ -n "$JAVA_HOME_DETECTED" ] && [ -f "$JAVA_HOME_DETECTED/include/jni.h" ]; then
+    echo "  JDK: $JAVA_HOME_DETECTED"
+    xcrun clang -dynamiclib -std=c11 -O1 -Wall -Wextra \
+        -ISources/MeshC/include \
+        -I"$JAVA_HOME_DETECTED/include" -I"$JAVA_HOME_DETECTED/include/darwin" \
+        Sources/MeshC/JNI/mesh_jni.c \
+        Sources/MeshC/src/mesh_proto.c \
+        Sources/MeshC/src/mesh_codec.c \
+        Sources/MeshC/src/mesh_varint_asm.S \
+        -o "$OUT/libmeshc_jni.dylib"
+    mkdir -p "$OUT/jnitest"
+    "$JAVA_HOME_DETECTED/bin/javac" -d "$OUT/jnitest" \
+        Tests/MeshCJniTest/org/meshtastic/meshc/MeshCBridge.java
+    "$JAVA_HOME_DETECTED/bin/java" \
+        -Dmeshc.jni.lib="$PWD/$OUT/libmeshc_jni.dylib" \
+        -cp "$OUT/jnitest" org.meshtastic.meshc.MeshCBridge
 else
-    echo "  SKIP: C-кросс-компиляция — NDK не найден (ANDROID_NDK_HOME)."
-    echo "        Ядро — чистый C11; asm-часть проверена ELF-сборкой выше."
-    echo "        Полный прогон на устройстве — этап 3 (см. ANDROID_PORT_ANALYSIS.md)."
+    echo "  SKIP: JDK с jni.h не найден (JAVA_HOME)"
 fi
 
 echo
-echo "Все проверки пройдены. Запуск на устройстве — после установки NDK:"
-echo "  cmake -S Sources/MeshC -B build-android \\"
-echo "    -DCMAKE_TOOLCHAIN_FILE=\$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \\"
-echo "    -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24"
+echo "=== 3. Кросс-сборка под Android ==="
+NDK_HOME="${ANDROID_NDK_HOME:-$HOME/Library/Android/sdk/ndk/27.2.12479018}"
+if [ -d "$NDK_HOME" ] && [ -f "$NDK_HOME/build/cmake/android.toolchain.cmake" ]; then
+    echo "  NDK: $NDK_HOME"
+    cmake -S Sources/MeshC -B "$OUT/android" \
+        -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
+        -DANDROID_ABI=arm64-v8a \
+        -DANDROID_PLATFORM=android-24 \
+        -DMESHCT_BUILD_TESTS=ON \
+        -DMESHCT_BUILD_JNI=ON > /dev/null
+    cmake --build "$OUT/android" 2>&1 | grep -E 'error|warning: |Built target' | head -8
+    for f in libmeshc.a libmeshc_jni.so meshc_ctests; do
+        if [ -f "$OUT/android/$f" ]; then
+            echo "  артефакт: $f ($(stat -f%z "$OUT/android/$f") байт, $(file -b "$OUT/android/$f" | cut -d, -f1-2))"
+        fi
+    done
+else
+    echo "  NDK не найден — compile-only проверка asm (Apple clang, ELF-цель):"
+    xcrun clang -target aarch64-linux-android24 -c Sources/MeshC/src/mesh_varint_asm.S \
+        -o "$OUT/mesh_varint_asm.android.o"
+    SYMS=$(xcrun nm "$OUT/mesh_varint_asm.android.o" | grep varint | awk '{print $3}' | tr '\n' ' ')
+    echo "  OK: mesh_varint_asm.S (ELF-символы: $SYMS)"
+    echo "  Установка NDK: ~/Library/Android/sdk/ndk/27.2.12479018 (или ANDROID_NDK_HOME)"
+fi
+
+echo
+echo "Все проверки пройдены."

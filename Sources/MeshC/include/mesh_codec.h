@@ -263,6 +263,12 @@ size_t meshc_evt_device_id_hex(const MeshcFromRadioEvent *evt, char *out, size_t
 uint8_t meshc_evt_lora_ignore_incoming(const MeshcFromRadioEvent *evt,
                                        uint32_t *out, uint8_t cap);
 
+/* ---- JNI-мост (этап 3 Android-порта) ----
+   Сериализация события FromRadio в плоский JSON (для Kotlin-слоя:
+   org.json / любой парсер). Бинарные поля — hex-строки.
+   Возвращает длину записи (без NUL) или 0 при переполнении буфера. */
+size_t meshc_event_to_json(const MeshcFromRadioEvent *evt, char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

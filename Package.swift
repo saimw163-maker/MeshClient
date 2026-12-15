@@ -29,6 +29,9 @@ let package = Package(
         .target(
             name: "MeshC",
             path: "Sources/MeshC",
+            // JNI-мост (этап 3 Android-порта) — вне SPM: jni.h есть только
+            // в NDK/JDK; собирается через Sources/MeshC/CMakeLists.txt
+            exclude: ["JNI"],
             publicHeadersPath: "include"
         ),
         .executableTarget(

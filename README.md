@@ -109,6 +109,14 @@ golden/fuzz/errors varint, реальные сбойные пакеты из ж�
 reactions/routing/nodeinfo. Те же тесты собираются под Android NDK и Linux —
 этап порта описан в `ANDROID_PORT_ANALYSIS.md`.
 
+**JNI-мост для Android** (`Sources/MeshC/JNI/`, этап 3 порта):
+`meshc_event_to_json` — сериализация событий FromRadio в плоский JSON
+(бинарные поля — hex-строки); `mesh_jni.c` — 10 native-методов (кодек
+ToRadio + декод FromRadio→JSON); Kotlin-эталон API — `MeshCBridge.kt`.
+Сборка: `Sources/MeshC/CMakeLists.txt` + NDK r27c (артефакты `libmeshc.a`,
+`libmeshc_jni.so` ELF ARM64). Хост-JNI-тесты (`Tests/MeshCJniTest`, JDK)
+выполняются в том же `Scripts/run_ctests.sh`.
+
 Кодирование исходящих пакетов, **декодирование входящего потока `FromRadio`** и
 **все admin-сообщения** (`set_owner`, `set_config` bluetooth/lora полной секции,
 `set_fixed_position`, `remove_fixed_position`) выполняются через C-ядро (`MeshC`,

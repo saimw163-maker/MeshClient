@@ -24,3 +24,21 @@ if(MESHCT_BUILD_TESTS)
     enable_testing()
     add_test(NAME meshc_ctests COMMAND meshc_ctests)
 endif()
+
+# ---- JNI-мост (этап 3 Android-порта) ----
+# Android: jni.h в sysroot NDK (на пути поиска по умолчанию).
+# Хост: заголовки JDK через find_package(JNI) (JAVA_HOME).
+option(MESHCT_BUILD_JNI "Build JNI bridge (JNI headers: NDK or JDK)" OFF)
+if(MESHCT_BUILD_JNI)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Android")
+        set(MESHCT_JNI_INCLUDES "")
+    else()
+        find_package(JNI REQUIRED)
+        set(MESHCT_JNI_INCLUDES ${JNI_INCLUDE_DIRS})
+    endif()
+    add_library(meshc_jni SHARED JNI/mesh_jni.c)
+    target_link_libraries(meshc_jni PRIVATE meshc)
+    if(MESHCT_JNI_INCLUDES)
+        target_include_directories(meshc_jni PRIVATE ${MESHCT_JNI_INCLUDES})
+    endif()
+endif()
