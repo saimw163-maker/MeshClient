@@ -88,7 +88,10 @@ Sources/
   MeshClient/           # SwiftUI: sidebar (устройства/чаты), чат, статус
 Tests/
   MeshCTests/          # автономный прогон тестов MeshC (swift run MeshCTests)
+  MeshCCtests/         # pure-C тесты ядра (host/Android/Linux, без Swift)
+Scripts/run_ctests.sh    # сборка+прогон C-тестов + ELF-кросс-сборка под Android
 Scripts/make_app.sh     # сборка .app-бандла
+Sources/MeshC/CMakeLists.txt  # C-сборка ядра (host/Android NDK/Linux)
 third_party/meshtastic-protobufs/  # proto-источники (клонируется отдельно)
 tools/                          # protoc + swift-protobuf (инструменты генерации)
 ```
@@ -97,7 +100,14 @@ tools/                          # protoc + swift-protobuf (инструмент�
 
 ```bash
 swift run MeshCTests   # golden vectors + fuzz asm-vs-ref + кросс-валидация SwiftProtobuf
+./Scripts/run_ctests.sh  # pure-C тесты (~800k проверок) + проверка Android-сборки
 ```
+
+Pure-C набор (`Tests/MeshCCtests`) покрывает то же ядро без Swift-зависимостей:
+golden/fuzz/errors varint, реальные сбойные пакеты из живого дампа firmware
+2.7.19 (регрессия бага двойного пропуска LEN-полей), неизвестные LEN-поля,
+reactions/routing/nodeinfo. Те же тесты собираются под Android NDK и Linux —
+этап порта описан в `ANDROID_PORT_ANALYSIS.md`.
 
 Кодирование исходящих пакетов и **декодирование входящего потока `FromRadio`**
 в `MeshSession` выполняются через C-ядро (`MeshC`, инкремент 2). SwiftProtobuf
