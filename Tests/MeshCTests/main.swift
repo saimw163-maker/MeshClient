@@ -475,6 +475,182 @@ func testDecodeUnknownFieldsAreSkipped() throws {
     expectEqual(evt.my_node_num, UInt32(111), "my_node_num after unknown field")
 }
 
+// MARK: - Инкремент 2: расширенные поля MeshC-декодера
+
+func testDecodeExtendedNodeInfo() throws {
+    var pos = Position()
+    pos.latitudeI = 532443100   // 53.24431
+    pos.longitudeI = 501858300  // 50.18583
+    pos.altitude = 150
+    var metrics = DeviceMetrics()
+    metrics.batteryLevel = 87
+    metrics.voltage = Float(4.05)
+    metrics.channelUtilization = Float(0.12)
+    var user = User()
+    user.longName = "test-node"
+    user.role = .router
+    user.hwModel = .tloraV2
+    var ni = NodeInfo()
+    ni.num = 999
+    ni.user = user
+    ni.position = pos
+    ni.hopsAway = 2
+    ni.deviceMetrics = metrics
+    ni.channel = 3
+    ni.snr = 7.5
+    var fr = FromRadio()
+    fr.payloadVariant = .nodeInfo(ni)
+    let bytes = [UInt8](try fr.serializedData())
+    var evt = MeshcFromRadioEvent()
+    let ok = bytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+    }
+    check(ok, "decode extended nodeinfo")
+    expectEqual(evt.node_num, UInt32(999), "node_num")
+    check(evt.has_position && evt.has_latitude && evt.has_longitude, "position flags")
+    expectEqual(evt.latitude_i, Int32(532443100), "latitude_i")
+    expectEqual(evt.longitude_i, Int32(501858300), "longitude_i")
+    check(evt.has_altitude, "has_altitude")
+    expectEqual(evt.altitude, Int32(150), "altitude")
+    expectEqual(evt.node_hops_away, Int32(2), "hops_away")
+    check(evt.has_device_metrics, "device_metrics flag")
+    expectEqual(evt.battery_level, UInt32(87), "battery_level")
+    expectEqual(evt.voltage, Float(4.05), "voltage")
+    expectEqual(evt.channel_utilization, Float(0.12), "channel_utilization")
+    expectEqual(evt.role, Int32(2), "role (router)")
+    expectEqual(evt.hw_model, Int32(1), "hw_model (tloraV2)")
+    expectEqual(evt.node_channel, UInt32(3), "node_channel")
+}
+
+func testDecodeMyInfoExtended() throws {
+    var mi = MyNodeInfo()
+    mi.myNodeNum = 42
+    mi.rebootCount = 3
+    mi.nodedbCount = 5
+    mi.deviceID = Data([0xAA, 0xBB, 0xCC])
+    mi.firmwareEdition = .openSauce
+    var fr = FromRadio()
+    fr.payloadVariant = .myInfo(mi)
+    let bytes = [UInt8](try fr.serializedData())
+    var evt = MeshcFromRadioEvent()
+    let ok = bytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+    }
+    check(ok, "decode extended my_info")
+    expectEqual(evt.my_node_num, UInt32(42), "my_node_num")
+    expectEqual(evt.reboot_count, UInt32(3), "reboot_count")
+    expectEqual(evt.nodedb_count, UInt32(5), "nodedb_count")
+    expectEqual(evt.device_id_len, 3, "device_id_len")
+    var hexBuf = [Int8](repeating: 0, count: 8)
+    _ = hexBuf.withUnsafeMutableBufferPointer {
+        meshc_evt_device_id_hex(&evt, $0.baseAddress!, 8)
+    }
+    expectEqual(String(cString: hexBuf), "aabbcc", "device_id hex")
+    expectEqual(evt.firmware_edition, Int32(16), "firmware_edition (openSauce)")
+}
+
+func testDecodeConfigSections() throws {
+    // lora: region=9 (RU), preset=0 (LongFast), hop=7
+    var lora = Config.LoRaConfig()
+    lora.region = Config.LoRaConfig.RegionCode(rawValue: 9)!
+    lora.modemPreset = Config.LoRaConfig.ModemPreset(rawValue: 0)!
+    lora.hopLimit = 7
+    var cfg1 = Config()
+    cfg1.payloadVariant = .lora(lora)
+    var fr1 = FromRadio()
+    fr1.payloadVariant = .config(cfg1)
+
+    // position: fixed_position = true
+    var posCfg = Config.PositionConfig()
+    posCfg.fixedPosition = true
+    var cfg2 = Config()
+    cfg2.payloadVariant = .position(posCfg)
+    var fr2 = FromRadio()
+    fr2.payloadVariant = .config(cfg2)
+
+    // bluetooth: fixedPin=123456, mode=1
+    var bt = Config.BluetoothConfig()
+    bt.mode = .fixedPin
+    bt.fixedPin = 123456
+    var cfg3 = Config()
+    cfg3.payloadVariant = .bluetooth(bt)
+    var fr3 = FromRadio()
+    fr3.payloadVariant = .config(cfg3)
+
+    func decode(_ fr: FromRadio) throws -> MeshcFromRadioEvent {
+        let bytes = [UInt8](try fr.serializedData())
+        var evt = MeshcFromRadioEvent()
+        let ok = bytes.withUnsafeBufferPointer {
+            meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+        }
+        check(ok, "decode config section")
+        return evt
+    }
+
+    var evt = try decode(fr1)
+    expectEqual(evt.lora_region, Int32(9), "lora region")
+    expectEqual(evt.lora_modem_preset, Int32(0), "lora preset")
+    expectEqual(evt.lora_hop_limit, UInt32(7), "lora hop_limit")
+
+    evt = try decode(fr2)
+    expectEqual(evt.position_fixed, Int32(1), "position fixed")
+
+    evt = try decode(fr3)
+    expectEqual(evt.bluetooth_mode, Int32(1), "bluetooth mode")
+    expectEqual(evt.bluetooth_fixed_pin, UInt32(123456), "bluetooth fixed_pin")
+}
+
+func testDecodePositionApp() throws {
+    var pos = Position()
+    pos.latitudeI = 532443100
+    pos.longitudeI = 501858300
+    pos.altitude = 120
+    var data = DataMessage()
+    data.portnum = .positionApp
+    data.payload = try pos.serializedData()
+    var pkt = MeshPacket()
+    pkt.id = 11
+    pkt.from = 777
+    pkt.to = MESHC_BROADCAST_ADDR
+    pkt.decoded = data
+    var fr = FromRadio()
+    fr.payloadVariant = .packet(pkt)
+    let bytes = [UInt8](try fr.serializedData())
+    var evt = MeshcFromRadioEvent()
+    let ok = bytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+    }
+    check(ok, "decode POSITION_APP")
+    check(evt.has_pos_payload, "has_pos_payload")
+    expectEqual(evt.pos_latitude_i, Int32(532443100), "pos latitude")
+    expectEqual(evt.pos_longitude_i, Int32(501858300), "pos longitude")
+    check(evt.has_pos_altitude, "has_pos_altitude")
+    expectEqual(evt.pos_altitude, Int32(120), "pos altitude")
+}
+
+func testDecodeReplyId() throws {
+    // reply_id: Swift → MeshC
+    var data = DataMessage()
+    data.portnum = .textMessageApp
+    data.replyID = 0xABCD1234
+    data.payload = Data("hi".utf8)
+    var pkt = MeshPacket()
+    pkt.id = 21
+    pkt.from = 555
+    pkt.to = 3148439428
+    pkt.decoded = data
+    var fr = FromRadio()
+    fr.payloadVariant = .packet(pkt)
+    let bytes = [UInt8](try fr.serializedData())
+    var evt = MeshcFromRadioEvent()
+    let ok = bytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+    }
+    check(ok, "decode reply packet")
+    expectEqual(evt.pkt_reply_id, UInt32(0xABCD1234), "pkt_reply_id")
+    expectEqual(evt.pkt_id, UInt32(21), "pkt_id")
+}
+
 // ---- main ----
 
 print("MeshCTests: прогон C-ядра протокола")
@@ -489,6 +665,11 @@ runTest("encode/decode: reply_id ↔ SwiftProtobuf") { try testReplyIdCrossValid
 runTest("decode: my_info/node_info/channel/config/metadata") { try testDecodeMyInfoNodeInfoChannelConfig() }
 runTest("decode: routing error") { try testDecodeRoutingError() }
 runTest("decode: unknown fields skipped") { try testDecodeUnknownFieldsAreSkipped() }
+runTest("decode: extended node_info (pos/metrics/hops/role/hw)") { try testDecodeExtendedNodeInfo() }
+runTest("decode: extended my_info (device_id/edition)") { try testDecodeMyInfoExtended() }
+runTest("decode: config sections (lora/position/bluetooth)") { try testDecodeConfigSections() }
+runTest("decode: POSITION_APP payload") { try testDecodePositionApp() }
+runTest("decode: reply_id Swift→MeshC") { try testDecodeReplyId() }
 
 print("")
 print("Проверок выполнено: \(checksRun)")

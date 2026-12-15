@@ -111,10 +111,10 @@ struct DeviceSettingsView: View {
                         lonText = ""
                         altText = ""
                     }
-                    .disabled(session.positionConfig?.fixedPosition != true
+                    .disabled(session.positionFixed != true
                               && session.manualPosition == nil)
                 }
-                Text(session.positionConfig?.fixedPosition == true || session.manualPosition != nil
+                Text(session.positionFixed == true || session.manualPosition != nil
                      ? "Рация распространяет фиксированную позицию в mesh-сеть. «Сбросить» снимет фиксацию на рации и снова начнёт принимать позиции по GPS/broadcast."
                      : "Фиксированная позиция не задана (используется GPS, если он есть). После сохранения координаты жёстко фиксируются на карте: broadcast-позиции своей ноды будут игнорироваться, пока не нажмёте «Сбросить».")
                     .font(.caption)
@@ -219,13 +219,13 @@ struct DeviceSettingsView: View {
             if let lon = my.longitude { lonText = String(format: "%.6f", lon) }
             if let alt = my.altitude { altText = String(alt) }
         }
-        if let bt = session.bluetoothConfig {
-            btModeRaw = Int32(bt.mode.rawValue)
+        if let bt = session.bluetoothInfo {
+            btModeRaw = bt.modeRaw
             fixedPinText = bt.fixedPin > 0 ? String(bt.fixedPin) : ""
         }
-        if let lora = session.loraConfig {
-            loraRegionRaw = Int32(lora.region.rawValue)
-            modemPresetRaw = Int32(lora.modemPreset.rawValue)
+        if let lora = session.loraInfo {
+            loraRegionRaw = lora.regionRaw
+            modemPresetRaw = lora.modemPresetRaw
             hopLimitValue = Int(lora.hopLimit)
         }
     }

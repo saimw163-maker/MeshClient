@@ -49,10 +49,13 @@ public final class MeshSession: ObservableObject {
     @Published public var manualPosition: ManualPosition?
     /// Нода, подсвеченная в sidebar: выделение сохраняется при открытии карты
     @Published public var highlightedNodeNum: UInt32?
-    /// Текущие секции конфигурации рации (заполняются из дампа config)
-    @Published public var bluetoothConfig: Config.BluetoothConfig?
-    @Published public var loraConfig: Config.LoRaConfig?
-    @Published public var positionConfig: Config.PositionConfig?
+    /// Текущие секции конфигурации рации (заполняются из MeshC-событий/fallback)
+    @Published public var bluetoothInfo: RadioBluetoothInfo?
+    @Published public var loraInfo: RadioLoraInfo?
+    @Published public var positionFixed: Bool?
+    // Полные proto-секции для copy-modify-send в настройках (не для UI)
+    private var bluetoothConfigProto: Config.BluetoothConfig?
+    private var loraConfigProto: Config.LoRaConfig?
     /// Счётчик принятых пакетов во время дампа конфигурации (для прогресса)
     @Published public var configPacketsReceived = 0
 
@@ -352,7 +355,7 @@ public final class MeshSession: ObservableObject {
 
     /// Bluetooth: режим спаривания (+ фиксированный PIN). Bluetooth оставляем включённым.
     public func setBluetoothPairing(mode: Int32, fixedPin: UInt32) {
-        guard let current = bluetoothConfig else {
+        guard let current = bluetoothConfigProto else {
             lastError = "Конфигурация Bluetooth ещё не загружена"
             return
         }
@@ -369,7 +372,7 @@ public final class MeshSession: ObservableObject {
 
     /// LoRa: регион, modem preset, hop limit. Полная копия текущей секции.
     public func setLoRa(region: Int32, modemPreset: Int32, hopLimit: UInt32) {
-        guard var lora = loraConfig else {
+        guard var lora = loraConfigProto else {
             lastError = "Конфигурация LoRa ещё не загружена"
             return
         }
@@ -509,8 +512,11 @@ public final class MeshSession: ObservableObject {
             nodes.removeAll()
             deviceInfo = DeviceInfo(name: connectedDeviceName ?? "Meshtastic",
                                     connectedAt: Date())
-            bluetoothConfig = nil
-            loraConfig = nil
+            bluetoothInfo = nil
+            loraInfo = nil
+            positionFixed = nil
+            bluetoothConfigProto = nil
+            loraConfigProto = nil
             requestConfig()
             statusText = "Подключено. Запрашиваю базу узлов…"
             startConfigRetry()
@@ -576,7 +582,27 @@ public final class MeshSession: ObservableObject {
         }
     }
 
+    /// Основной путь: MeshC (C-ядро) разбирает FromRadio в событие.
+    /// При ошибке разбора — fallback на SwiftProtobuf (с логом).
     private func handleFromRadioBytes(_ data: Data) {
+        var evt = MeshcFromRadioEvent()
+        let ok = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
+            return meshc_dec_from_radio(base, data.count, &evt)
+        }
+        if ok {
+            if !configReady {
+                configPacketsReceived += 1
+                statusText = "Загружаю базу узлов… (\(configPacketsReceived) пакетов)"
+            }
+            applyEvent(evt)
+            return
+        }
+        Diagnostics.log("MeshC: decode failed (\(data.count) bytes) — fallback SwiftProtobuf")
+        handleFromRadioBytesFallback(data)
+    }
+
+    private func handleFromRadioBytesFallback(_ data: Data) {
         let fromRadio: FromRadio
         do {
             fromRadio = try FromRadio(serializedBytes: data)
@@ -675,17 +701,23 @@ public final class MeshSession: ObservableObject {
             // Дамп присылает секции конфигурации отдельными FromRadio.config
             switch config.payloadVariant {
             case .bluetooth(let bt):
-                bluetoothConfig = bt
+                bluetoothConfigProto = bt
+                bluetoothInfo = RadioBluetoothInfo(modeRaw: Int32(bt.mode.rawValue),
+                                                   fixedPin: bt.fixedPin,
+                                                   enabled: bt.enabled)
                 Diagnostics.log("MeshSession: config bluetooth, mode=\(bt.mode.rawValue) fixedPin=\(bt.fixedPin)")
                 pairingModeText = Self.pairingModeLabel(bt.mode)
                 pairingIsOpen = (bt.mode == .noPin)
                 deviceInfo.pairingModeText = Self.pairingModeLabel(bt.mode)
                 deviceInfo.pairingIsOpen = (bt.mode == .noPin)
             case .lora(let lora):
-                loraConfig = lora
+                loraConfigProto = lora
+                loraInfo = RadioLoraInfo(regionRaw: Int32(lora.region.rawValue),
+                                         modemPresetRaw: Int32(lora.modemPreset.rawValue),
+                                         hopLimit: lora.hopLimit)
                 Diagnostics.log("MeshSession: config lora, region=\(lora.region.rawValue) preset=\(lora.modemPreset.rawValue) hopLimit=\(lora.hopLimit)")
             case .position(let position):
-                positionConfig = position
+                positionFixed = position.fixedPosition
             default:
                 break // device/power/network/display/security/device_ui — не редактируем
             }
@@ -702,6 +734,268 @@ public final class MeshSession: ObservableObject {
 
         default:
             break // logRecord, queueStatus, fileInfo и пр. — не для MVP
+        }
+    }
+
+    // MARK: MeshC-события (основной путь разбора)
+
+    private func cString(_ cap: Int, _ body: (UnsafeMutablePointer<CChar>) -> Int) -> String {
+        var buf = [Int8](repeating: 0, count: cap)
+        let n = buf.withUnsafeMutableBufferPointer { body($0.baseAddress!) }
+        return n > 0 ? String(cString: buf) : ""
+    }
+
+    private func applyEvent(_ event: MeshcFromRadioEvent) {
+        var evt = event // изменяемая копия для C-аксессоров
+        switch evt.type {
+        case MESHC_EVT_MY_INFO:
+            Diagnostics.log("MeshSession: my_info, my_node_num=\(evt.my_node_num) [MeshC]")
+            myNodeNum = evt.my_node_num
+            deviceInfo.nodeNum = evt.my_node_num
+            deviceInfo.rebootCount = evt.reboot_count
+            deviceInfo.nodedbCount = evt.nodedb_count
+            if evt.device_id_len > 0 {
+                var hexBuf = [Int8](repeating: 0, count: 33)
+                _ = hexBuf.withUnsafeMutableBufferPointer {
+                    meshc_evt_device_id_hex(&evt, $0.baseAddress!, 33)
+                }
+                let hex = String(cString: hexBuf)
+                if !hex.isEmpty { deviceInfo.deviceID = hex }
+            }
+            if evt.firmware_edition >= 0 {
+                deviceInfo.firmwareEdition = Self.firmwareEditionLabel(evt.firmware_edition)
+            }
+            if nodes[myNodeNum] == nil {
+                nodes[myNodeNum] = MeshNode(num: myNodeNum, longName: "", shortName: "",
+                                            userID: String(format: "!%08x", myNodeNum), lastHeard: nil)
+            }
+
+        case MESHC_EVT_NODE_INFO:
+            var node = nodes[evt.node_num] ?? MeshNode(num: evt.node_num, longName: "", shortName: "",
+                                                       userID: String(format: "!%08x", evt.node_num),
+                                                       lastHeard: nil)
+            let longName = cString(64) { meshc_evt_long_name(&evt, $0, 64) }
+            let shortName = cString(16) { meshc_evt_short_name(&evt, $0, 16) }
+            let userID = cString(40) { meshc_evt_user_id(&evt, $0, 40) }
+            if !longName.isEmpty { node.longName = longName }
+            if !shortName.isEmpty { node.shortName = shortName }
+            if !userID.isEmpty { node.userID = userID }
+            if evt.last_heard > 0 {
+                node.lastHeard = Date(timeIntervalSince1970: TimeInterval(evt.last_heard))
+            }
+            if evt.node_channel > 0 { node.channel = evt.node_channel }
+            // Жёсткая блокировка ручной позиции своей ноды
+            let ownLocked = (evt.node_num == myNodeNum && manualPosition != nil)
+            if evt.has_latitude, evt.has_longitude, !ownLocked {
+                node.latitude = Double(evt.latitude_i) / 1e7
+                node.longitude = Double(evt.longitude_i) / 1e7
+                if evt.node_num == myNodeNum {
+                    Diagnostics.log(String(format: "nodeinfo: own node position → %.6f, %.6f [MeshC]",
+                                           node.latitude ?? 0, node.longitude ?? 0))
+                }
+            } else if ownLocked, evt.has_latitude, evt.has_longitude {
+                Diagnostics.log("nodeinfo: own node position IGNORED (manual lock)")
+            }
+            if evt.has_altitude, !ownLocked { node.altitude = evt.altitude }
+            if evt.snr != 0 { node.snr = evt.snr }
+            if evt.node_hops_away >= 0 { node.hopsAway = UInt32(evt.node_hops_away) }
+            node.viaMqtt = evt.via_mqtt
+            if evt.has_device_metrics {
+                if evt.battery_level != UInt32.max { node.batteryLevel = evt.battery_level }
+                if !evt.voltage.isNaN { node.voltage = evt.voltage }
+                if !evt.channel_utilization.isNaN, evt.channel_utilization > 0 {
+                    node.channelUtilization = evt.channel_utilization
+                }
+                if !evt.air_util_tx.isNaN, evt.air_util_tx > 0 { node.airUtilTx = evt.air_util_tx }
+            }
+            if evt.hw_model >= 0 { node.hwModelText = HardwareModelLabels.label(evt.hw_model) }
+            if evt.role >= 0 { node.roleText = Self.roleLabel(evt.role) }
+            nodes[evt.node_num] = node
+            nodeInfoCount += 1
+
+        case MESHC_EVT_CHANNEL:
+            let name = cString(48) { meshc_evt_channel_name(&evt, $0, 48) }
+            var pskBuf = [UInt8](repeating: 0, count: 32)
+            let pskLen = pskBuf.withUnsafeMutableBufferPointer {
+                meshc_evt_psk(&evt, $0.baseAddress!, 32)
+            }
+            channels[evt.ch_index] = ChannelInfo(index: evt.ch_index,
+                                                 name: name.isEmpty ? "channel \(evt.ch_index)" : name,
+                                                 uplinkEnabled: true,
+                                                 roleRaw: evt.ch_role,
+                                                 pskSize: pskLen,
+                                                 psk: Data(pskBuf.prefix(pskLen)))
+            Diagnostics.log("MeshSession: channel \(evt.ch_index) '\(name)' role=\(evt.ch_role) pskSize=\(pskLen) [MeshC]")
+
+        case MESHC_EVT_CONFIG_COMPLETE:
+            Diagnostics.log("MeshSession: config_complete_id=\(evt.config_complete_id), ожидали \(wantConfigID), узлов=\(nodes.count), nodeInfo=\(nodeInfoCount), каналов=\(channels.count) [MeshC]")
+            configReady = true
+            configRetryTask?.cancel()
+            statusText = "Готов к работе"
+            lastError = nil
+
+        case MESHC_EVT_CONFIG:
+            if evt.bluetooth_mode >= 0 {
+                var bt = Config.BluetoothConfig()
+                bt.mode = Config.BluetoothConfig.PairingMode(rawValue: Int(evt.bluetooth_mode)) ?? .randomPin
+                bt.fixedPin = evt.bluetooth_fixed_pin == UInt32.max ? 0 : evt.bluetooth_fixed_pin
+                bt.enabled = true
+                bluetoothConfigProto = bt
+                bluetoothInfo = RadioBluetoothInfo(modeRaw: evt.bluetooth_mode,
+                                                   fixedPin: bt.fixedPin,
+                                                   enabled: true)
+                pairingModeText = Self.pairingModeLabel(evt.bluetooth_mode)
+                pairingIsOpen = (evt.bluetooth_mode == 2)
+                deviceInfo.pairingModeText = pairingModeText
+                deviceInfo.pairingIsOpen = pairingIsOpen
+                Diagnostics.log("MeshSession: config bluetooth, mode=\(evt.bluetooth_mode) fixedPin=\(bt.fixedPin) [MeshC]")
+            }
+            if evt.lora_region >= 0 || evt.lora_modem_preset >= 0 || evt.lora_hop_limit != UInt32.max {
+                var lora = loraConfigProto ?? Config.LoRaConfig()
+                if evt.lora_region >= 0 {
+                    lora.region = Config.LoRaConfig.RegionCode(rawValue: Int(evt.lora_region)) ?? lora.region
+                }
+                if evt.lora_modem_preset >= 0 {
+                    lora.modemPreset = Config.LoRaConfig.ModemPreset(rawValue: Int(evt.lora_modem_preset)) ?? lora.modemPreset
+                }
+                if evt.lora_hop_limit != UInt32.max { lora.hopLimit = evt.lora_hop_limit }
+                loraConfigProto = lora
+                loraInfo = RadioLoraInfo(regionRaw: Int32(lora.region.rawValue),
+                                         modemPresetRaw: Int32(lora.modemPreset.rawValue),
+                                         hopLimit: lora.hopLimit)
+                Diagnostics.log("MeshSession: config lora, region=\(lora.region.rawValue) preset=\(lora.modemPreset.rawValue) hopLimit=\(lora.hopLimit) [MeshC]")
+            }
+            if evt.position_fixed >= 0 {
+                positionFixed = (evt.position_fixed != 0)
+            }
+
+        case MESHC_EVT_METADATA:
+            let fw = cString(32) { meshc_evt_firmware_version(&evt, $0, 32) }
+            if !fw.isEmpty {
+                firmwareVersion = fw
+                deviceInfo.firmwareVersion = fw
+                Diagnostics.log("MeshSession: metadata, firmware=\(fw) [MeshC]")
+            }
+
+        case MESHC_EVT_MESH_PACKET:
+            handlePacketEvent(evt)
+
+        default:
+            break // logRecord, queueStatus и пр. — не для MVP
+        }
+    }
+
+    private func handlePacketEvent(_ evt: MeshcFromRadioEvent) {
+        switch evt.pkt_portnum {
+        case UInt32(MESHC_PORT_TEXT_MESSAGE):
+            guard evt.pkt_from != myNodeNum else { return }
+            guard let payload = evt.pkt_payload else { return }
+            let payloadData = Data(bytes: payload, count: evt.pkt_payload_len)
+            guard let text = String(data: payloadData, encoding: .utf8) else { return }
+            let msg = ChatMessage(packetID: evt.pkt_id,
+                                  fromNode: evt.pkt_from,
+                                  text: text,
+                                  date: Date(),
+                                  isIncoming: true,
+                                  status: .delivered,
+                                  channelIndex: Int32(truncatingIfNeeded: evt.pkt_channel),
+                                  replyID: evt.pkt_reply_id != 0 ? evt.pkt_reply_id : nil)
+            if evt.pkt_to == MESHC_BROADCAST_ADDR {
+                appendChannelMessage(msg, channel: Int32(truncatingIfNeeded: evt.pkt_channel))
+            } else {
+                appendMessage(msg, to: evt.pkt_from)
+            }
+
+        case UInt32(MESHC_PORT_ROUTING):
+            let requestID = evt.pkt_request_id
+            let errorReason = evt.routing_error >= 0 ? Int(evt.routing_error) : nil
+            if let adminDesc = adminRequests[requestID] {
+                adminRequests.removeValue(forKey: requestID)
+                if let errorReason, errorReason != 0 {
+                    Diagnostics.log("admin NAK (\(adminDesc)): \(routingErrorText(errorReason)) [MeshC]")
+                    lastError = "Рация отклонила настройку (\(adminDesc)): \(routingErrorText(errorReason))"
+                    statusText = "Ошибка сохранения канала"
+                } else {
+                    Diagnostics.log("admin ACK (\(adminDesc)) [MeshC]")
+                    statusText = "Канал сохранён"
+                }
+                return
+            }
+            guard let nodeNum = pendingAcks[requestID] else { return }
+            if let errorReason, errorReason != 0 {
+                let isRemote = evt.pkt_from != myNodeNum
+                let source = evt.pkt_from == myNodeNum ? "ЛОКАЛЬНЫЙ (наша рация)" :
+                             (evt.pkt_from == nodeNum ? "УДАЛЁННЫЙ (нода-получатель)" : "unknown")
+                Diagnostics.log("routing NAK для пакета \(requestID): \(routingErrorText(errorReason)), источник: \(source), from=\(evt.pkt_from) [MeshC]")
+                let note: String
+                if isRemote, errorReason == 6 {
+                    note = "получатель отклонил: канал/ключ не совпадают"
+                } else {
+                    note = routingErrorText(errorReason)
+                }
+                updateMessageStatus(requestID, to: nodeNum, status: .failed, note: note)
+            } else {
+                Diagnostics.log("routing ACK для пакета \(requestID) [MeshC]")
+                updateMessageStatus(requestID, to: nodeNum, status: .delivered)
+            }
+            pendingAcks.removeValue(forKey: requestID)
+
+        case UInt32(MESHC_PORT_POSITION_APP):
+            if evt.pkt_from == myNodeNum, myNodeNum != 0, manualPosition == nil,
+               evt.has_pos_payload, var myNode = nodes[myNodeNum] {
+                myNode.latitude = Double(evt.pos_latitude_i) / 1e7
+                myNode.longitude = Double(evt.pos_longitude_i) / 1e7
+                if evt.has_pos_altitude { myNode.altitude = evt.pos_altitude }
+                myNode.lastHeard = Date()
+                nodes[myNodeNum] = myNode
+                Diagnostics.log(String(format: "position: own node updated from POSITION_APP → %.6f, %.6f [MeshC]",
+                                       myNode.latitude ?? 0, myNode.longitude ?? 0))
+            }
+
+        case UInt32(MESHC_PORT_ADMIN):
+            Diagnostics.log("admin response: \(evt.pkt_payload_len) bytes [MeshC]")
+
+        default:
+            break // position, nodeinfo и т.п. — позже
+        }
+    }
+
+    private static func pairingModeLabel(_ raw: Int32) -> String {
+        switch raw {
+        case 0: return "Random PIN (показывается на экране рации)"
+        case 1: return "Fixed PIN"
+        case 2: return "No PIN — открытый API (Just Works)"
+        default: return "Неизвестный режим (\(raw))"
+        }
+    }
+
+    private static func firmwareEditionLabel(_ raw: Int32) -> String? {
+        switch raw {
+        case 0: return "Vanilla (официальная)"
+        case 1: return "Smart Citizen"
+        case 16: return "Open Sauce"
+        case 17: return "DefCon"
+        case 18: return "Burning Man"
+        case 19: return "Hamvention"
+        default: return "Выпуск \(raw)"
+        }
+    }
+
+    private static func roleLabel(_ raw: Int32) -> String? {
+        switch raw {
+        case 0: return "Client"
+        case 1: return "Client (mute)"
+        case 2: return "Router"
+        case 3: return "Router (client)"
+        case 4: return "Repeater"
+        case 5: return "Tracker"
+        case 6: return "Sensor"
+        case 7: return "TAK"
+        case 8: return "Client (hidden)"
+        case 9: return "Lost & Found"
+        case 10: return "TAK Tracker"
+        case 11: return "Router (late)"
+        default: return "Неизвестная (\(raw))"
         }
     }
 

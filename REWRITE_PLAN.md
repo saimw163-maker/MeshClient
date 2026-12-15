@@ -15,8 +15,18 @@
     в обе стороны против SwiftProtobuf — **1 200 105 проверок, все зелёные**;
   - `MeshSession` переключён на MeshC для **кодирования** исходящих
     (want_config_id, личные/групповые сообщения, set_channel).
-- ⏳ **Инкремент 2:** декодирование FromRadio через MeshC в MeshSession
-  (кодек уже написан и протестирован; интеграция — следующий шаг).
+- ✅ **Инкремент 2 (выполнен):** декодирование FromRadio через MeshC:
+  - codec расширен: позиция (lat/lon/alt), hops_away, DeviceMetrics
+    (батарея/напряжение/утилизация), hw_model/role, device_id + firmware_edition,
+    секции config lora/region/preset/hop_limit и position.fixed_position,
+    bluetooth.fixed_pin, POSITION_APP payload, Data.reply_id;
+  - C-enum событий заменён на #define (Swift-импортёр превращал C-enum
+    в __C-структуру без кейсов);
+  - `MeshSession.applyEvent`/`handlePacketEvent` — основной путь разбора,
+    SwiftProtobuf оставлен как fallback при ошибке декодирования (с логом);
+  - настройки UI переведены на RadioBluetoothInfo/RadioLoraInfo/positionFixed;
+  - тесты: +5 сценариев (расширенный node_info/my_info, секции config,
+    POSITION_APP, reply_id) — всего 16 тестов, 1 200 149 проверок, все зелёные.
 - ⏳ **Инкремент 3 (вариант A2):** BLE-мост на Objective-C.
 
 ## Reality check (важно понимать до старта)

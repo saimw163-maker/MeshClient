@@ -128,6 +128,35 @@ public struct ManualPosition: Hashable {
     }
 }
 
+/// Bluetooth-настройки рации (сырые значения из события MeshC)
+public struct RadioBluetoothInfo: Hashable {
+    /// 0 = Random PIN, 1 = Fixed PIN, 2 = No PIN
+    public var modeRaw: Int32
+    public var fixedPin: UInt32
+    public var enabled: Bool
+
+    public init(modeRaw: Int32, fixedPin: UInt32, enabled: Bool = true) {
+        self.modeRaw = modeRaw
+        self.fixedPin = fixedPin
+        self.enabled = enabled
+    }
+}
+
+/// LoRa-настройки рации (сырые значения из события MeshC)
+public struct RadioLoraInfo: Hashable {
+    /// raw-значение RegionCode (0=unset, 1=US, 3=EU_868, 9=RU, ...)
+    public var regionRaw: Int32
+    /// raw-значение ModemPreset (0=LongFast, 4=MediumFast, ...)
+    public var modemPresetRaw: Int32
+    public var hopLimit: UInt32
+
+    public init(regionRaw: Int32, modemPresetRaw: Int32, hopLimit: UInt32) {
+        self.regionRaw = regionRaw
+        self.modemPresetRaw = modemPresetRaw
+        self.hopLimit = hopLimit
+    }
+}
+
 /// Роль канала в редакторе (зеркалит Channel.Role)
 public enum ChannelRole: Int32, CaseIterable, Identifiable {
     case disabled = 0

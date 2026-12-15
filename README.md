@@ -84,9 +84,10 @@ tools/                          # protoc + swift-protobuf (инструмент�
 swift run MeshCTests   # golden vectors + fuzz asm-vs-ref + кросс-валидация SwiftProtobuf
 ```
 
-Кодирование исходящих пакетов в `MeshSession` уже идёт через C-ядро (`MeshC`);
-декодирование FromRadio пока выполняет SwiftProtobuf (интеграция MeshC-декодера —
-следующий инкремент, кодек написан и покрыт тестами).
+Кодирование исходящих пакетов и **декодирование входящего потока `FromRadio`**
+в `MeshSession` выполняются через C-ядро (`MeshC`, инкремент 2). SwiftProtobuf
+остался как fallback при ошибке разбора (логируется) и для кодирования
+`set_owner`/`set_config` (полная fidelity секций при copy-modify-send).
 
 ## Протокол (кратко)
 

@@ -19,6 +19,7 @@ extern "C" {
 
 /* PortNum */
 #define MESHC_PORT_TEXT_MESSAGE 1u
+#define MESHC_PORT_POSITION_APP 3u
 #define MESHC_PORT_ROUTING 5u
 #define MESHC_PORT_ADMIN 6u
 
@@ -63,24 +64,27 @@ size_t meshc_enc_admin_set_channel(uint8_t *buf, size_t cap,
 
 /* ---- Декодирование FromRadio ---- */
 
-typedef enum {
-    MESHC_EVT_NONE = 0,
-    MESHC_EVT_MY_INFO,
-    MESHC_EVT_NODE_INFO,
-    MESHC_EVT_CHANNEL,
-    MESHC_EVT_CONFIG_COMPLETE,
-    MESHC_EVT_CONFIG,       /* bluetooth_mode */
-    MESHC_EVT_METADATA,     /* firmware_version */
-    MESHC_EVT_MESH_PACKET
-} MeshcEventType;
+/* Типы событий FromRadio. Именно #define, а не C-enum: Swift-импортёр
+   импортирует этот C-enum как __C-структуру без именованных кейсов. */
+#define MESHC_EVT_NONE 0
+#define MESHC_EVT_MY_INFO 1
+#define MESHC_EVT_NODE_INFO 2
+#define MESHC_EVT_CHANNEL 3
+#define MESHC_EVT_CONFIG_COMPLETE 4
+#define MESHC_EVT_CONFIG 5           /* bluetooth/lora/position секции */
+#define MESHC_EVT_METADATA 6         /* firmware_version */
+#define MESHC_EVT_MESH_PACKET 7
 
 typedef struct {
-    MeshcEventType type;
+    int32_t type;            /* MESHC_EVT_* */
 
     /* my_info */
     uint32_t my_node_num;
     uint32_t reboot_count;
     uint32_t nodedb_count;
+    uint8_t device_id[16];      /* MyNodeInfo.device_id */
+    size_t device_id_len;
+    int32_t firmware_edition;   /* -1 = не передано */
 
     /* node_info */
     uint32_t node_num;
@@ -91,6 +95,21 @@ typedef struct {
     uint32_t last_heard;
     float snr;
     bool via_mqtt;
+    int32_t node_hops_away;     /* -1 = не передано */
+    bool has_position;
+    bool has_latitude;
+    bool has_longitude;
+    bool has_altitude;
+    int32_t latitude_i;         /* широта, единицы 1e-7 градуса */
+    int32_t longitude_i;        /* долгота, единицы 1e-7 градуса */
+    int32_t altitude;
+    bool has_device_metrics;
+    uint32_t battery_level;     /* UINT32_MAX = не передано */
+    float voltage;              /* NaN = не передано */
+    float channel_utilization;  /* NaN = не передано */
+    float air_util_tx;          /* NaN = не передано */
+    int32_t hw_model;           /* -1 = не передано */
+    int32_t role;               /* -1 = не передано */
 
     /* channel */
     int32_t ch_index;
@@ -104,6 +123,11 @@ typedef struct {
 
     /* config */
     int32_t bluetooth_mode; /* -1 если не задан */
+    uint32_t bluetooth_fixed_pin; /* UINT32_MAX = не передан */
+    int32_t lora_region;         /* -1 = не передано */
+    int32_t lora_modem_preset;   /* -1 = не передано */
+    uint32_t lora_hop_limit;     /* UINT32_MAX = не передано */
+    int32_t position_fixed;      /* -1 = не передано */
 
     /* metadata */
     char firmware_version[32];
@@ -117,8 +141,16 @@ typedef struct {
     const uint8_t *pkt_payload; /* zero-copy: указывает во входной буфер */
     size_t pkt_payload_len;
     uint32_t pkt_request_id;
+    uint32_t pkt_reply_id;       /* Data.reply_id (0 = обычный пакет) */
     int32_t routing_error;      /* -1 если не routing-пакет */
     bool is_admin_response;     /* portnum == ADMIN_APP */
+
+    /* POSITION_APP payload (когда pkt_portnum == 3) */
+    bool has_pos_payload;
+    int32_t pos_latitude_i;
+    int32_t pos_longitude_i;
+    int32_t pos_altitude;
+    bool has_pos_altitude;
 } MeshcFromRadioEvent;
 
 /* Разбирает FromRadio. false — ошибка разбора.
@@ -134,6 +166,8 @@ size_t meshc_evt_channel_name(const MeshcFromRadioEvent *evt, char *out, size_t 
 size_t meshc_evt_firmware_version(const MeshcFromRadioEvent *evt, char *out, size_t cap);
 /* Копирует PSK без NUL; возвращает число скопированных байт. */
 size_t meshc_evt_psk(const MeshcFromRadioEvent *evt, uint8_t *out, size_t cap);
+/* device_id своей ноды в hex (строчными, без префикса); возвращает длину. */
+size_t meshc_evt_device_id_hex(const MeshcFromRadioEvent *evt, char *out, size_t cap);
 
 #ifdef __cplusplus
 }

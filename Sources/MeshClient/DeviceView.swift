@@ -121,11 +121,11 @@ struct DeviceView: View {
     }
 
     private func loraSummary() -> String? {
-        guard let lora = session.loraConfig else { return nil }
+        guard let lora = session.loraInfo else { return nil }
         let region = DeviceSettingsView.regionOptions
-            .first { $0.0 == Int32(lora.region.rawValue) }?.1 ?? "код \(lora.region.rawValue)"
+            .first { $0.0 == lora.regionRaw }?.1 ?? "код \(lora.regionRaw)"
         let preset = DeviceSettingsView.presetOptions
-            .first { $0.0 == Int32(lora.modemPreset.rawValue) }?.1 ?? "код \(lora.modemPreset.rawValue)"
+            .first { $0.0 == lora.modemPresetRaw }?.1 ?? "код \(lora.modemPresetRaw)"
         return "регион: \(region); preset: \(preset); hop limit: \(lora.hopLimit)"
     }
 

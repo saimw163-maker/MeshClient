@@ -21,6 +21,7 @@
  */
 #include "mesh_codec.h"
 #include <string.h>
+#include <math.h>
 
 /* ============================ Encode ============================ */
 
@@ -179,6 +180,87 @@ static void copy_str(char *dst, size_t dst_cap, const uint8_t *src, size_t src_l
     dst[n] = '\0';
 }
 
+static float fixed32_to_float(uint32_t bits) {
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+/* Position { latitude_i=1 sfixed32, longitude_i=2 sfixed32, altitude=3 int32 }
+   Выходные указатели могут быть NULL (поле пропускается). */
+static void parse_position_body(const uint8_t *msg, size_t len,
+                                bool *has_lat, int32_t *lat,
+                                bool *has_lon, int32_t *lon,
+                                bool *has_alt, int32_t *alt) {
+    MeshcReader r;
+    meshc_reader_init(&r, msg, len);
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return;
+        switch (field) {
+        case 1: /* latitude_i (sfixed32) */
+            if (wire != MESHC_WIRE_FIXED32) return;
+            {
+                int32_t v = (int32_t)meshc_reader_read_fixed32(&r);
+                if (has_lat) { *has_lat = true; *lat = v; }
+            }
+            break;
+        case 2: /* longitude_i (sfixed32) */
+            if (wire != MESHC_WIRE_FIXED32) return;
+            {
+                int32_t v = (int32_t)meshc_reader_read_fixed32(&r);
+                if (has_lon) { *has_lon = true; *lon = v; }
+            }
+            break;
+        case 3: /* altitude (int32 varint) */
+            if (wire != MESHC_WIRE_VARINT) return;
+            {
+                int32_t v = (int32_t)(int64_t)meshc_reader_read_varint(&r);
+                if (has_alt) { *has_alt = true; *alt = v; }
+            }
+            break;
+        default:
+            if (!meshc_reader_skip_field(&r, wire)) return;
+            break;
+        }
+        if (r.error) return;
+    }
+}
+
+/* DeviceMetrics { battery_level=1, voltage=2, channel_utilization=3, air_util_tx=4 } */
+static void parse_device_metrics_body(const uint8_t *msg, size_t len,
+                                      MeshcFromRadioEvent *evt) {
+    MeshcReader r;
+    meshc_reader_init(&r, msg, len);
+    evt->has_device_metrics = true;
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return;
+        switch (field) {
+        case 1: /* battery_level */
+            if (wire != MESHC_WIRE_VARINT) return;
+            evt->battery_level = (uint32_t)meshc_reader_read_varint(&r);
+            break;
+        case 2: /* voltage (float fixed32) */
+            if (wire != MESHC_WIRE_FIXED32) return;
+            evt->voltage = fixed32_to_float(meshc_reader_read_fixed32(&r));
+            break;
+        case 3: /* channel_utilization */
+            if (wire != MESHC_WIRE_FIXED32) return;
+            evt->channel_utilization = fixed32_to_float(meshc_reader_read_fixed32(&r));
+            break;
+        case 4: /* air_util_tx */
+            if (wire != MESHC_WIRE_FIXED32) return;
+            evt->air_util_tx = fixed32_to_float(meshc_reader_read_fixed32(&r));
+            break;
+        default:
+            if (!meshc_reader_skip_field(&r, wire)) return;
+            break;
+        }
+        if (r.error) return;
+    }
+}
+
 /* Routing { error_reason=3 } из payload routing-пакета */
 static void parse_routing_payload(const uint8_t *payload, size_t len,
                                   MeshcFromRadioEvent *evt) {
@@ -220,6 +302,10 @@ static bool parse_data_msg(const uint8_t *msg, size_t len,
             if (wire != MESHC_WIRE_FIXED32) return false;
             evt->pkt_request_id = meshc_reader_read_fixed32(&r);
             break;
+        case 7: /* reply_id (fixed32) */
+            if (wire != MESHC_WIRE_FIXED32) return false;
+            evt->pkt_reply_id = meshc_reader_read_fixed32(&r);
+            break;
         default:
             if (!meshc_reader_skip_field(&r, wire)) return false;
             break;
@@ -228,6 +314,17 @@ static bool parse_data_msg(const uint8_t *msg, size_t len,
     }
     if (evt->pkt_portnum == MESHC_PORT_ROUTING) {
         parse_routing_payload(evt->pkt_payload, evt->pkt_payload_len, evt);
+    }
+    if (evt->pkt_portnum == MESHC_PORT_POSITION_APP) {
+        bool hasLat = false, hasLon = false, hasAlt = false;
+        int32_t lat = 0, lon = 0, alt = 0;
+        parse_position_body(evt->pkt_payload, evt->pkt_payload_len,
+                            &hasLat, &lat, &hasLon, &lon, &hasAlt, &alt);
+        evt->has_pos_payload = hasLat || hasLon;
+        evt->pos_latitude_i = lat;
+        evt->pos_longitude_i = lon;
+        evt->has_pos_altitude = hasAlt;
+        evt->pos_altitude = alt;
     }
     if (evt->pkt_portnum == MESHC_PORT_ADMIN) {
         evt->is_admin_response = true;
@@ -284,6 +381,15 @@ static bool parse_my_info(const uint8_t *msg, size_t len,
     while (meshc_reader_has_more(&r)) {
         uint32_t field, wire;
         if (!meshc_reader_read_tag(&r, &field, &wire)) return false;
+        if (field == 12 && wire == MESHC_WIRE_LEN) { /* device_id */
+            size_t n = 0;
+            const uint8_t *p = meshc_reader_read_bytes(&r, &n);
+            if (p == NULL) return false;
+            size_t cp = n < sizeof(evt->device_id) ? n : sizeof(evt->device_id);
+            if (cp > 0) memcpy(evt->device_id, p, cp);
+            evt->device_id_len = cp;
+            continue;
+        }
         if (wire != MESHC_WIRE_VARINT) {
             if (!meshc_reader_skip_field(&r, wire)) return false;
             continue;
@@ -293,6 +399,7 @@ static bool parse_my_info(const uint8_t *msg, size_t len,
         case 1: evt->my_node_num = (uint32_t)v; break;
         case 8: evt->reboot_count = (uint32_t)v; break;
         case 15: evt->nodedb_count = (uint32_t)v; break;
+        case 14: evt->firmware_edition = (int32_t)(int64_t)v; break;
         default: break;
         }
         if (r.error) return false;
@@ -317,6 +424,13 @@ static bool parse_user(const uint8_t *msg, size_t len,
             case 2: copy_str(evt->long_name, sizeof(evt->long_name), p, n); break;
             case 3: copy_str(evt->short_name, sizeof(evt->short_name), p, n); break;
             default: break;
+            }
+        } else if (wire == MESHC_WIRE_VARINT && (field == 5 || field == 7)) {
+            int64_t v = (int64_t)meshc_reader_read_varint(&r);
+            if (field == 5) {
+                evt->hw_model = (int32_t)v;
+            } else {
+                evt->role = (int32_t)v;
             }
         } else {
             if (!meshc_reader_skip_field(&r, wire)) return false;
@@ -346,6 +460,17 @@ static bool parse_node_info(const uint8_t *msg, size_t len,
             if (!parse_user(p, n, evt)) return false;
             break;
         }
+        case 3: { /* position */
+            size_t n = 0;
+            const uint8_t *p = meshc_reader_read_bytes(&r, &n);
+            if (p == NULL) return false;
+            evt->has_position = true;
+            parse_position_body(p, n,
+                                &evt->has_latitude, &evt->latitude_i,
+                                &evt->has_longitude, &evt->longitude_i,
+                                &evt->has_altitude, &evt->altitude);
+            break;
+        }
         case 4: /* snr (fixed32 float) */
             if (wire != MESHC_WIRE_FIXED32) return false;
             {
@@ -366,6 +491,17 @@ static bool parse_node_info(const uint8_t *msg, size_t len,
         case 8: /* via_mqtt */
             if (wire != MESHC_WIRE_VARINT) return false;
             evt->via_mqtt = meshc_reader_read_varint(&r) != 0;
+            break;
+        case 6: { /* device_metrics */
+            size_t n = 0;
+            const uint8_t *p = meshc_reader_read_bytes(&r, &n);
+            if (p == NULL) return false;
+            parse_device_metrics_body(p, n, evt);
+            break;
+        }
+        case 9: /* hops_away */
+            if (wire != MESHC_WIRE_VARINT) return false;
+            evt->node_hops_away = (int32_t)meshc_reader_read_varint(&r);
             break;
         default:
             if (!meshc_reader_skip_field(&r, wire)) return false;
@@ -430,42 +566,89 @@ static bool parse_channel(const uint8_t *msg, size_t len,
     return true;
 }
 
-/* FromRadio.config (Config) — только bluetooth.mode */
+/* FromRadio.config (Config) — секции bluetooth(7), lora(6), position(2).
+   Остальные секции пропускаются. */
 static bool parse_config(const uint8_t *msg, size_t len,
                          MeshcFromRadioEvent *evt) {
     MeshcReader r;
     meshc_reader_init(&r, msg, len);
-    bool sawBluetooth = false;
+    bool sawBluetooth = false, sawLora = false, sawPosition = false;
     while (meshc_reader_has_more(&r)) {
         uint32_t field, wire;
         if (!meshc_reader_read_tag(&r, &field, &wire)) return false;
-        if (field == 7 && wire == MESHC_WIRE_LEN) { /* bluetooth */
+        if (wire != MESHC_WIRE_LEN ||
+            (field != 7 && field != 6 && field != 2)) {
+            if (!meshc_reader_skip_field(&r, wire)) return false;
+            continue;
+        }
+        size_t n = 0;
+        const uint8_t *p = meshc_reader_read_bytes(&r, &n);
+        if (p == NULL) return false;
+        if (field == 7) { /* bluetooth: mode=2, fixed_pin=3 */
             sawBluetooth = true;
-            size_t n = 0;
-            const uint8_t *p = meshc_reader_read_bytes(&r, &n);
-            if (p == NULL) return false;
             MeshcReader b;
             meshc_reader_init(&b, p, n);
             while (meshc_reader_has_more(&b)) {
                 uint32_t bf, bw;
                 if (!meshc_reader_read_tag(&b, &bf, &bw)) return false;
-                if (bf == 2 && bw == MESHC_WIRE_VARINT) { /* mode */
-                    evt->bluetooth_mode = (int32_t)meshc_reader_read_varint(&b);
-                } else {
-                    if (!meshc_reader_skip_field(&b, bw)) return false;
+                if (bw == MESHC_WIRE_VARINT && (bf == 2 || bf == 3)) {
+                    uint64_t v = meshc_reader_read_varint(&b);
+                    if (bf == 2) {
+                        evt->bluetooth_mode = (int32_t)v;
+                    } else {
+                        evt->bluetooth_fixed_pin = (uint32_t)v;
+                    }
+                } else if (!meshc_reader_skip_field(&b, bw)) {
+                    return false;
                 }
                 if (b.error) return false;
             }
-        } else {
-            if (!meshc_reader_skip_field(&r, wire)) return false;
+        } else if (field == 6) { /* lora: modem_preset=2, region=7, hop_limit=8 */
+            sawLora = true;
+            MeshcReader l;
+            meshc_reader_init(&l, p, n);
+            while (meshc_reader_has_more(&l)) {
+                uint32_t lf, lw;
+                if (!meshc_reader_read_tag(&l, &lf, &lw)) return false;
+                if (lw == MESHC_WIRE_VARINT && (lf == 2 || lf == 7 || lf == 8)) {
+                    uint64_t v = meshc_reader_read_varint(&l);
+                    if (lf == 2) {
+                        evt->lora_modem_preset = (int32_t)v;
+                    } else if (lf == 7) {
+                        evt->lora_region = (int32_t)v;
+                    } else {
+                        evt->lora_hop_limit = (uint32_t)v;
+                    }
+                } else if (!meshc_reader_skip_field(&l, lw)) {
+                    return false;
+                }
+                if (l.error) return false;
+            }
+        } else { /* position: fixed_position=3 */
+            sawPosition = true;
+            MeshcReader pos;
+            meshc_reader_init(&pos, p, n);
+            while (meshc_reader_has_more(&pos)) {
+                uint32_t pf, pw;
+                if (!meshc_reader_read_tag(&pos, &pf, &pw)) return false;
+                if (pw == MESHC_WIRE_VARINT && pf == 3) {
+                    evt->position_fixed = (int32_t)meshc_reader_read_varint(&pos);
+                } else if (!meshc_reader_skip_field(&pos, pw)) {
+                    return false;
+                }
+                if (pos.error) return false;
+            }
         }
         if (r.error) return false;
     }
-    /* proto3: mode=0 (randomPin) на проводе не передаётся —
-       если подсообщество bluetooth есть, считаем mode=default(0) */
-    if (sawBluetooth && evt->bluetooth_mode == -1) {
-        evt->bluetooth_mode = 0;
-    }
+    /* proto3: поля со значением по умолчанию на проводе не передаются —
+       если секция есть, недостающие поля считаем default */
+    if (sawBluetooth && evt->bluetooth_mode == -1) evt->bluetooth_mode = 0;
+    if (sawBluetooth && evt->bluetooth_fixed_pin == UINT32_MAX) evt->bluetooth_fixed_pin = 0;
+    if (sawLora && evt->lora_region == -1) evt->lora_region = 0;
+    if (sawLora && evt->lora_modem_preset == -1) evt->lora_modem_preset = 0;
+    if (sawLora && evt->lora_hop_limit == UINT32_MAX) evt->lora_hop_limit = 0;
+    if (sawPosition && evt->position_fixed == -1) evt->position_fixed = 0;
     return true;
 }
 
@@ -495,6 +678,20 @@ bool meshc_dec_from_radio(const uint8_t *data, size_t len, MeshcFromRadioEvent *
     evt->type = MESHC_EVT_NONE;
     evt->bluetooth_mode = -1;
     evt->routing_error = -1;
+    /* sentinel-значения «поле не передано» (proto3 optional / proto2) */
+    evt->firmware_edition = -1;
+    evt->node_hops_away = -1;
+    evt->battery_level = UINT32_MAX;
+    evt->voltage = NAN;
+    evt->channel_utilization = NAN;
+    evt->air_util_tx = NAN;
+    evt->hw_model = -1;
+    evt->role = -1;
+    evt->bluetooth_fixed_pin = UINT32_MAX;
+    evt->lora_region = -1;
+    evt->lora_modem_preset = -1;
+    evt->lora_hop_limit = UINT32_MAX;
+    evt->position_fixed = -1;
 
     MeshcReader r;
     meshc_reader_init(&r, data, len);
@@ -594,5 +791,16 @@ size_t meshc_evt_firmware_version(const MeshcFromRadioEvent *evt, char *out, siz
 size_t meshc_evt_psk(const MeshcFromRadioEvent *evt, uint8_t *out, size_t cap) {
     size_t n = evt->ch_psk_len < cap ? evt->ch_psk_len : cap;
     if (n > 0) memcpy(out, evt->ch_psk, n);
+    return n;
+}
+size_t meshc_evt_device_id_hex(const MeshcFromRadioEvent *evt, char *out, size_t cap) {
+    static const char digits[] = "0123456789abcdef";
+    size_t n = 0;
+    for (size_t i = 0; i < evt->device_id_len; i++) {
+        if (n + 3 > cap) break; /* 2 hex-символа + NUL */
+        out[n++] = digits[evt->device_id[i] >> 4];
+        out[n++] = digits[evt->device_id[i] & 0xFu];
+    }
+    out[n] = '\0';
     return n;
 }
