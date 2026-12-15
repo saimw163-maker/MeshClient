@@ -44,6 +44,12 @@ public struct MeshNode: Identifiable, Hashable {
         longName.isEmpty ? nodeIDString : longName
     }
 
+    /// Нода «в эфире»: её nodeinfo со свежим lastHeard слышен за заданное окно
+    public func isRecentlyHeard(window: TimeInterval = 3600, now: Date = Date()) -> Bool {
+        guard let lastHeard else { return false }
+        return lastHeard > now.addingTimeInterval(-window)
+    }
+
     /// Текст уровня батареи по правилам Meshtastic (101 = USB, 1001 = неизвестно)
     public var batteryText: String? {
         guard let batteryLevel else { return nil }
@@ -126,6 +132,42 @@ public struct ManualPosition: Hashable {
         self.longitude = longitude
         self.altitude = altitude
     }
+}
+
+/// Tapback-реакция: TEXT_MESSAGE с Data.emoji=1 и reply_id (формат
+/// проверен по web/Android-клиентам Meshtastic).
+public struct Reaction: Hashable, Codable {
+    /// Эмодзи (payload пакета, UTF-8)
+    public var emoji: String
+    /// Нода-отправитель реакции
+    public var fromNode: UInt32
+    /// id пакета-реакции (для корреляции ACK/NAK)
+    public var packetID: UInt32
+    public var date: Date
+    /// Статус доставки (для своей реакции: sending/delivered/failed)
+    public var status: MessageStatus
+
+    public init(emoji: String, fromNode: UInt32, packetID: UInt32,
+                date: Date, status: MessageStatus = .delivered) {
+        self.emoji = emoji
+        self.fromNode = fromNode
+        self.packetID = packetID
+        self.date = date
+        self.status = status
+    }
+}
+
+/// Агрегированная реакция для UI: один «чип» на эмодзи.
+public struct ReactionChip: Hashable, Identifiable {
+    /// Нормализованный эмодзи (без U+FE0F) — id чипа
+    public var id: String
+    public var emoji: String
+    /// Число уникальных нод, отреагировавших этим эмодзи
+    public var count: Int
+    /// Есть ли моя реакция (подсвечивается акцентом)
+    public var mine: Bool
+    /// Статус доставки моей реакции
+    public var myStatus: MessageStatus?
 }
 
 /// Bluetooth-настройки рации (сырые значения из события MeshC)

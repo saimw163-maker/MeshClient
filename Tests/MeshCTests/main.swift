@@ -651,6 +651,131 @@ func testDecodeReplyId() throws {
     expectEqual(evt.pkt_id, UInt32(21), "pkt_id")
 }
 
+func testReactionCodecRoundTrip() throws {
+    // Кодируем: MeshC → SwiftProtobuf
+    let emoji = "❤️"
+    let emojiBytes = Array(emoji.utf8)
+    var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+    let n = emojiBytes.withUnsafeBufferPointer { bytes -> Int in
+        var msg = MeshcTextMessage()
+        msg.packet_id = 31
+        msg.to = 1234
+        msg.channel = 1
+        msg.text = bytes.baseAddress
+        msg.text_len = bytes.count
+        msg.want_ack = true
+        msg.hop_limit = 3
+        msg.reply_id = 777
+        msg.has_reply_id = true
+        msg.emoji_flag = 1
+        return buf.withUnsafeMutableBufferPointer {
+            Int(meshc_enc_text_message($0.baseAddress!, $0.count, &msg))
+        }
+    }
+    check(n > 0, "reaction encoded")
+    let toRadio = try ToRadio(serializedBytes: Array(buf.prefix(Int(n))))
+    guard case .some(.packet(let pkt))? = toRadio.payloadVariant else {
+        failures.append("reaction: ожидали packet")
+        return
+    }
+    expectEqual(pkt.decoded.emoji, UInt32(1), "Data.emoji flag")
+    expectEqual(pkt.decoded.replyID, UInt32(777), "Data.reply_id")
+    expectEqual(String(data: pkt.decoded.payload, encoding: .utf8), emoji, "payload emoji")
+
+    // Декодируем: SwiftProtobuf → MeshC
+    var fr = FromRadio()
+    fr.payloadVariant = .packet(pkt)
+    let swiftBytes = [UInt8](try fr.serializedData())
+    var evt = MeshcFromRadioEvent()
+    let ok = swiftBytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, swiftBytes.count, &evt)
+    }
+    check(ok, "reaction decode")
+    expectEqual(evt.pkt_emoji_flag, UInt32(1), "evt emoji flag")
+    expectEqual(evt.pkt_reply_id, UInt32(777), "evt reply id")
+    let payload = Data(bytes: evt.pkt_payload!, count: evt.pkt_payload_len)
+    expectEqual(String(data: payload, encoding: .utf8), emoji, "evt payload emoji")
+}
+
+// MARK: - Регрессия: двойной пропуск LEN-полей (баг из живого дампа 2026-12-15)
+
+func testDecodeCapturedFailingPackets() throws {
+    // Реальные байты сбойных пакетов из diagnostics.log (firmware 2.7.19):
+    // секции moduleConfig/power и my_info с pio_env — LEN-поля,
+    // неизвестные парсеру (баг двойного пропуска в skip_field).
+    var myInfoWithPioEnv: [UInt8] = [0x1a, 0x15, 0x08, 0x84, 0xbf, 0xa5, 0xdd, 0x0b, 0x40, 0x0c,
+                                     0x58, 0xf8, 0xeb, 0x01, 0x6a, 0x05]
+    myInfoWithPioEnv += Array("tbeamxn".utf8)
+
+    let captured: [[UInt8]] = [
+        [0x4a, 0x02, 0x42, 0x00],
+        [0x4a, 0x02, 0x6a, 0x00],
+        [0x4a, 0x02, 0x1a, 0x00],
+        [0x4a, 0x02, 0x12, 0x00],
+        [0x4a, 0x02, 0x4a, 0x00],
+        [0x4a, 0x08, 0x32, 0x06, 0x08, 0xff, 0xff, 0xff, 0xff, 0x07],
+        [0x4a, 0x06, 0x62, 0x04, 0x10, 0x2d, 0x38, 0x01],
+        [0x4a, 0x04, 0x3a, 0x02, 0x48, 0x01],
+        [0x4a, 0x0c, 0x5a, 0x0a, 0x10, 0x0a, 0x18, 0xa9, 0x01, 0x20, 0x5f, 0x28, 0x84, 0x01],
+        [0x2a, 0x0f, 0x1a, 0x0d, 0x20, 0x3c, 0x30, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x38, 0xac, 0x02, 0x40, 0x0a],
+        myInfoWithPioEnv,
+    ]
+    for (i, packet) in captured.enumerated() {
+        var evt = MeshcFromRadioEvent()
+        let ok = packet.withUnsafeBufferPointer {
+            meshc_dec_from_radio($0.baseAddress!, packet.count, &evt)
+        }
+        check(ok, "captured packet #\(i) decodes (\(packet.count) bytes)")
+    }
+    // Последний пакет — my_info: проверяем, что распознан верно
+    var evt = MeshcFromRadioEvent()
+    _ = myInfoWithPioEnv.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, myInfoWithPioEnv.count, &evt)
+    }
+    expectEqual(evt.type, Int32(MESHC_EVT_MY_INFO), "my_info type from captured bytes")
+    expectEqual(evt.reboot_count, UInt32(12), "reboot_count from captured bytes")
+}
+
+func testDecodeUnknownLenFields() throws {
+    // my_info с pio_env + незнакомое LEN-поле в конце (как в живом дампе)
+    var mi = MyNodeInfo()
+    mi.myNodeNum = 3148439428
+    mi.rebootCount = 5
+    mi.pioEnv = "tbeamxn"
+    var fr = FromRadio()
+    fr.payloadVariant = .myInfo(mi)
+    var bytes = [UInt8](try fr.serializedData())
+    // Незнакомое поле: field 99, LEN 2, payload 00 00
+    // tag = (99 << 3) | 2 = 794 → varint: 0x9a 0x06, затем длина 0x02
+    bytes.append(contentsOf: [0x9a, 0x06, 0x02, 0x00, 0x00])
+    var evt = MeshcFromRadioEvent()
+    let ok = bytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+    }
+    check(ok, "my_info with pio_env + trailing unknown LEN field")
+    expectEqual(evt.my_node_num, UInt32(3148439428), "my_node_num preserved")
+    expectEqual(evt.reboot_count, UInt32(5), "reboot_count preserved")
+
+    // node_info с user.public_key (LEN, парсеру неизвестно)
+    var user = User()
+    user.longName = "with-pubkey"
+    user.publicKey = Data((0..<32).map { UInt8($0) })
+    var ni = NodeInfo()
+    ni.num = 42
+    ni.user = user
+    var fr2 = FromRadio()
+    fr2.payloadVariant = .nodeInfo(ni)
+    let bytes2 = [UInt8](try fr2.serializedData())
+    var evt2 = MeshcFromRadioEvent()
+    let ok2 = bytes2.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytes2.count, &evt2)
+    }
+    check(ok2, "node_info with user.public_key")
+    expectEqual(evt2.node_num, UInt32(42), "node_num preserved")
+    let longName = evtString(64) { meshc_evt_long_name(&evt2, $0, 64) }
+    expectEqual(longName, "with-pubkey", "long_name preserved")
+}
+
 // ---- main ----
 
 print("MeshCTests: прогон C-ядра протокола")
@@ -670,6 +795,9 @@ runTest("decode: extended my_info (device_id/edition)") { try testDecodeMyInfoEx
 runTest("decode: config sections (lora/position/bluetooth)") { try testDecodeConfigSections() }
 runTest("decode: POSITION_APP payload") { try testDecodePositionApp() }
 runTest("decode: reply_id Swift→MeshC") { try testDecodeReplyId() }
+runTest("codec: tapback reaction round-trip") { try testReactionCodecRoundTrip() }
+runTest("decode: captured failing packets (regression)") { try testDecodeCapturedFailingPackets() }
+runTest("decode: unknown LEN fields (pio_env, public_key)") { try testDecodeUnknownLenFields() }
 
 print("")
 print("Проверок выполнено: \(checksRun)")

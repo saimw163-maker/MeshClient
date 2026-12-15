@@ -9,6 +9,7 @@ struct ChatView: View {
     @FocusState private var inputFocused: Bool
     @State private var showNodeInfo = true
     @State private var replyTarget: ChatMessage?
+    @State private var showEmojiPicker = false
 
     private var node: MeshNode? {
         //Fallback-заглушка: панель информации показываем всегда при выборе ноды,
@@ -43,7 +44,18 @@ struct ChatView: View {
                                           onReply: { replyTarget = message },
                                           hopsAway: message.isIncoming
                                               ? session.nodes[message.fromNode]?.hopsAway
-                                              : nil)
+                                              : nil,
+                                          chips: session.reactionChips(convKey: "node:\(nodeNum)",
+                                                                       targetPacketID: message.packetID),
+                                          onQuickReact: { emoji in
+                                              session.sendReaction(toNode: nodeNum, emoji: emoji,
+                                                                   targetPacketID: message.packetID)
+                                          },
+                                          onToggleMine: { emoji in
+                                              session.removeMyReaction(convKey: "node:\(nodeNum)",
+                                                                       targetPacketID: message.packetID,
+                                                                       emoji: emoji)
+                                          })
                                 .id(message.id)
                         }
                     }
@@ -72,6 +84,20 @@ struct ChatView: View {
 
     private var inputBar: some View {
         HStack(spacing: 8) {
+            Button {
+                showEmojiPicker.toggle()
+            } label: {
+                Image(systemName: "face.smiling")
+            }
+            .buttonStyle(.borderless)
+            .help("Эмодзи")
+            .disabled(session.state != .connected)
+            .popover(isPresented: $showEmojiPicker, arrowEdge: .top) {
+                EmojiPickerView { emoji in
+                    draft += emoji
+                }
+            }
+
             TextField("Сообщение…", text: $draft, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(1...4)
@@ -148,6 +174,14 @@ struct MessageBubble: View {
     var onReply: (() -> Void)? = nil
     /// Хопов от отправителя (NodeInfo.hopsAway; показывается у входящих)
     var hopsAway: UInt32? = nil
+    /// Агрегированные реакции (tapback-чипы под пузырём)
+    var chips: [ReactionChip] = []
+    /// Быстрая реакция из контекст-меню
+    var onQuickReact: ((String) -> Void)? = nil
+    /// Снятие своей реакции (тап по чипу)
+    var onToggleMine: ((String) -> Void)? = nil
+
+    static let quickReactionEmojis = ["👍", "👎", "❤️", "😂", "🎉", "🔥", "✅", "❌", "❓", "🙏"]
 
     private var bubbleTextColor: Color {
         message.isIncoming ? .primary : .white
@@ -168,6 +202,35 @@ struct MessageBubble: View {
                         .padding(.horizontal, 4)
                 }
                 bubbleContent
+
+                if !chips.isEmpty {
+                    HStack(spacing: 4) {
+                        ForEach(chips) { chip in
+                            Button {
+                                if chip.mine { onToggleMine?(chip.emoji) }
+                            } label: {
+                                HStack(spacing: 2) {
+                                    Text(chip.emoji)
+                                    if chip.count > 1 {
+                                        Text("\(chip.count)")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .font(.caption)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(chip.mine
+                                    ? Color.accentColor.opacity(0.25)
+                                    : Color.secondary.opacity(0.12)))
+                                .overlay(Capsule().strokeBorder(
+                                    chip.mine ? Color.accentColor : Color.clear, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .help(chip.mine ? "Убрать мою реакцию" : "Реакций: \(chip.count)")
+                        }
+                    }
+                }
 
                 HStack(spacing: 4) {
                     Text(message.date, format: .dateTime.hour().minute())
@@ -218,6 +281,13 @@ struct MessageBubble: View {
                     onReply()
                 } label: {
                     Label("Ответить", systemImage: "arrowshape.turn.up.left")
+                }
+            }
+            if let onQuickReact {
+                Menu("Реакция") {
+                    ForEach(Self.quickReactionEmojis, id: \.self) { emoji in
+                        Button(emoji) { onQuickReact(emoji) }
+                    }
                 }
             }
             Button {

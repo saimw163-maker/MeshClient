@@ -41,6 +41,7 @@ typedef struct {
     uint32_t hop_limit;
     uint32_t reply_id;    /* id сообщения, на которое отвечает (0 = нет) */
     bool has_reply_id;
+    uint32_t emoji_flag;  /* Data.emoji: 1 = tapback-реакция (payload — эмодзи) */
 } MeshcTextMessage;
 
 /* ToRadio { packet: MeshPacket { decoded: Data { TEXT_MESSAGE_APP, text } } } */
@@ -142,6 +143,7 @@ typedef struct {
     size_t pkt_payload_len;
     uint32_t pkt_request_id;
     uint32_t pkt_reply_id;       /* Data.reply_id (0 = обычный пакет) */
+    uint32_t pkt_emoji_flag;     /* Data.emoji (0 = обычный текст, !=0 — реакция) */
     int32_t routing_error;      /* -1 если не routing-пакет */
     bool is_admin_response;     /* portnum == ADMIN_APP */
 

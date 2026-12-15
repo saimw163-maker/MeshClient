@@ -92,6 +92,15 @@ struct SidebarView: View {
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 } else {
+                    // Сводка приёмки: ноды, чей nodeinfo слышен за последний час
+                    HStack(spacing: 6) {
+                        Image(systemName: "dot.radiowaves.left.and.right")
+                        Text("Слышу за час: \(recentlyHeardCount) из \(visibleNodes.count)")
+                        Spacer()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                     ForEach(visibleNodes, id: \.num) { node in
                         ConversationRow(nodeNum: node.num,
                                         node: node,
@@ -137,9 +146,24 @@ struct SidebarView: View {
                                    lastHeard: messages.last?.date)
         }
         result.removeValue(forKey: session.myNodeNum)
-        return result.values.sorted {
-            $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+        return result.values.sorted { lhs, rhs in
+            let lRecent = lhs.isRecentlyHeard()
+            let rRecent = rhs.isRecentlyHeard()
+            // Слышимые за последний час — первыми
+            if lRecent != rRecent { return lRecent }
+            // Среди слышимых — сначала наиболее свежие
+            if lRecent, let l = lhs.lastHeard, let r = rhs.lastHeard {
+                return l > r
+            }
+            // Остальные — по имени
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
         }
+    }
+
+    /// Ноды, чей nodeinfo слышен за последний час («в эфире»):
+    /// lastHeard свежее, чем час назад
+    private var recentlyHeardCount: Int {
+        visibleNodes.filter { $0.isRecentlyHeard() }.count
     }
 
     /// Каналы из конфигурации (без отключённых) + каналы, в которых уже есть история
@@ -327,10 +351,36 @@ struct ConversationRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
-                Text(title)
-                    .font(.body)
-                    .fontWeight(isSelected ? .semibold : .regular)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    // Индикатор «в эфире»: nodeinfo слышен за последний час
+                    Circle()
+                        .fill(node?.isRecentlyHeard() == true ? Color.green : Color.clear)
+                        .frame(width: 7, height: 7)
+                        .help(node?.isRecentlyHeard() == true
+                              ? "В эфире: nodeinfo слышался за последний час"
+                              : "Позиция/nodeinfo не слышался за последний час")
+                    Text(title)
+                        .font(.body)
+                        .fontWeight(isSelected ? .semibold : .regular)
+                        .lineLimit(1)
+                    if let hops = node?.hopsAway {
+                        Text("\(hops) хоп.")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Color.secondary.opacity(0.12)))
+                            .help("Хопов от этой ноды до нас (NodeInfo.hops_away)")
+                    }
+                    if let lat = node?.latitude, let lon = node?.longitude,
+                       !(lat == 0 && lon == 0) {
+                        // У ноды есть геопозиция — она отображается на карте
+                        Image(systemName: "mappin")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .help(String(format: "Геопозиция: %.4f, %.4f — показывается на карте", lat, lon))
+                    }
+                }
                 Spacer()
                 if let lastMessage {
                     Text(lastMessage.date, style: .time)

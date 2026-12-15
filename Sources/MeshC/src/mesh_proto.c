@@ -182,10 +182,12 @@ bool meshc_reader_skip_field(MeshcReader *r, uint32_t wire_type) {
         meshc_reader_skip(r, 8);
         return !r->error;
     case MESHC_WIRE_LEN: {
+        /* read_bytes уже считал длину И сдвинул pos за payload —
+           повторный skip дал бы двойной пропуск и ошибку на концах
+           пакетов с неизвестными LEN-полями (pio_env, moduleConfig и т.п.) */
         size_t n = 0;
         const uint8_t *p = meshc_reader_read_bytes(r, &n);
         if (p == NULL) return false;
-        meshc_reader_skip(r, n);
         return !r->error;
     }
     case MESHC_WIRE_FIXED32:

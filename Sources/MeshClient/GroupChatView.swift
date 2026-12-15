@@ -10,6 +10,7 @@ struct GroupChatView: View {
     @FocusState private var inputFocused: Bool
     @State private var showEditor = false
     @State private var replyTarget: ChatMessage?
+    @State private var showEmojiPicker = false
 
     private var channelInfo: ChannelInfo {
         session.channels[channelIndex] ?? ChannelInfo(index: channelIndex,
@@ -38,7 +39,18 @@ struct GroupChatView: View {
                                 onReply: { replyTarget = message },
                                 hopsAway: message.isIncoming
                                     ? session.nodes[message.fromNode]?.hopsAway
-                                    : nil
+                                    : nil,
+                                chips: session.reactionChips(convKey: "chan:\(channelIndex)",
+                                                             targetPacketID: message.packetID),
+                                onQuickReact: { emoji in
+                                    session.sendReaction(toChannel: channelIndex, emoji: emoji,
+                                                         targetPacketID: message.packetID)
+                                },
+                                onToggleMine: { emoji in
+                                    session.removeMyReaction(convKey: "chan:\(channelIndex)",
+                                                             targetPacketID: message.packetID,
+                                                             emoji: emoji)
+                                }
                             )
                             .id(message.id)
                         }
@@ -125,6 +137,20 @@ struct GroupChatView: View {
 
     private var inputBar: some View {
         HStack(spacing: 8) {
+            Button {
+                showEmojiPicker.toggle()
+            } label: {
+                Image(systemName: "face.smiling")
+            }
+            .buttonStyle(.borderless)
+            .help("Эмодзи")
+            .disabled(session.state != .connected)
+            .popover(isPresented: $showEmojiPicker, arrowEdge: .top) {
+                EmojiPickerView { emoji in
+                    draft += emoji
+                }
+            }
+
             TextField("Сообщение в канал…", text: $draft, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(1...4)

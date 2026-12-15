@@ -31,6 +31,8 @@ public final class MeshSession: ObservableObject {
     @Published public var selection: ChatSelection?
     /// Сообщения групповых чатов по каналам (индекс канала → сообщения)
     @Published public var channelMessages: [Int32: [ChatMessage]] = [:]
+    /// Tapback-реакции: ключ "<convKey>|<targetPacketID>" → список реакций
+    @Published public var reactions: [String: [Reaction]] = [:]
     @Published public var lastError: String?
     /// Имя последнего (или текущего) устройства для авто-reconnect
     @Published public private(set) var connectedDeviceName: String?
@@ -77,6 +79,8 @@ public final class MeshSession: ObservableObject {
     private var pendingAcks: [UInt32: UInt32] = [:]
     /// packetID → описание админ-запроса (для корреляции ACK/NAK на set_channel и пр.)
     private var adminRequests: [UInt32: String] = [:]
+    /// packetID реакции → (ключ разговора, id целевого сообщения) — доставка
+    private var reactionPackets: [UInt32: (convKey: String, targetID: UInt32)] = [:]
     private var reconnectTask: Task<Void, Never>?
     private var lastConnectedDevice: DiscoveredDevice?
     private var cancellables = Set<AnyCancellable>()
@@ -85,6 +89,7 @@ public final class MeshSession: ObservableObject {
         let archive = store.load()
         conversations = archive.direct
         channelMessages = archive.channels
+        reactions = archive.reactions
 
         // Выделение в sidebar отдельно от правой панели:
         // .node → подсветить ноду; .map → сохранить подсветку ноды;
@@ -599,6 +604,9 @@ public final class MeshSession: ObservableObject {
             return
         }
         Diagnostics.log("MeshC: decode failed (\(data.count) bytes) — fallback SwiftProtobuf")
+        // Hex-дамп сбойного пакета — для диагностики парсера
+        let hex = data.prefix(48).map { String(format: "%02x", $0) }.joined(separator: " ")
+        Diagnostics.log("MeshC: failed packet hex: \(hex)")
         handleFromRadioBytesFallback(data)
     }
 
@@ -892,6 +900,17 @@ public final class MeshSession: ObservableObject {
             guard let payload = evt.pkt_payload else { return }
             let payloadData = Data(bytes: payload, count: evt.pkt_payload_len)
             guard let text = String(data: payloadData, encoding: .utf8) else { return }
+            // Tapback-реакция: Data.emoji != 0 + reply_id != 0 (формат web/Android)
+            if evt.pkt_emoji_flag != 0, evt.pkt_reply_id != 0 {
+                let convKey = evt.pkt_to == MESHC_BROADCAST_ADDR
+                    ? "chan:\(Int32(truncatingIfNeeded: evt.pkt_channel))"
+                    : "node:\(evt.pkt_from)"
+                addReaction(convKey: convKey, targetPacketID: evt.pkt_reply_id,
+                            Reaction(emoji: text, fromNode: evt.pkt_from,
+                                     packetID: evt.pkt_id, date: Date(), status: .delivered))
+                Diagnostics.log("reaction: received \(text) from \(evt.pkt_from) → target \(evt.pkt_reply_id) (\(convKey))")
+                return
+            }
             let msg = ChatMessage(packetID: evt.pkt_id,
                                   fromNode: evt.pkt_from,
                                   text: text,
@@ -909,6 +928,16 @@ public final class MeshSession: ObservableObject {
         case UInt32(MESHC_PORT_ROUTING):
             let requestID = evt.pkt_request_id
             let errorReason = evt.routing_error >= 0 ? Int(evt.routing_error) : nil
+            // Доставка моей реакции
+            if let reactionInfo = reactionPackets[requestID] {
+                reactionPackets.removeValue(forKey: requestID)
+                let status: MessageStatus = (errorReason != nil && errorReason != 0) ? .failed : .delivered
+                updateReactionStatus(convKey: reactionInfo.convKey,
+                                     targetPacketID: reactionInfo.targetID,
+                                     packetID: requestID, status: status)
+                Diagnostics.log("reaction: \(status == .failed ? "NAK" : "ACK") для пакета \(requestID)")
+                return
+            }
             if let adminDesc = adminRequests[requestID] {
                 adminRequests.removeValue(forKey: requestID)
                 if let errorReason, errorReason != 0 {
@@ -1192,7 +1221,142 @@ public final class MeshSession: ObservableObject {
     }
 
     private func persist() {
-        store.save(direct: conversations, channels: channelMessages)
+        store.save(direct: conversations, channels: channelMessages, reactions: reactions)
+    }
+
+    // MARK: Реакции (tapback)
+
+    /// Нормализация эмодзи для группировки: U+FE0F незначим («❤» == «❤️»)
+    static func reactionKey(_ emoji: String) -> String {
+        emoji.replacingOccurrences(of: "\u{FE0F}", with: "")
+    }
+
+    private func reactionStoreKey(_ convKey: String, _ targetPacketID: UInt32) -> String {
+        "\(convKey)|\(targetPacketID)"
+    }
+
+    /// Отправить реакцию в личном чате (узел-собеседник)
+    public func sendReaction(toNode nodeNum: UInt32, emoji: String, targetPacketID: UInt32) {
+        sendReactionPacket(to: nodeNum,
+                           channel: sendChannelFor(nodeNum: nodeNum),
+                           emoji: emoji, targetPacketID: targetPacketID,
+                           convKey: "node:\(nodeNum)")
+    }
+
+    /// Отправить реакцию в групповом чате (broadcast на канал)
+    public func sendReaction(toChannel channelIndex: Int32, emoji: String, targetPacketID: UInt32) {
+        sendReactionPacket(to: MESHC_BROADCAST_ADDR,
+                           channel: UInt32(max(0, channelIndex)),
+                           emoji: emoji, targetPacketID: targetPacketID,
+                           convKey: "chan:\(channelIndex)")
+    }
+
+    private func sendReactionPacket(to: UInt32, channel: UInt32, emoji: String,
+                                    targetPacketID: UInt32, convKey: String) {
+        guard state == .connected else {
+            lastError = "Рация не подключена"
+            return
+        }
+        let trimmed = emoji.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        let emojiBytes = Array(trimmed.utf8)
+        var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+        let n = emojiBytes.withUnsafeBufferPointer { bytes -> Int in
+            var msg = MeshcTextMessage()
+            msg.packet_id = packetID
+            msg.to = to
+            msg.channel = channel
+            msg.text = bytes.baseAddress
+            msg.text_len = bytes.count
+            msg.want_ack = true
+            msg.hop_limit = 3
+            msg.reply_id = targetPacketID
+            msg.has_reply_id = true
+            msg.emoji_flag = 1 // Data.emoji — tapback-флаг (не кодпоинт)
+            return buf.withUnsafeMutableBufferPointer {
+                Int(meshc_enc_text_message($0.baseAddress!, $0.count, &msg))
+            }
+        }
+        guard n > 0 else {
+            lastError = "MeshC: ошибка кодирования реакции"
+            return
+        }
+        ble.send(Data(buf.prefix(n)))
+        reactionPackets[packetID] = (convKey, targetPacketID)
+        // Оптимистично добавляем свою реакцию
+        addReaction(convKey: convKey, targetPacketID: targetPacketID,
+                    Reaction(emoji: trimmed, fromNode: myNodeNum,
+                             packetID: packetID, date: Date(), status: .sending))
+        Diagnostics.log("reaction: send \(trimmed) → target \(targetPacketID) (\(convKey))")
+    }
+
+    /// Агрегированные чипы для UI: по одному на эмодзи, count — уникальные ноды
+    public func reactionChips(convKey: String, targetPacketID: UInt32) -> [ReactionChip] {
+        guard let list = reactions[reactionStoreKey(convKey, targetPacketID)], !list.isEmpty else {
+            return []
+        }
+        var order: [String] = []
+        var groups: [String: (emoji: String, nodes: [UInt32], mine: Bool, status: MessageStatus?)] = [:]
+        for r in list {
+            let key = Self.reactionKey(r.emoji)
+            var group = groups[key] ?? (emoji: r.emoji, nodes: [], mine: false, status: nil)
+            if groups[key] == nil { order.append(key) }
+            if !group.nodes.contains(r.fromNode) {
+                group.nodes.append(r.fromNode)
+            }
+            if r.fromNode == myNodeNum {
+                group.mine = true
+                group.status = r.status
+            }
+            groups[key] = group
+        }
+        return order.compactMap { key in
+            guard let g = groups[key] else { return nil }
+            return ReactionChip(id: key, emoji: g.emoji, count: g.nodes.count,
+                                mine: g.mine, myStatus: g.status)
+        }
+    }
+
+    private func addReaction(convKey: String, targetPacketID: UInt32, _ reaction: Reaction) {
+        let key = reactionStoreKey(convKey, targetPacketID)
+        let normKey = Self.reactionKey(reaction.emoji)
+        var list = reactions[key] ?? []
+        // Та же нода + тот же эмодзи — заменяем запись (по одной на ноду)
+        if let idx = list.firstIndex(where: {
+            $0.fromNode == reaction.fromNode && Self.reactionKey($0.emoji) == normKey
+        }) {
+            list[idx] = reaction
+        } else {
+            list.append(reaction)
+        }
+        reactions[key] = list
+        persist()
+    }
+
+    private func updateReactionStatus(convKey: String, targetPacketID: UInt32,
+                                      packetID: UInt32, status: MessageStatus) {
+        let key = reactionStoreKey(convKey, targetPacketID)
+        guard var list = reactions[key],
+              let idx = list.firstIndex(where: { $0.packetID == packetID }) else { return }
+        list[idx].status = status
+        reactions[key] = list
+        persist()
+    }
+
+    /// Снять свою реакцию (локально: пакета «отзыв реакции» в Meshtastic нет,
+    /// другие ноды продолжают показывать свою — так же делает Android-клиент)
+    public func removeMyReaction(convKey: String, targetPacketID: UInt32, emoji: String) {
+        let key = reactionStoreKey(convKey, targetPacketID)
+        let normKey = Self.reactionKey(emoji)
+        guard var list = reactions[key] else { return }
+        list.removeAll { $0.fromNode == myNodeNum && Self.reactionKey($0.emoji) == normKey }
+        if list.isEmpty {
+            reactions[key] = nil
+        } else {
+            reactions[key] = list
+        }
+        persist()
     }
 }
 

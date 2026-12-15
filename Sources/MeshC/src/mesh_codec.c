@@ -30,7 +30,8 @@ static size_t enc_data(uint8_t *buf, size_t cap, uint32_t portnum,
                        const uint8_t *payload, size_t payload_len,
                        bool want_response, uint32_t request_id,
                        bool has_request_id,
-                       uint32_t reply_id, bool has_reply_id) {
+                       uint32_t reply_id, bool has_reply_id,
+                       uint32_t emoji_flag) {
     MeshcWriter w;
     meshc_writer_init(&w, buf, cap);
     meshc_writer_put_tag(&w, 1, MESHC_WIRE_VARINT);
@@ -50,6 +51,10 @@ static size_t enc_data(uint8_t *buf, size_t cap, uint32_t portnum,
     if (has_reply_id) {
         meshc_writer_put_tag(&w, 7, MESHC_WIRE_FIXED32); /* reply_id */
         meshc_writer_put_fixed32(&w, reply_id);
+    }
+    if (emoji_flag != 0) {
+        meshc_writer_put_tag(&w, 8, MESHC_WIRE_FIXED32); /* Data.emoji (tapback) */
+        meshc_writer_put_fixed32(&w, emoji_flag);
     }
     return w.overflow ? 0 : w.len;
 }
@@ -104,7 +109,8 @@ size_t meshc_enc_text_message(uint8_t *buf, size_t cap, const MeshcTextMessage *
                                MESHC_PORT_TEXT_MESSAGE,
                                msg->text, msg->text_len,
                                false, 0, false,
-                               msg->reply_id, msg->has_reply_id);
+                               msg->reply_id, msg->has_reply_id,
+                               msg->emoji_flag);
     if (data_len == 0 && msg->text_len > 0) return 0;
 
     uint8_t pkt_buf[MESHC_MAX_MSG_LEN];
@@ -157,7 +163,7 @@ size_t meshc_enc_admin_set_channel(uint8_t *buf, size_t cap,
                                    MESHC_PORT_ADMIN,
                                    admin_buf, a.len,
                                    true, 0, false,
-                                   0, false);
+                                   0, false, 0);
         if (data_len == 0) return 0;
 
         /* MeshPacket { to=my_node_num, decoded, id } — локальная нода, без ack */
@@ -305,6 +311,10 @@ static bool parse_data_msg(const uint8_t *msg, size_t len,
         case 7: /* reply_id (fixed32) */
             if (wire != MESHC_WIRE_FIXED32) return false;
             evt->pkt_reply_id = meshc_reader_read_fixed32(&r);
+            break;
+        case 8: /* Data.emoji (tapback-флаг) */
+            if (wire != MESHC_WIRE_FIXED32) return false;
+            evt->pkt_emoji_flag = meshc_reader_read_fixed32(&r);
             break;
         default:
             if (!meshc_reader_skip_field(&r, wire)) return false;
