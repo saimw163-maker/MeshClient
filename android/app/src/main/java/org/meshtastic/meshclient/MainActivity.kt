@@ -2,9 +2,12 @@ package org.meshtastic.meshclient
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -12,77 +15,59 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import java.io.File
 
 /**
- * Debug-консоль этапа 4: подключение к рации, загрузка базы узлов,
- * отправка broadcast-сообщения, лог событий.
- *
- * Полноценный UI (чаты, каналы, настройки, карта) — этап 6 (Compose).
+ * Debug-консоль этапа 5: UI работает через [MeshtasticService]
+ * (foreground-сервис держит BLE и сессию в фоне). Состояние
+ * опрашивается раз в секунду — для отладочной консоли этого достаточно;
+ * полноценный реактивный UI — этап 6 (Compose + StateFlow).
  */
 class MainActivity : Activity() {
 
-    private lateinit var ble: MeshtasticBle
-    private lateinit var session: MeshSession
+    private val service: MeshtasticService? get() = MeshtasticService.instance
+
     private lateinit var statusView: TextView
     private lateinit var devicesLayout: LinearLayout
     private lateinit var nodesView: TextView
     private lateinit var logView: TextView
     private lateinit var messageInput: EditText
     private val logLines = ArrayDeque<String>()
+    private val uiHandler = Handler(Looper.getMainLooper())
+
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            refreshFromService()
+            uiHandler.postDelayed(this, 1_000)
+        }
+    }
 
     @SuppressLint("MissingPermission")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Diagnostics.init(this)
 
-        ble = MeshtasticBle(this)
-        val store = ChatStore(File(filesDir, "chats.json"))
-        session = MeshSession(
-            transport = MeshSession.Transport { data -> ble.send(data) },
-            store = store,
-        )
-        wireCallbacks()
-        setContentView(buildUi())
+        // Foreground-сервис: BLE + сессия живут независимо от Activity
+        startForegroundService(Intent(this, MeshtasticService::class.java))
         requestNeededPermissions()
 
+        setContentView(buildUi())
         Diagnostics.addListener { line ->
             runOnUiThread { appendLog(line) }
         }
+        Diagnostics.log("MainActivity: onCreate")
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        Diagnostics.log("MainActivity: onDestroy")
-        ble.dispose()
+    override fun onStart() {
+        super.onStart()
+        uiHandler.post(pollRunnable)
     }
 
-    @SuppressLint("MissingPermission")
-    private fun wireCallbacks() {
-        ble.onDiscovered = { devices ->
-            runOnUiThread { renderDevices(devices) }
-        }
-        ble.onStateChanged = { state ->
-            runOnUiThread { refreshStatus("BLE: $state") }
-        }
-        ble.onConnectionChanged = { connected ->
-            session.handleConnectionChanged(connected)
-            runOnUiThread { refreshStatus() }
-        }
-        ble.onFromRadioData = { data ->
-            // Колбэки уже на main-потоке (MeshtasticBle постит на main)
-            session.handleFromRadioBytes(data)
-            refreshStatus()
-        }
-        ble.onError = { message ->
-            runOnUiThread {
-                statusView.text = message
-                appendLog("ERROR: $message")
-            }
-        }
+    override fun onStop() {
+        super.onStop()
+        uiHandler.removeCallbacks(pollRunnable)
     }
 
-    // MARK: UI (программная верстка — без зависимостей, этап 6 заменит на Compose)
+    // MARK: UI (программная верстка; этап 6 заменит на Compose)
 
     private fun buildUi(): View {
         val root = LinearLayout(this).apply {
@@ -93,13 +78,20 @@ class MainActivity : Activity() {
         statusView = TextView(this).apply {
             textSize = 15f
             setPadding(0, 0, 0, 16)
-            text = "Bluetooth не инициализирован"
+            text = "Запуск BLE-сервиса…"
         }
         root.addView(statusView)
 
         val scanButton = Button(this).apply {
             text = "Сканировать рации"
-            setOnClickListener { ble.startScanning() }
+            setOnClickListener {
+                val svc = service
+                if (svc == null) {
+                    appendLog("Сервис ещё не запущен — повторите")
+                } else {
+                    svc.ble.startScanning()
+                }
+            }
         }
         root.addView(scanButton)
 
@@ -126,12 +118,12 @@ class MainActivity : Activity() {
             text = "Отправить"
             setOnClickListener {
                 val text = messageInput.text.toString()
-                if (text.isNotBlank()) {
-                    val channel = session.channelsSnapshot()
+                val svc = service
+                if (text.isNotBlank() && svc != null) {
+                    val channel = svc.session.channelsSnapshot()
                         .firstOrNull { it.isPrimary && !it.isDisabled }?.index ?: 0
-                    session.sendText(channel, text)
+                    svc.session.sendText(channel, text)
                     messageInput.setText("")
-                    refreshStatus()
                 }
             }
         }
@@ -143,10 +135,6 @@ class MainActivity : Activity() {
         val scrollContent = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
         }
-        // Переносим всё в скролл (status — первым)
-        root.removeAllViews()
-        root.addView(statusView)
-        root.addView(scanButton)
         scrollContent.addView(devicesLayout)
         scrollContent.addView(nodesView)
         scrollContent.addView(messageRow)
@@ -154,7 +142,6 @@ class MainActivity : Activity() {
             textSize = 10f
             typeface = Typeface.MONOSPACE
             setPadding(0, 16, 0, 0)
-            setTextIsSelectable(false)
         }
         scrollContent.addView(logView)
         scroll.addView(scrollContent)
@@ -162,38 +149,53 @@ class MainActivity : Activity() {
         return root
     }
 
-    private fun renderDevices(devices: List<DiscoveredDevice>) {
-        devicesLayout.removeAllViews()
-        for (device in devices) {
-            val button = Button(this).apply {
-                text = "${device.name}  (${device.rssi} dBm)"
-                textSize = 13f
-                setOnClickListener {
-                    Diagnostics.log("UI: connect ${device.name}")
-                    ble.connect(device)
-                    refreshStatus("Подключение к ${device.name}…")
-                }
-            }
-            devicesLayout.addView(button)
-        }
-        if (devices.isEmpty()) {
-            devicesLayout.addView(TextView(this).apply {
-                text = "Устройства не найдены"
-                textSize = 13f
-            })
-        }
-    }
+    // MARK: Опрос состояния сервиса
 
-    private fun refreshStatus(extra: String? = null) {
+    private fun refreshFromService() {
+        val svc = service
+        if (svc == null) {
+            statusView.text = "BLE-сервис запускается…"
+            return
+        }
+        renderDevices(svc.ble.discoveredSnapshot())
+
+        val session = svc.session
         val nodes = session.nodesSnapshot()
         val recent = nodes.count { it.isRecentlyHeard() }
         statusView.text = buildString {
-            if (extra != null) appendLine(extra)
             appendLine("Подключено: ${session.connected} · конфиг: ${if (session.configReady) "загружен" else "…"}")
             appendLine("Моя нода: ${session.myNodeNum} · прошивка: ${session.firmwareVersion ?: "—"}")
             appendLine("Узлы: ${nodes.size} · в эфире: $recent · каналы: ${session.channelsSnapshot().size}")
             if (session.statusText.isNotEmpty()) appendLine(session.statusText)
             session.lastError?.let { appendLine("Ошибка: $it") }
+        }
+        nodesView.text = nodes.take(30).joinToString("\n") { node ->
+            val dot = if (node.isRecentlyHeard()) "● " else "○ "
+            val hops = node.hopsAway?.let { " · $it хоп." } ?: ""
+            val geo = if (node.latitude != null) " · 📍" else ""
+            "$dot${node.displayName}$hops$geo"
+        }
+    }
+
+    private fun renderDevices(devices: List<DiscoveredDevice>) {
+        devicesLayout.removeAllViews()
+        if (devices.isEmpty()) {
+            devicesLayout.addView(TextView(this).apply {
+                text = "Устройства не найдены — нажмите «Сканировать рации»"
+                textSize = 13f
+            })
+            return
+        }
+        for (device in devices) {
+            val button = Button(this).apply {
+                text = "${device.name}  (${device.rssi} dBm)"
+                textSize = 13f
+                setOnClickListener {
+                    Diagnostics.log("UI: connect ${device.name} (${device.address})")
+                    service?.connectTo(device.address)
+                }
+            }
+            devicesLayout.addView(button)
         }
     }
 
@@ -206,18 +208,30 @@ class MainActivity : Activity() {
     // MARK: Разрешения
 
     private fun requestNeededPermissions() {
-        val perms = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = checkSelfPermission(
+                android.Manifest.permission.POST_NOTIFICATIONS
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                requestPermissions(
+                    arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 2
+                )
+            }
+        }
+        // BLE: scan/connect (API 31+) или location (API ≤ 30)
+        val blePerms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            perms += android.Manifest.permission.BLUETOOTH_SCAN
-            perms += android.Manifest.permission.BLUETOOTH_CONNECT
+            blePerms += android.Manifest.permission.BLUETOOTH_SCAN
+            blePerms += android.Manifest.permission.BLUETOOTH_CONNECT
         } else {
-            perms += android.Manifest.permission.ACCESS_FINE_LOCATION
+            blePerms += android.Manifest.permission.ACCESS_FINE_LOCATION
         }
-        if (perms.all { checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED }) {
-            ble.start()
-            return
+        val allGranted = blePerms.all {
+            checkSelfPermission(it) == android.content.pm.PackageManager.PERMISSION_GRANTED
         }
-        requestPermissions(perms.toTypedArray(), 1)
+        if (!allGranted) {
+            requestPermissions(blePerms.toTypedArray(), 1)
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -225,13 +239,11 @@ class MainActivity : Activity() {
         requestCode: Int, permissions: Array<out String>, grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        val allGranted = grantResults.isNotEmpty() &&
-            grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED }
-        if (allGranted) {
-            ble.start()
-        } else {
-            statusView.text = "Разрешения BLE не выданы — приложение не может работать"
-            Diagnostics.log("MainActivity: BLE-разрешения не выданы")
+        if (requestCode == 1) {
+            // BLE-разрешения запрашиваются здесь же (requestCode 1)
+            val granted = grantResults.isNotEmpty() &&
+                grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED }
+            Diagnostics.log("MainActivity: BLE-разрешения: ${if (granted) "выданы" else "НЕ выданы"}")
         }
     }
 }

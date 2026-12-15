@@ -171,18 +171,50 @@ class MeshtasticBle(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     fun connect(device: DiscoveredDevice) {
+        connectInternal(device.device, device.name)
+    }
+
+    /**
+     * Подключение по адресу (авто-reconnect сервиса после пересоздания):
+     * BluetoothDevice берётся из кэша адаптера, скан не нужен.
+     */
+    @SuppressLint("MissingPermission")
+    fun connectByAddress(address: String) {
+        bleHandler.post {
+            val device = try {
+                adapter?.getRemoteDevice(address)
+            } catch (e: SecurityException) {
+                Diagnostics.log("BLE: connectByAddress: нет разрешения: ${e.message}")
+                null
+            }
+            if (device == null) {
+                Diagnostics.log("BLE: connectByAddress: устройство $address недоступно")
+                return@post
+            }
+            connectInternal(device, device.name ?: address)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun connectInternal(device: android.bluetooth.BluetoothDevice, name: String) {
         bleHandler.post {
             try {
                 stopScanInternal()
                 resetConnectionState()
-                gatt = device.device.connectGatt(
-                    context, false, gattCallback, BluetoothDevice.TRANSPORT_LE
+                gatt = device.connectGatt(
+                    context, false, gattCallback, android.bluetooth.BluetoothDevice.TRANSPORT_LE
                 )
                 setState(BLEState.Connecting)
+                Diagnostics.log("BLE: connecting to $name (${device.address})")
             } catch (e: SecurityException) {
                 reportError("Разрешение на BLE: ${e.message}")
             }
         }
+    }
+
+    /** Снимок найденных устройств (для poll-based UI) */
+    fun discoveredSnapshot(): List<DiscoveredDevice> = synchronized(discovered) {
+        discovered.values.sortedByDescending { it.rssi }
     }
 
     @SuppressLint("MissingPermission")

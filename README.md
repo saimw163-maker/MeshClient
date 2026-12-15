@@ -124,9 +124,15 @@ watchdog — логика 1:1 с macOS-версией), `MeshSession.kt` (пор
 конфиг-цикл, узлы/каналы/чаты, ACK/NAK, реакции, все admin-операции через
 общее C-ядро), debug-консоль MainActivity. APK ~1 МБ с `libmeshc_jni.so`.
 Сборка: `cd android && gradle :app:assembleDebug`; юнит-тесты полного
-конвейера (байты → JNI → C-декодер → JSON → сессия, 11 сценариев):
-`gradle :app:testDebugUnitTest`. Полноценный UI/foreground service —
-этапы 5–6.
+конвейера (байты → JNI → C-декодер → JSON → сессия, 12 сценариев):
+`gradle :app:testDebugUnitTest`. Полноценный UI — этап 6.
+
+**Foreground-сервис** (`MeshtasticService`, этап 5): держит BLE-соединение
+и сессию в фоне (тип `connectedDevice`, START_STICKY), авто-reconnect по
+сохранённому адресу рации после смерти процесса, уведомления: ongoing-
+уведомление сервиса + уведомление о входящем сообщении (тап → приложение).
+MainActivity — отладочная poll-консоль поверх сервиса. Полноценный UI —
+этап 6.
 
 Кодирование исходящих пакетов, **декодирование входящего потока `FromRadio`** и
 **все admin-сообщения** (`set_owner`, `set_config` bluetooth/lora полной секции,

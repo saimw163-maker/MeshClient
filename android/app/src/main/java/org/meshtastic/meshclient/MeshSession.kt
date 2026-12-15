@@ -69,6 +69,10 @@ class MeshSession(
     @Volatile var deviceInfo: DeviceInfo = DeviceInfo()
         private set
 
+    /** Колбэк входящего сообщения (уведомления foreground-сервиса);
+        convKey: "node:<peer>" или "chan:<index>" */
+    var onIncomingMessage: ((message: ChatMessage, convKey: String) -> Unit)? = null
+
     private var wantConfigID: UInt = 0u
     private var configPacketsReceived = 0
     private var configRetryCount = 0
@@ -382,8 +386,10 @@ class MeshSession(
                 )
                 if (pkt.to == MeshEventParser.BROADCAST_ADDR) {
                     appendChannelMessage(msg, pkt.channel.toInt())
+                    onIncomingMessage?.invoke(msg, "chan:${pkt.channel.toInt()}")
                 } else {
                     appendMessage(msg, pkt.from)
+                    onIncomingMessage?.invoke(msg, "node:${pkt.from}")
                 }
             }
 

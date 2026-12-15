@@ -272,6 +272,28 @@ class SessionPipelineTest {
         assertEquals("Сохраняю настройки на рации…", session.statusText)
     }
 
+
+    @Test
+    fun testIncomingMessageHook() {
+        // Хук входящих сообщений (уведомления foreground-сервиса, этап 5)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        val received = mutableListOf<Pair<ChatMessage, String>>()
+        session.onIncomingMessage = { msg, convKey -> received.add(msg to convKey) }
+
+        // Личное сообщение от 555 → хук сconvKey node:555
+        session.handleFromRadioBytes(textPacket(from = 555u, to = 7u, id = 100u, channel = 0u, text = "hi"))
+        // Broadcast в канал 2 → хук с convKey chan:2
+        session.handleFromRadioBytes(textPacket(from = 556u, to = 0xFFFFFFFFu, id = 101u, channel = 2u, text = "chan"))
+        // Реакция → хук НЕ срабатывает (это не сообщение чата)
+        session.handleFromRadioBytes(reactionPacket(from = 555u, to = 7u, id = 200u, channel = 0u, emoji = "\ud83d\udc4d", replyID = 100u))
+
+        assertEquals(2, received.size)
+        assertEquals("node:555", received[0].second)
+        assertEquals("chan:2", received[1].second)
+        assertEquals("hi", received[0].first.text)
+        assertEquals("chan", received[1].first.text)
+    }
+
     // ---- Хелперы сборки пакетов ----
 
     private fun myInfoPacket(myNodeNum: UInt): ByteArray {
