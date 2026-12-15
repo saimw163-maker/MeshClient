@@ -1,0 +1,931 @@
+package org.meshtastic.meshclient
+
+import android.os.Handler
+import android.os.Looper
+import org.meshtastic.meshc.MeshCBridge
+import java.io.File
+import java.util.Date
+import kotlin.random.Random
+
+/** Отложенная задача (retry конфигурации, refresh после admin-операций) */
+fun interface DelayScheduler {
+    /** Возвращает canceller */
+    fun schedule(delayMs: Long, block: () -> Unit): () -> Unit
+}
+
+/** Дефолтный планировщик — main looper */
+fun mainLooperScheduler(): DelayScheduler = DelayScheduler { delayMs, block ->
+    val handler = Handler(Looper.getMainLooper())
+    val runnable = Runnable { block() }
+    handler.postDelayed(runnable, delayMs)
+    val canceller: () -> Unit = { handler.removeCallbacks(runnable) }
+    canceller
+}
+
+/**
+ * Протокольная сессия Meshtastic (порт MeshSession.swift).
+ *
+ * Поток: handleFromRadioBytes → MeshCBridge.nativeDecodeFromRadio (JNI →
+ * C-ядро) → MeshEventParser.parse → applyEvent. Синхронная обработка под
+ * synchronized(this); в приложении вызывается из main-потока (колбэки BLE
+ * постятся на main), в тестах — напрямую.
+ *
+ * Кодирование исходящих — через MeshCBridge (C-ядро), как в macOS-версии
+ * (инкремент 2 + этап 2 Android-порта): protobuf в клиенте отсутствует.
+ */
+class MeshSession(
+    private val transport: Transport,
+    private val store: ChatStore? = null,
+    private val scheduler: DelayScheduler = mainLooperScheduler(),
+) {
+
+    /** BLE-транспорт (в продакшене — MeshtasticBle; в тестах — fake) */
+    fun interface Transport {
+        fun send(data: ByteArray)
+    }
+
+    // MARK: Состояние (всё под synchronized(this))
+
+    @Volatile var connected: Boolean = false
+        private set
+    @Volatile var myNodeNum: UInt = 0u
+        private set
+    @Volatile var configReady: Boolean = false
+        private set
+    @Volatile var statusText: String = "Ожидание подключения"
+        private set
+    @Volatile var lastError: String? = null
+        private set
+    @Volatile var firmwareVersion: String? = null
+        private set
+    @Volatile var bluetoothInfo: RadioBluetoothInfo? = null
+        private set
+    @Volatile var loraInfo: RadioLoraInfo? = null
+        private set
+    @Volatile var positionFixed: Boolean? = null
+        private set
+    @Volatile var manualPosition: ManualPosition? = null
+        private set
+    @Volatile var deviceInfo: DeviceInfo = DeviceInfo()
+        private set
+
+    private var wantConfigID: UInt = 0u
+    private var configPacketsReceived = 0
+    private var configRetryCount = 0
+    private var configRetryCancel: (() -> Unit)? = null
+    private var configRefreshCancel: (() -> Unit)? = null
+
+    private val nodes = mutableMapOf<UInt, MeshNode>()
+    private val channels = mutableMapOf<Int, ChannelInfo>()
+    private val conversations = mutableMapOf<UInt, MutableList<ChatMessage>>()
+    private val channelMessages = mutableMapOf<Int, MutableList<ChatMessage>>()
+    private val reactions = mutableMapOf<String, MutableList<Reaction>>()
+
+    // Корреляция доставки
+    private val pendingAcks = mutableMapOf<UInt, UInt>()          // packetID → nodeNum
+    private val adminRequests = mutableMapOf<UInt, String>()      // packetID → описание
+    private val reactionPackets = mutableMapOf<UInt, Pair<String, UInt>>() // packetID → (convKey, targetID)
+
+    private var sendChannelIndex = 0
+
+    init {
+        store?.let { s ->
+            synchronized(this) {
+                val archive = s.load()
+                conversations.putAll(archive.direct)
+                channelMessages.putAll(archive.channels)
+                reactions.putAll(archive.reactions)
+            }
+        }
+    }
+
+    // MARK: Снапшоты для UI
+
+    /** Узлы: слышимые за час первыми (по свежести), остальные по имени */
+    fun nodesSnapshot(): List<MeshNode> = synchronized(this) {
+        nodes.values
+            .filter { it.num != myNodeNum }
+            .sortedWith(
+                compareByDescending<MeshNode> { it.isRecentlyHeard() }
+                    .thenByDescending { it.lastHeard?.time ?: 0 }
+                    .thenBy { it.displayName.lowercase() }
+            )
+    }
+
+    fun channelsSnapshot(): List<ChannelInfo> = synchronized(this) {
+        channels.values.sortedBy { it.index }
+    }
+
+    fun conversation(nodeNum: UInt): List<ChatMessage> = synchronized(this) {
+        conversations[nodeNum]?.toList() ?: emptyList()
+    }
+
+    fun channelConversation(channelIndex: Int): List<ChatMessage> = synchronized(this) {
+        channelMessages[channelIndex]?.toList() ?: emptyList()
+    }
+
+    fun node(num: UInt): MeshNode? = synchronized(this) { nodes[num] }
+
+    // MARK: Подключение / конфигурация
+
+    fun handleConnectionChanged(connected: Boolean) {
+        synchronized(this) {
+            this.connected = connected
+            if (connected) {
+                configReady = false
+                wantConfigID = 0u
+                configPacketsReceived = 0
+                configRetryCount = 0
+                statusText = "Подключено. Запрашиваю базу узлов…"
+                deviceInfo = DeviceInfo(name = deviceInfo.name)
+                bluetoothInfo = null
+                loraInfo = null
+                positionFixed = null
+                requestConfig()
+                scheduleConfigRetry()
+            } else {
+                configRetryCancel?.invoke()
+                configRetryCancel = null
+                configRefreshCancel?.invoke()
+                configRefreshCancel = null
+                configReady = false
+                statusText = "Отключено"
+            }
+        }
+    }
+
+    private fun requestConfig() {
+        wantConfigID = randomPacketID()
+        val encoded = MeshCBridge.nativeEncodeWantConfigId(wantConfigID.toInt())
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования want_config_id"
+            return
+        }
+        configPacketsReceived = 0
+        Diagnostics.log("MeshSession: want_config_id=$wantConfigID [MeshC]")
+        transport.send(encoded)
+    }
+
+    /** 3 ретрая × 8с; затем — частичный конфиг (что успело прийти) */
+    private fun scheduleConfigRetry() {
+        configRetryCancel?.invoke()
+        configRetryCancel = scheduler.schedule(8_000) {
+            synchronized(this) {
+                if (!connected || configReady) return@synchronized
+                configRetryCount += 1
+                if (configRetryCount < 3) {
+                    Diagnostics.log("MeshSession: конфиг не загружен, ретрай $configRetryCount")
+                    requestConfig()
+                    scheduleConfigRetry()
+                } else {
+                    Diagnostics.log("MeshSession: ретраи конфигурации исчерпаны — частичный конфиг")
+                    configReady = true
+                    statusText = "Готов (частичная конфигурация)"
+                }
+            }
+        }
+    }
+
+    private fun scheduleConfigRefresh() {
+        configRefreshCancel?.invoke()
+        configRefreshCancel = scheduler.schedule(2_000) {
+            synchronized(this) {
+                if (!connected) return@synchronized
+                Diagnostics.log("MeshSession: обновление конфигурации после admin-операции")
+                requestConfig()
+            }
+        }
+    }
+
+    // MARK: Входящий поток
+
+    fun handleFromRadioBytes(data: ByteArray) {
+        val json = MeshCBridge.nativeDecodeFromRadio(data)
+        if (json == null) {
+            Diagnostics.log("MeshC: decode failed (${data.size} bytes) — пакет отброшен")
+            Diagnostics.log("MeshC: failed packet hex: " +
+                data.joinToString(" ") { "%02x".format(it) })
+            return
+        }
+        val event = MeshEventParser.parse(json) ?: return
+        synchronized(this) {
+            if (!configReady) {
+                configPacketsReceived += 1
+                statusText = "Загружаю базу узлов… ($configPacketsReceived пакетов)"
+            }
+            applyEvent(event)
+        }
+    }
+
+    private fun applyEvent(event: MeshEvent) {
+        when (event) {
+            is MeshEvent.MyInfo -> {
+                Diagnostics.log("MeshSession: my_info, my_node_num=${event.myNodeNum} [MeshC]")
+                myNodeNum = event.myNodeNum
+                deviceInfo = deviceInfo.copy(
+                    nodeNum = event.myNodeNum,
+                    rebootCount = event.rebootCount,
+                    nodedbCount = event.nodedbCount,
+                )
+                event.deviceId?.let { deviceInfo = deviceInfo.copy(deviceID = it) }
+                event.firmwareEdition?.let {
+                    deviceInfo = deviceInfo.copy(firmwareEdition = firmwareEditionLabel(it))
+                }
+                if (!nodes.containsKey(myNodeNum)) {
+                    nodes[myNodeNum] = MeshNode(
+                        num = myNodeNum,
+                        userID = "!%08x".format(myNodeNum.toLong()),
+                    )
+                }
+            }
+
+            is MeshEvent.NodeInfo -> applyNodeInfo(event)
+
+            is MeshEvent.Channel -> {
+                val name = event.name.ifEmpty { "channel ${event.index}" }
+                channels[event.index.toInt()] = ChannelInfo(
+                    index = event.index.toInt(),
+                    name = name,
+                    uplinkEnabled = true,
+                    roleRaw = event.role.toInt(),
+                    pskSize = event.psk.size,
+                    psk = event.psk,
+                )
+                Diagnostics.log("MeshSession: channel ${event.index} '$name' role=${event.role} pskSize=${event.psk.size} [MeshC]")
+            }
+
+            is MeshEvent.ConfigComplete -> {
+                Diagnostics.log("MeshSession: config_complete_id=${event.id}, ожидали $wantConfigID, узлов=${nodes.size}, каналов=${channels.size} [MeshC]")
+                configReady = true
+                configRetryCancel?.invoke()
+                configRetryCancel = null
+                statusText = "Готов к работе"
+                lastError = null
+            }
+
+            is MeshEvent.ConfigEvent -> applyConfig(event)
+
+            is MeshEvent.Metadata -> {
+                if (event.firmwareVersion.isNotEmpty()) {
+                    firmwareVersion = event.firmwareVersion
+                    deviceInfo = deviceInfo.copy(firmwareVersion = event.firmwareVersion)
+                    Diagnostics.log("MeshSession: metadata, firmware=${event.firmwareVersion} [MeshC]")
+                }
+            }
+
+            is MeshEvent.MeshPacketEvent -> handlePacketEvent(event)
+
+            MeshEvent.Unknown -> {}
+        }
+    }
+
+    private fun applyNodeInfo(info: MeshEvent.NodeInfo) {
+        val node = nodes[info.nodeNum] ?: MeshNode(
+            num = info.nodeNum,
+            userID = "!%08x".format(info.nodeNum.toLong()),
+        )
+        if (info.longName.isNotEmpty()) node.longName = info.longName
+        if (info.shortName.isNotEmpty()) node.shortName = info.shortName
+        if (info.userID.isNotEmpty()) node.userID = info.userID
+        if (info.lastHeard > 0u) node.lastHeard = Date(info.lastHeard.toLong() * 1000)
+        if (info.channel > 0u) node.channel = info.channel
+
+        // Жёсткая блокировка ручной позиции своей ноды
+        val ownLocked = info.nodeNum == myNodeNum && manualPosition != null
+        if (info.latitudeI != null || info.longitudeI != null) {
+            if (!ownLocked) {
+                info.latitudeI?.let { node.latitude = it / 1e7 }
+                info.longitudeI?.let { node.longitude = it / 1e7 }
+                if (info.nodeNum == myNodeNum) {
+                    Diagnostics.log("nodeinfo: own node position → ${node.latitude}, ${node.longitude} [MeshC]")
+                }
+            } else {
+                Diagnostics.log("nodeinfo: own node position IGNORED (manual lock)")
+            }
+        }
+        if (!ownLocked && info.altitude != null) node.altitude = info.altitude
+
+        info.snr?.let { if (it != 0f) node.snr = it }
+        info.hopsAway?.let { if (it >= 0) node.hopsAway = it.toUInt() }
+        node.viaMqtt = info.viaMqtt
+        if (info.hasDeviceMetrics) {
+            info.batteryLevel?.let { node.batteryLevel = it }
+            info.voltage?.let { node.voltage = it }
+        }
+        info.hwModel?.let { if (it >= 0) node.hwModelText = HardwareModelLabels.label(it) }
+        info.role?.let { if (it >= 0) node.roleText = roleLabel(it) }
+        nodes[info.nodeNum] = node
+    }
+
+    private fun applyConfig(config: MeshEvent.ConfigEvent) {
+        config.bluetoothMode?.let { mode ->
+            val fixedPin = config.bluetoothFixedPin ?: 0u
+            bluetoothInfo = RadioBluetoothInfo(modeRaw = mode, fixedPin = fixedPin, enabled = true)
+            deviceInfo = deviceInfo.copy(
+                pairingModeText = pairingModeLabel(mode),
+                pairingIsOpen = mode == 2,
+            )
+            Diagnostics.log("MeshSession: config bluetooth, mode=$mode fixedPin=$fixedPin [MeshC]")
+        }
+        config.lora?.let { lora ->
+            loraInfo = RadioLoraInfo(
+                regionRaw = lora.region ?: 0,
+                modemPresetRaw = lora.modemPreset ?: 0,
+                hopLimit = lora.hopLimit ?: 0u,
+                usePreset = lora.usePreset,
+                bandwidth = lora.bandwidth,
+                spreadFactor = lora.spreadFactor,
+                codingRate = lora.codingRate,
+                frequencyOffset = lora.frequencyOffset ?: 0f,
+                txEnabled = lora.txEnabled,
+                txPower = lora.txPower,
+                channelNum = lora.channelNum,
+                overrideDutyCycle = lora.overrideDutyCycle,
+                sx126xRxBoostedGain = lora.sx126xRxBoostedGain,
+                overrideFrequency = lora.overrideFrequency ?: 0f,
+                paFanDisabled = lora.paFanDisabled,
+                ignoreIncoming = lora.ignoreIncoming,
+                ignoreMqtt = lora.ignoreMqtt,
+                configOkToMqtt = lora.configOkToMqtt,
+                femLnaMode = lora.femLnaMode,
+                serialHalOnly = lora.serialHalOnly,
+                transparentMode = lora.transparentMode,
+            )
+            Diagnostics.log("MeshSession: config lora, region=${loraInfo?.regionRaw} preset=${loraInfo?.modemPresetRaw} hopLimit=${loraInfo?.hopLimit} txPower=${loraInfo?.txPower} [MeshC]")
+        }
+        config.positionFixed?.let { positionFixed = it }
+    }
+
+    private fun handlePacketEvent(pkt: MeshEvent.MeshPacketEvent) {
+        when (pkt.portnum) {
+            MeshEventParser.PORT_TEXT_MESSAGE -> {
+                if (pkt.from == myNodeNum) return
+                val text = pkt.payload.toString(Charsets.UTF_8)
+                // Tapback-реакция: Data.emoji != 0 + reply_id != 0 (формат web/Android)
+                val replyID = pkt.replyID?.takeIf { it != 0u }
+                if (pkt.emojiFlag != 0u && replyID != null) {
+                    val convKey = if (pkt.to == MeshEventParser.BROADCAST_ADDR)
+                        "chan:${pkt.channel.toInt()}" else "node:${pkt.from}"
+                    addReaction(convKey, replyID,
+                        Reaction(emoji = text, fromNode = pkt.from, packetID = pkt.id))
+                    Diagnostics.log("reaction: received $text from ${pkt.from} → target $replyID ($convKey)")
+                    return
+                }
+                val msg = ChatMessage(
+                    packetID = pkt.id,
+                    fromNode = pkt.from,
+                    text = text,
+                    isIncoming = true,
+                    status = MessageStatus.Delivered,
+                    channelIndex = pkt.channel.toInt(),
+                    replyID = replyID,
+                )
+                if (pkt.to == MeshEventParser.BROADCAST_ADDR) {
+                    appendChannelMessage(msg, pkt.channel.toInt())
+                } else {
+                    appendMessage(msg, pkt.from)
+                }
+            }
+
+            MeshEventParser.PORT_ROUTING -> {
+                val requestID = pkt.requestID ?: return
+                val errorReason = pkt.routingError
+
+                // Доставка моей реакции
+                reactionPackets[requestID]?.let { (convKey, targetID) ->
+                    reactionPackets.remove(requestID)
+                    val status = if (errorReason != null && errorReason != 0)
+                        MessageStatus.Failed else MessageStatus.Delivered
+                    updateReactionStatus(convKey, targetID, requestID, status)
+                    Diagnostics.log("reaction: ${if (status == MessageStatus.Failed) "NAK" else "ACK"} для пакета $requestID")
+                    return
+                }
+
+                // Admin ACK/NAK
+                adminRequests[requestID]?.let { adminDesc ->
+                    adminRequests.remove(requestID)
+                    if (errorReason != null && errorReason != 0) {
+                        Diagnostics.log("admin NAK ($adminDesc): ${routingErrorText(errorReason)} [MeshC]")
+                        lastError = "Рация отклонила настройку ($adminDesc): ${routingErrorText(errorReason)}"
+                        statusText = "Ошибка сохранения канала"
+                    } else {
+                        Diagnostics.log("admin ACK ($adminDesc) [MeshC]")
+                        statusText = "Канал сохранён"
+                    }
+                    return
+                }
+
+                val nodeNum = pendingAcks[requestID] ?: return
+                if (errorReason != null && errorReason != 0) {
+                    val isRemote = pkt.from != myNodeNum
+                    val source = if (pkt.from == myNodeNum) "ЛОКАЛЬНЫЙ (наша рация)"
+                    else if (pkt.from == nodeNum) "УДАЛЁННЫЙ (нода-получатель)" else "unknown"
+                    Diagnostics.log("routing NAK для пакета $requestID: ${routingErrorText(errorReason)}, источник: $source, from=${pkt.from} [MeshC]")
+                    val note = if (isRemote && errorReason == 6)
+                        "получатель отклонил: канал/ключ не совпадают"
+                    else routingErrorText(errorReason)
+                    updateMessageStatus(requestID, nodeNum, MessageStatus.Failed, note)
+                } else {
+                    Diagnostics.log("routing ACK для пакета $requestID [MeshC]")
+                    updateMessageStatus(requestID, nodeNum, MessageStatus.Delivered)
+                }
+                pendingAcks.remove(requestID)
+            }
+
+            MeshEventParser.PORT_POSITION_APP -> {
+                if (pkt.from == myNodeNum && myNodeNum != 0u && manualPosition == null &&
+                    pkt.hasPosPayload
+                ) {
+                    nodes[pkt.from]?.let { myNode ->
+                        myNode.latitude = (pkt.posLatitudeI ?: 0) / 1e7
+                        myNode.longitude = (pkt.posLongitudeI ?: 0) / 1e7
+                        pkt.posAltitude?.let { myNode.altitude = it }
+                        myNode.lastHeard = Date()
+                        nodes[pkt.from] = myNode
+                        Diagnostics.log("position: own node updated from POSITION_APP → ${myNode.latitude}, ${myNode.longitude} [MeshC]")
+                    }
+                }
+            }
+
+            MeshEventParser.PORT_ADMIN -> {
+                Diagnostics.log("admin response: ${pkt.payload.size} bytes [MeshC]")
+            }
+
+            else -> {} // position, nodeinfo и т.п. — позже
+        }
+    }
+
+    // MARK: Отправка сообщений
+
+    /** Личное сообщение; replyToID — id пакета сообщения-ответа (Data.reply_id) */
+    fun sendText(nodeNum: UInt, text: String, replyToID: UInt? = null) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || !connected) {
+            Diagnostics.log("sendText(to=$nodeNum) dropped: empty=${trimmed.isEmpty()}, connected=$connected")
+            return
+        }
+        val channel = sendChannelFor(nodeNum)
+        val packetID = randomPacketID()
+        Diagnostics.log("sendText(to=$nodeNum, канал $channel, ${trimmed.length} chars, reply=$replyToID) [MeshC]")
+        val encoded = MeshCBridge.nativeEncodeTextMessage(
+            packetID.toInt(), nodeNum.toInt(), channel.toInt(),
+            trimmed.toByteArray(Charsets.UTF_8),
+            true, 3, replyToID?.toInt() ?: 0, 0,
+        )
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования сообщения"
+            return
+        }
+        transport.send(encoded)
+        pendingAcks[packetID] = nodeNum
+        appendMessage(
+            ChatMessage(
+                packetID = packetID, fromNode = myNodeNum, text = trimmed,
+                isIncoming = false, status = MessageStatus.Sending,
+                channelIndex = channel.toInt(), replyID = replyToID,
+            ),
+            nodeNum,
+        )
+    }
+
+    /** Сообщение в групповой чат канала (broadcast) */
+    fun sendText(channelIndex: Int, text: String, replyToID: UInt? = null) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || !connected) {
+            Diagnostics.log("sendText(chan=$channelIndex) dropped: empty=${trimmed.isEmpty()}, connected=$connected")
+            return
+        }
+        val packetID = randomPacketID()
+        Diagnostics.log("sendText(chan=$channelIndex, ${trimmed.length} chars, reply=$replyToID) [MeshC]")
+        val encoded = MeshCBridge.nativeEncodeTextMessage(
+            packetID.toInt(), MeshEventParser.BROADCAST_ADDR.toInt(), channelIndex,
+            trimmed.toByteArray(Charsets.UTF_8),
+            true, 3, replyToID?.toInt() ?: 0, 0,
+        )
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования сообщения"
+            return
+        }
+        transport.send(encoded)
+        appendChannelMessage(
+            ChatMessage(
+                packetID = packetID, fromNode = myNodeNum, text = trimmed,
+                isIncoming = false, status = MessageStatus.Sending,
+                channelIndex = channelIndex, replyID = replyToID,
+            ),
+            channelIndex,
+        )
+    }
+
+    /** Канал для личного сообщения: канал получателя → primary → любой включённый → 0 */
+    private fun sendChannelFor(nodeNum: UInt): UInt {
+        val nodeChannel = nodes[nodeNum]?.channel ?: 0u
+        val channelInfo = channels[nodeChannel.toInt()]
+        if (nodeChannel > 0u && channelInfo != null && !channelInfo.isDisabled) {
+            return nodeChannel
+        }
+        channels.values.firstOrNull { it.isPrimary && !it.isDisabled }?.let {
+            return maxOf(0, it.index).toUInt()
+        }
+        channels.values.firstOrNull { !it.isDisabled }?.let {
+            return maxOf(0, it.index).toUInt()
+        }
+        return sendChannelIndex.toUInt()
+    }
+
+    // MARK: Реакции (tapback)
+
+    /** Нормализация эмодзи: U+FE0F незначим («❤» == «❤️») */
+    fun reactionKey(emoji: String): String = emoji.replace("\uFE0F", "")
+
+    private fun reactionStoreKey(convKey: String, targetPacketID: UInt) =
+        "$convKey|$targetPacketID"
+
+    /** Отправить реакцию в личном чате */
+    fun sendReaction(nodeNum: UInt, emoji: String, targetPacketID: UInt) {
+        sendReactionPacket(
+            toAddr = nodeNum.toInt(),
+            channel = sendChannelFor(nodeNum).toInt(),
+            emoji = emoji, targetPacketID = targetPacketID,
+            convKey = "node:$nodeNum",
+        )
+    }
+
+    /** Отправить реакцию в групповом чате (broadcast на канал) */
+    fun sendReaction(channelIndex: Int, emoji: String, targetPacketID: UInt) {
+        sendReactionPacket(
+            toAddr = MeshEventParser.BROADCAST_ADDR.toInt(),
+            channel = channelIndex,
+            emoji = emoji, targetPacketID = targetPacketID,
+            convKey = "chan:$channelIndex",
+        )
+    }
+
+    private fun sendReactionPacket(toAddr: Int, channel: Int, emoji: String,
+                                   targetPacketID: UInt, convKey: String) {
+        if (!connected) {
+            lastError = "Рация не подключена"
+            return
+        }
+        val trimmed = emoji.trim()
+        if (trimmed.isEmpty()) return
+        val packetID = randomPacketID()
+        val encoded = MeshCBridge.nativeEncodeTextMessage(
+            packetID.toInt(), toAddr, channel,
+            trimmed.toByteArray(Charsets.UTF_8),
+            true, 3, targetPacketID.toInt(), 1, // emojiFlag=1 — tapback
+        )
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования реакции"
+            return
+        }
+        transport.send(encoded)
+        reactionPackets[packetID] = convKey to targetPacketID
+        // Оптимистично добавляем свою реакцию
+        addReaction(convKey, targetPacketID,
+            Reaction(emoji = trimmed, fromNode = myNodeNum, packetID = packetID,
+                status = MessageStatus.Sending))
+        Diagnostics.log("reaction: send $trimmed → target $targetPacketID ($convKey)")
+    }
+
+    /** Агрегированные чипы: по одному на эмодзи, count — уникальные ноды */
+    fun reactionChips(convKey: String, targetPacketID: UInt): List<ReactionChip> {
+        synchronized(this) {
+            val list = reactions[reactionStoreKey(convKey, targetPacketID)] ?: return emptyList()
+            val order = mutableListOf<String>()
+            val groups = mutableMapOf<String, MutablePair2>()
+            for (r in list) {
+                val key = reactionKey(r.emoji)
+                var group = groups[key]
+                if (group == null) {
+                    order.add(key)
+                    group = MutablePair2()
+                    group.emoji = r.emoji
+                    groups[key] = group
+                }
+                if (!group.nodes.contains(r.fromNode)) group.nodes.add(r.fromNode)
+                if (r.fromNode == myNodeNum) {
+                    group.mine = true
+                    group.status = r.status
+                }
+            }
+            return order.mapNotNull { key ->
+                val g = groups[key] ?: return@mapNotNull null
+                ReactionChip(id = key, emoji = g.emoji, count = g.nodes.size,
+                    mine = g.mine, myStatus = g.status)
+            }
+        }
+    }
+
+    private class MutablePair2 {
+        var emoji: String = ""
+        val nodes = mutableListOf<UInt>()
+        var mine = false
+        var status: MessageStatus? = null
+    }
+
+    private fun addReaction(convKey: String, targetPacketID: UInt, reaction: Reaction) {
+        val key = reactionStoreKey(convKey, targetPacketID)
+        val normKey = reactionKey(reaction.emoji)
+        val list = reactions.getOrPut(key) { mutableListOf() }
+        // Та же нода + тот же эмодзи — заменяем запись (по одной на ноду)
+        val idx = list.indexOfFirst {
+            it.fromNode == reaction.fromNode && reactionKey(it.emoji) == normKey
+        }
+        if (idx >= 0) list[idx] = reaction else list.add(reaction)
+        persist()
+    }
+
+    private fun updateReactionStatus(convKey: String, targetPacketID: UInt,
+                                     packetID: UInt, status: MessageStatus) {
+        val key = reactionStoreKey(convKey, targetPacketID)
+        val list = reactions[key] ?: return
+        val idx = list.indexOfFirst { it.packetID == packetID }
+        if (idx >= 0) {
+            list[idx].status = status
+            persist()
+        }
+    }
+
+    /** Снять свою реакцию (локально: пакета «отзыв реакции» в Meshtastic нет) */
+    fun removeMyReaction(convKey: String, targetPacketID: UInt, emoji: String) {
+        synchronized(this) {
+            val key = reactionStoreKey(convKey, targetPacketID)
+            val normKey = reactionKey(emoji)
+            val list = reactions[key] ?: return
+            list.removeAll { it.fromNode == myNodeNum && reactionKey(it.emoji) == normKey }
+            if (list.isEmpty()) reactions.remove(key) else persist()
+        }
+    }
+
+    // MARK: Каналы (local admin через ADMIN_APP)
+
+    /** Установить канал на рации: AdminMessage{set_channel} (from==0 — доверенный local admin) */
+    fun setChannel(index: Int, name: String, psk: ByteArray, role: ChannelRole) {
+        if (!connected || myNodeNum == 0u) {
+            lastError = "Рация не подключена"
+            return
+        }
+        val packetID = randomPacketID()
+        Diagnostics.log("admin: set_channel index=$index name='$name' role=${role.raw} pskSize=${psk.size} [MeshC]")
+        val encoded = MeshCBridge.nativeEncodeAdminSetChannel(
+            myNodeNum.toInt(), packetID.toInt(), index, role.raw,
+            if (psk.isEmpty()) null else psk, name,
+        )
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования admin-пакета"
+            return
+        }
+        sendAdminBytes(encoded, packetID, "канал $index '$name'")
+    }
+
+    /** Создать secondary-канал на первом свободном индексе (1...7) */
+    fun createChannel(name: String, psk: ByteArray) {
+        val used = channels.keys.filter { it in 1..7 }.toSet()
+        var index = 1
+        while (index <= 7 && channels[index]?.isDisabled == false) index++
+        if (index > 7) {
+            lastError = "Нет свободных слотов каналов (максимум 7 secondary)"
+            return
+        }
+        setChannel(index, name, psk, ChannelRole.Secondary)
+    }
+
+    // MARK: Настройки устройства (все через MeshC-кодеры)
+
+    /** Имя узла (owner): AdminMessage{set_owner} */
+    fun setDeviceOwnerNames(longName: String, shortName: String) {
+        if (!connected || myNodeNum == 0u) {
+            lastError = "Рация не подключена"
+            return
+        }
+        val packetID = randomPacketID()
+        val userID = nodes[myNodeNum]?.userID ?: ""
+        val encoded = MeshCBridge.nativeEncodeAdminSetOwner(
+            myNodeNum.toInt(), packetID.toInt(), userID, longName, shortName,
+        )
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования set_owner"
+            return
+        }
+        sendAdminBytes(encoded, packetID, "set_owner '$longName'/'$shortName'")
+    }
+
+    /** Bluetooth: режим спаривания (+ фиксированный PIN). Bluetooth оставляем включённым. */
+    fun setBluetoothPairing(mode: Int, fixedPin: UInt) {
+        if (bluetoothInfo == null) {
+            lastError = "Конфигурация Bluetooth ещё не загружена"
+            return
+        }
+        if (!connected || myNodeNum == 0u) {
+            lastError = "Рация не подключена"
+            return
+        }
+        val packetID = randomPacketID()
+        val encoded = MeshCBridge.nativeEncodeAdminSetBluetooth(
+            myNodeNum.toInt(), packetID.toInt(), true, mode, fixedPin.toInt(),
+        )
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования set_config bluetooth"
+            return
+        }
+        sendAdminBytes(encoded, packetID, "set_config bluetooth mode=$mode")
+    }
+
+    /** LoRa: регион, modem preset, hop limit — полная секция (copy-modify-send) */
+    fun setLoRa(region: Int, modemPreset: Int, hopLimit: UInt) {
+        val current = loraInfo ?: run {
+            lastError = "Конфигурация LoRa ещё не загружена"
+            return
+        }
+        if (!connected || myNodeNum == 0u) {
+            lastError = "Рация не подключена"
+            return
+        }
+        val packetID = randomPacketID()
+        val encoded = MeshCBridge.nativeEncodeAdminSetLora(
+            myNodeNum.toInt(), packetID.toInt(),
+            current.usePreset, modemPreset,
+            current.bandwidth.toInt(), current.spreadFactor.toInt(), current.codingRate.toInt(),
+            current.frequencyOffset, region, hopLimit.toInt(),
+            current.txEnabled, current.txPower, current.channelNum.toInt(),
+            current.overrideDutyCycle, current.sx126xRxBoostedGain,
+            current.overrideFrequency, current.paFanDisabled,
+            IntArray(current.ignoreIncoming.size) { current.ignoreIncoming[it].toInt() },
+            current.ignoreMqtt, current.configOkToMqtt, current.femLnaMode.toInt(),
+            current.serialHalOnly, current.transparentMode,
+        )
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования set_config lora"
+            return
+        }
+        sendAdminBytes(encoded, packetID, "set_config lora region=$region preset=$modemPreset hop=$hopLimit")
+    }
+
+    /** Фиксированные координаты: AdminMessage{set_fixed_position} + жёсткая локальная фиксация */
+    fun setFixedPosition(latitude: Double, longitude: Double, altitude: Int?) {
+        if (latitude < -90 || latitude > 90 || longitude < -180 || longitude > 180) {
+            lastError = "Координаты вне диапазона (широта ±90, долгота ±180)"
+            return
+        }
+        if (!connected || myNodeNum == 0u) {
+            lastError = "Рация не подключена"
+            return
+        }
+        val packetID = randomPacketID()
+        val latI = Math.round(latitude * 1e7).toInt()
+        val lonI = Math.round(longitude * 1e7).toInt()
+        val encoded = MeshCBridge.nativeEncodeAdminSetFixedPosition(
+            myNodeNum.toInt(), packetID.toInt(), latI, lonI,
+            altitude != null, altitude ?: 0,
+            (System.currentTimeMillis() / 1000).toInt(),
+        )
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования set_fixed_position"
+            return
+        }
+
+        // Жёсткая фиксация: пока пользователь не сбросит позицию,
+        // входящие broadcast-координаты своей ноды её не переопределяют
+        manualPosition = ManualPosition(latitude, longitude, altitude)
+
+        // Оптимистично обновляем свою ноду
+        nodes[myNodeNum]?.let { myNode ->
+            myNode.latitude = latitude
+            myNode.longitude = longitude
+            myNode.altitude = altitude
+            myNode.lastHeard = Date()
+            nodes[myNodeNum] = myNode
+        }
+        Diagnostics.log("position: manual lock set → %.6f, %.6f (alt $altitude)".format(latitude, longitude))
+        sendAdminBytes(encoded, packetID, "set_fixed_position %.5f,%.5f".format(latitude, longitude))
+    }
+
+    /** Сброс фиксированных координат: AdminMessage{remove_fixed_position} */
+    fun removeFixedPosition() {
+        if (manualPosition != null) {
+            manualPosition = null
+            Diagnostics.log("position: manual lock released")
+        }
+        if (!connected || myNodeNum == 0u) {
+            lastError = "Рация не подключена"
+            return
+        }
+        val packetID = randomPacketID()
+        val encoded = MeshCBridge.nativeEncodeAdminRemoveFixedPosition(
+            myNodeNum.toInt(), packetID.toInt(),
+        )
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования remove_fixed_position"
+            return
+        }
+        sendAdminBytes(encoded, packetID, "remove_fixed_position")
+    }
+
+    // MARK: Вспомогательное
+
+    private fun sendAdminBytes(data: ByteArray, packetID: UInt, description: String) {
+        adminRequests[packetID] = description
+        transport.send(data)
+        Diagnostics.log("admin: $description [MeshC]")
+        statusText = "Сохраняю настройки на рации…"
+        scheduleConfigRefresh()
+    }
+
+    private fun appendMessage(message: ChatMessage, nodeNum: UInt) {
+        val list = conversations.getOrPut(nodeNum) { mutableListOf() }
+        list.add(message)
+        if (list.size > 500) {
+            conversations[nodeNum] = list.takeLast(500).toMutableList()
+        }
+        persist()
+    }
+
+    private fun appendChannelMessage(message: ChatMessage, channel: Int) {
+        val list = channelMessages.getOrPut(channel) { mutableListOf() }
+        list.add(message)
+        if (list.size > 500) {
+            channelMessages[channel] = list.takeLast(500).toMutableList()
+        }
+        persist()
+    }
+
+    private fun updateMessageStatus(packetID: UInt, nodeNum: UInt,
+                                    status: MessageStatus, note: String? = null) {
+        val messages = conversations[nodeNum] ?: return
+        val idx = messages.indexOfLast { it.packetID == packetID && !it.isIncoming }
+        if (idx >= 0) {
+            messages[idx].status = status
+            persist()
+        }
+        if (note != null && status == MessageStatus.Failed) {
+            Diagnostics.log("message $packetID failed: $note")
+        }
+    }
+
+    private fun persist() {
+        store?.let { s ->
+            synchronized(this) {
+                val archive = ChatStore.Archive()
+                archive.direct.putAll(conversations)
+                archive.channels.putAll(channelMessages)
+                archive.reactions.putAll(reactions)
+                s.save(archive)
+            }
+        }
+    }
+
+    private fun randomPacketID(): UInt {
+        var id = Random.nextBits(32).toUInt()
+        while (id == 0u) id = Random.nextBits(32).toUInt()
+        return id
+    }
+
+    // MARK: Подписи (порты int-based label-функций Swift-сессии)
+
+    private fun pairingModeLabel(raw: Int): String = when (raw) {
+        0 -> "Random PIN (показывается на экране рации)"
+        1 -> "Fixed PIN"
+        2 -> "No PIN — открытый API (Just Works)"
+        else -> "Неизвестный режим ($raw)"
+    }
+
+    private fun firmwareEditionLabel(raw: Int): String = when (raw) {
+        0 -> "Vanilla (официальная)"
+        1 -> "Smart Citizen"
+        16 -> "Open Sauce"
+        17 -> "DefCon"
+        18 -> "Burning Man"
+        19 -> "Hamvention"
+        else -> "Выпуск $raw"
+    }
+
+    private fun roleLabel(raw: Int): String = when (raw) {
+        0 -> "Client"
+        1 -> "Client (mute)"
+        2 -> "Router"
+        3 -> "Router (client)"
+        4 -> "Repeater"
+        5 -> "Tracker"
+        6 -> "Sensor"
+        7 -> "TAK"
+        8 -> "Client (hidden)"
+        9 -> "Lost & Found"
+        10 -> "TAK Tracker"
+        11 -> "Router (late)"
+        else -> "Неизвестная ($raw)"
+    }
+
+    /** Тексты ошибок маршрутизации (порт routingErrorText) */
+    private fun routingErrorText(code: Int): String = when (code) {
+        0 -> "NONE"
+        1 -> "TOO_LARGE"
+        2 -> "NO_ROUTE"
+        3 -> "GOT_NAK_FROM_DROPPED"
+        4 -> "TIMEOUT"
+        5 -> "NO_INTERFACE"
+        6 -> "MAX_RETRANSMIT"
+        7 -> "NO_CHANNEL"
+        else -> "Ошибка $code"
+    }
+}

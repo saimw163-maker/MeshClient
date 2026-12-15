@@ -1,0 +1,94 @@
+package org.meshtastic.meshc
+
+/**
+ * JNI-мост MeshC — эталонный Kotlin-API для Android (этап 3 порта).
+ *
+ * Библиотека: libmeshc_jni.so (сборка NDK + CMake, см. Sources/MeshC/CMakeLists.txt).
+ * Все методы — статические external; мост: Sources/MeshC/JNI/mesh_jni.c.
+ *
+ * Кодирование возвращает готовые ToRadio-байты (отправка — через BluetoothGatt,
+ * этап 4). Декодирование: byte[] FromRadio → JSON-строка события (org.json);
+ * null — ошибка декодирования (в Kotlin: лог + hex-дамп, как в macOS-версии).
+ *
+ * Формат JSON-события: плоский объект {"type": N, ...поля по типу} —
+ * бинарные поля (payload, psk, device_id) — hex-строки; см. meshc_event_to_json.
+ */
+object MeshCBridge {
+
+    init {
+        // Тесты (JVM/хост): абсолютный путь через -Dmeshc.jni.lib=...
+        val path = System.getProperty("meshc.jni.lib")
+        if (path != null) {
+            System.load(path)
+        } else {
+            System.loadLibrary("meshc_jni")
+        }
+    }
+
+    // ---- Кодирование ToRadio (byte[]; null — ошибка кодирования) ----
+
+    /** ToRadio{want_config_id} — запуск дампа конфигурации. */
+    @JvmStatic external fun nativeEncodeWantConfigId(id: Int): ByteArray?
+
+    /**
+     * ToRadio{packet: MeshPacket{decoded: Data{TEXT_MESSAGE, text, reply_id, emoji}}}
+     * @param replyId 0 — обычный текст; != 0 — ответ/reaction
+     * @param emojiFlag 1 — tapback-реакция (payload = эмодзи)
+     */
+    @JvmStatic external fun nativeEncodeTextMessage(
+        packetId: Int, to: Int, channel: Int, text: ByteArray,
+        wantAck: Boolean, hopLimit: Int, replyId: Int, emojiFlag: Int
+    ): ByteArray?
+
+    /** AdminMessage{set_channel} — установка канала. psk/name — null для defaults. */
+    @JvmStatic external fun nativeEncodeAdminSetChannel(
+        myNodeNum: Int, packetId: Int, index: Int, role: Int,
+        psk: ByteArray?, name: String?
+    ): ByteArray?
+
+    /** AdminMessage{set_owner} — имена владельца. */
+    @JvmStatic external fun nativeEncodeAdminSetOwner(
+        myNodeNum: Int, packetId: Int,
+        userId: String, longName: String, shortName: String
+    ): ByteArray?
+
+    /** AdminMessage{set_config: BluetoothConfig}. */
+    @JvmStatic external fun nativeEncodeAdminSetBluetooth(
+        myNodeNum: Int, packetId: Int,
+        enabled: Boolean, mode: Int, fixedPin: Int
+    ): ByteArray?
+
+    /**
+     * AdminMessage{set_config: LoRaConfig} — полная секция (copy-modify-send).
+     * ignoreIncoming — node-номера (Int; большие uint32 — отрицательные, как в Kotlin).
+     */
+    @JvmStatic external fun nativeEncodeAdminSetLora(
+        myNodeNum: Int, packetId: Int,
+        usePreset: Boolean, modemPreset: Int, bandwidth: Int, spreadFactor: Int,
+        codingRate: Int, frequencyOffset: Float, region: Int, hopLimit: Int,
+        txEnabled: Boolean, txPower: Int, channelNum: Int,
+        overrideDutyCycle: Boolean, sx126xRxBoostedGain: Boolean,
+        overrideFrequency: Float, paFanDisabled: Boolean, ignoreIncoming: IntArray,
+        ignoreMqtt: Boolean, configOkToMqtt: Boolean, femLnaMode: Int,
+        serialHalOnly: Boolean, transparentMode: Boolean
+    ): ByteArray?
+
+    /** AdminMessage{set_fixed_position} — фиксированные координаты. */
+    @JvmStatic external fun nativeEncodeAdminSetFixedPosition(
+        myNodeNum: Int, packetId: Int,
+        latI: Int, lonI: Int, hasAlt: Boolean, alt: Int, time: Int
+    ): ByteArray?
+
+    /** AdminMessage{remove_fixed_position}. */
+    @JvmStatic external fun nativeEncodeAdminRemoveFixedPosition(
+        myNodeNum: Int, packetId: Int
+    ): ByteArray?
+
+    // ---- Декодирование ----
+
+    /**
+     * FromRadio byte[] → JSON-строка события MeshcFromRadioEvent.
+     * null — декодирование не удалось (логировать + hex-дамп байт).
+     */
+    @JvmStatic external fun nativeDecodeFromRadio(bytes: ByteArray): String?
+}

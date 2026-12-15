@@ -1,0 +1,421 @@
+package org.meshtastic.meshclient
+
+import org.meshtastic.meshc.MeshCBridge
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assume
+import org.junit.Before
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+import java.io.File
+
+/**
+ * Тесты конвейера этапа 4: реальные байты протокола → JNI (host dylib) →
+ * C-декодер MeshC → JSON → MeshEventParser → MeshSession.
+ *
+ * Host-JNI dylib собирается gradle-задачей buildHostJniLib (тот же путь,
+ * что и в Scripts/run_ctests.sh); путь передаётся -Dmeshc.jni.lib.
+ * Пакеты: перехваченные с живого дампа firmware 2.7.19 + синтезированные.
+ */
+class SessionPipelineTest {
+
+    private lateinit var sent: MutableList<ByteArray>
+    private lateinit var session: MeshSession
+    private val noOpScheduler = DelayScheduler { _, _ -> {} }
+
+    @Before
+    fun setUp() {
+        // dylib должен быть собран gradle-задачей; если пути нет — пропускаем
+        val libPath = System.getProperty("meshc.jni.lib")
+        Assume.assumeTrue(
+            "JNI-библиотека не найдена (meshc.jni.lib)",
+            libPath != null && File(libPath).exists(),
+        )
+        // Инициализация MeshCBridge (загрузка dylib)
+        Class.forName("org.meshtastic.meshc.MeshCBridge")
+
+        sent = mutableListOf()
+        session = MeshSession(
+            transport = MeshSession.Transport { sent.add(it) },
+            store = null,
+            scheduler = noOpScheduler,
+        )
+    }
+
+    // ---- Перехваченные пакеты (живой дамп firmware 2.7.19) ----
+
+    @Test
+    fun testMyInfoCapturedPacket() {
+        // my_info с pio_env "tbeamxn" — 23-байтный пакет, ранее ломавший MeshC
+        val myInfo = byteArrayOf(
+            0x1a, 0x15, 0x08, 0x84.toByte(), 0xbf.toByte(), 0xa5.toByte(), 0xdd.toByte(), 0x0b,
+            0x40, 0x0c, 0x58, 0xf8.toByte(), 0xeb.toByte(), 0x01, 0x6a, 0x05,
+            't'.code.toByte(), 'b'.code.toByte(), 'e'.code.toByte(), 'a'.code.toByte(),
+            'm'.code.toByte(), 'x'.code.toByte(), 'n'.code.toByte(),
+        )
+        session.handleFromRadioBytes(myInfo)
+        assertEquals(3148439428u, session.myNodeNum)
+        assertEquals(12u, session.deviceInfo.rebootCount)
+    }
+
+    @Test
+    fun testModuleConfigIgnored() {
+        // moduleConfig (field 9) → type NONE — не роняет сессию, состояние не меняется
+        val modCfg = byteArrayOf(0x4a, 0x02, 0x42, 0x00)
+        session.handleFromRadioBytes(modCfg)
+        assertEquals(0u, session.myNodeNum)
+        assertTrue(session.nodesSnapshot().isEmpty())
+    }
+
+    // ---- Синтезированные события (полный конвейер через JNI) ----
+
+    @Test
+    fun testNodeInfoWithPositionAndMetrics() {
+        feedNodeInfo(num = 999u, latI = 532443100, lonI = 501858300, alt = 150,
+            hopsAway = 2, battery = 87u, hwModel = 1, role = 2, longName = "test-node")
+
+        val node = session.node(999u)
+        assertNotNull(node)
+        assertEquals("test-node", node!!.longName)
+        assertEquals(53.24431, node.latitude!!, 1e-9)
+        assertEquals(50.18583, node.longitude!!, 1e-9)
+        assertEquals(150, node.altitude)
+        assertEquals(2u, node.hopsAway)
+        assertEquals(87u, node.batteryLevel)
+        assertEquals("Router", node.roleText)
+        assertTrue(node.isRecentlyHeard())
+    }
+
+    @Test
+    fun testManualPositionLockIgnoresBroadcast() {
+        // Моя нода + ручная позиция → broadcast-позиции игнорируются
+        session.handleConnectionChanged(true) // myNodeNum ещё 0 — установим через my_info
+        val myInfo = byteArrayOf(
+            0x1a, 0x02, 0x08, 0x2a, // FromRadio.my_info{my_node_num=42}
+        )
+        session.handleFromRadioBytes(myInfo)
+        assertEquals(42u, session.myNodeNum)
+
+        // Ручная позиция (инкодируется admin-пакет; транспорт перехватывает)
+        session.setFixedPosition(latitude = 55.0, longitude = 37.0, altitude = null)
+        assertEquals(55.0, session.manualPosition!!.latitude, 1e-9)
+        assertEquals(55.0, session.node(42u)!!.latitude!!, 1e-9) // оптимистично
+
+        // Входящий nodeinfo с другой позицией своей ноды → игнор (manual lock)
+        feedNodeInfo(num = 42u, latI = 111000000, lonI = 222000000, alt = null,
+            hopsAway = null, battery = null, hwModel = null, role = null, longName = "")
+        assertEquals(55.0, session.node(42u)!!.latitude!!, 1e-9)
+    }
+
+    @Test
+    fun testChannelAndConfigComplete() {
+        // Channel: index=2, role=1 (primary), name="Main", psk=0x01
+        val psk = byteArrayOf(0x01)
+        val name = "Main".toByteArray()
+        val channelSettings = WireWriter().apply {
+            bytes(2, psk)   // ChannelSettings.psk = 2
+            bytes(3, name)  // ChannelSettings.name = 3
+        }.toByteArray()
+        val channel = WireWriter().apply {
+            u32(1, 2)                      // Channel.index = 2
+            bytes(2, channelSettings)      // Channel.settings = 2
+            u32(3, 1)                      // Channel.role = 1 (primary)
+        }.toByteArray()
+        val fromRadio = WireWriter().apply { bytes(10, channel) }.toByteArray() // FromRadio.channel = 10
+        session.handleFromRadioBytes(fromRadio)
+
+        val channels = session.channelsSnapshot()
+        assertEquals(1, channels.size)
+        assertEquals("Main", channels[0].name)
+        assertTrue(channels[0].isPrimary)
+        assertEquals(1, channels[0].pskSize)
+
+        // config_complete_id
+        val cfgComplete = WireWriter().apply { u32(7, 777) }.toByteArray() // field 7 varint
+        session.handleFromRadioBytes(cfgComplete)
+        assertTrue(session.configReady)
+    }
+
+    @Test
+    fun testLoraConfigSection() {
+        // Config{oneof lora=6: LoRaConfig{region=9, modem_preset=0, hop_limit=7, tx_power=27}}
+        val lora = WireWriter().apply {
+            u32(7, 9)    // region = 9 (RU)
+            u32(8, 7)    // hop_limit = 7
+            i32(10, 27)  // tx_power = 27
+        }.toByteArray()
+        val config = WireWriter().apply { bytes(6, lora) }.toByteArray() // Config.lora = 6
+        val fromRadio = WireWriter().apply { bytes(5, config) }.toByteArray() // FromRadio.config = 5
+        session.handleFromRadioBytes(fromRadio)
+
+        val loraInfo = session.loraInfo
+        assertNotNull(loraInfo)
+        assertEquals(9, loraInfo!!.regionRaw)
+        assertEquals(7u, loraInfo.hopLimit)
+        assertEquals(27, loraInfo.txPower)
+    }
+
+    @Test
+    fun testIncomingDmAndBroadcast() {
+        session.handleFromRadioBytes(myInfoPacket(7u))
+
+        // Личное сообщение: from=555, to=7 (мы), id=100, текст "privet"
+        // Разговор ключуется peer-нодой (555) — как в Swift-версии
+        val dm = textPacket(from = 555u, to = 7u, id = 100u, channel = 0u, text = "privet")
+        session.handleFromRadioBytes(dm)
+        assertEquals(1, session.conversation(555u).size)
+        assertEquals("privet", session.conversation(555u)[0].text)
+        assertTrue(session.conversation(555u)[0].isIncoming)
+
+        // Broadcast в канал 2: to=0xFFFFFFFF, id=101, текст "poka"
+        val bc = textPacket(from = 556u, to = 0xFFFFFFFFu, id = 101u, channel = 2u, text = "poka")
+        session.handleFromRadioBytes(bc)
+        assertEquals(1, session.channelConversation(2).size)
+        assertEquals("poka", session.channelConversation(2)[0].text)
+    }
+
+    @Test
+    fun testReactionPacketAndChips() {
+        session.handleFromRadioBytes(myInfoPacket(7u))
+
+        // Сообщение, на которое реагируют (разговор ключуется peer-нодой 555)
+        val dm = textPacket(from = 555u, to = 7u, id = 100u, channel = 0u, text = "privet")
+        session.handleFromRadioBytes(dm)
+
+        // Реакция: from=555, to=7, id=200, emoji "👍" (F0 9F 91 8D), reply_id=100, emoji_flag=1
+        val reaction = reactionPacket(from = 555u, to = 7u, id = 200u, channel = 0u,
+            emoji = "👍", replyID = 100u)
+        session.handleFromRadioBytes(reaction)
+
+        // Реакция НЕ попала в чат
+        assertEquals(1, session.conversation(555u).size)
+
+        // Чипы агрегируются (convKey — по peer-ноде 555)
+        val chips = session.reactionChips("node:555", 100u)
+        assertEquals(1, chips.size)
+        assertEquals("👍", chips[0].emoji)
+        assertEquals(1, chips[0].count)
+        assertTrue(!chips[0].mine) // чужая реакция
+    }
+
+    @Test
+    fun testSendTextRoundTripViaJni() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        // Канал для DM: нет каналов → sendChannelIndex = 0
+        sent.clear()
+        session.sendText(1234u, "hello")
+        assertEquals(1, sent.size)
+
+        // ToRadio → FromRadio → JNI decode → проверка полей
+        val fromRadio = wrapToRadioAsFromRadio(sent[0])
+        val json = MeshCBridge.nativeDecodeFromRadio(fromRadio)
+        assertNotNull("закодированный пакет должен декодироваться", json)
+        val event = MeshEventParser.parse(json!!)
+        assertTrue(event is MeshEvent.MeshPacketEvent)
+        val pkt = event as MeshEvent.MeshPacketEvent
+        assertEquals(1234u, pkt.to)
+        assertEquals(0u, pkt.from) // from не пишется (local admin/from==0 implicit)ете
+        assertEquals(1u, pkt.portnum)
+        assertEquals("hello", pkt.payload.toString(Charsets.UTF_8))
+        assertEquals(0u, pkt.emojiFlag)
+
+        // Состояние сессии: сообщение со статусом Sending
+        val msgs = session.conversation(1234u)
+        assertEquals(1, msgs.size)
+        assertEquals("hello", msgs[0].text)
+        assertEquals(MessageStatus.Sending, msgs[0].status)
+
+        // Routing ACK для этого пакета → Delivered
+        val packetID = msgs[0].packetID
+        val ack = routingPacket(requestID = packetID, errorReason = null)
+        session.handleFromRadioBytes(ack)
+        assertEquals(MessageStatus.Delivered, session.conversation(1234u)[0].status)
+    }
+
+    @Test
+    fun testRoutingNakRemoteNoChannel() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        sent.clear()
+        session.sendText(1234u, "hello")
+        val packetID = session.conversation(1234u)[0].packetID
+
+        // Удалённый NAK NO_CHANNEL (6) от ноды-получателя
+        val nak = routingPacket(requestID = packetID, errorReason = 6, from = 1234u)
+        session.handleFromRadioBytes(nak)
+        val msg = session.conversation(1234u)[0]
+        assertEquals(MessageStatus.Failed, msg.status)
+    }
+
+    @Test
+    fun testAdminAckFlow() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        sent.clear()
+        session.setChannel(index = 3, name = "Test", psk = byteArrayOf(0x01), role = ChannelRole.Secondary)
+        assertEquals(1, sent.size)
+
+        // Закодированный admin-пакет: обёртка → decode → admin-событие
+        val fromRadio = wrapToRadioAsFromRadio(sent[0])
+        val event = MeshEventParser.parse(MeshCBridge.nativeDecodeFromRadio(fromRadio)!!)
+        assertTrue(event is MeshEvent.MeshPacketEvent)
+        val pkt = event as MeshEvent.MeshPacketEvent
+        assertEquals(6u, pkt.portnum) // ADMIN_APP
+        assertTrue(pkt.isAdminResponse)
+
+        // adminRequests[packetID] внутренен (id случайный); проверяем,
+        // что кодирование прошло и статус-машина жива (ACK-поток покрыт
+        // тестом тестом testSendTextRoundTripViaJni для pendingAcks)
+        assertEquals("Сохраняю настройки на рации…", session.statusText)
+    }
+
+    // ---- Хелперы сборки пакетов ----
+
+    private fun myInfoPacket(myNodeNum: UInt): ByteArray {
+        val myInfo = WireWriter().apply { u32(1, myNodeNum.toLong()) }.toByteArray()
+        return WireWriter().apply { bytes(3, myInfo) }.toByteArray() // FromRadio.my_info = 3
+    }
+
+    private fun feedNodeInfo(num: UInt, latI: Int?, lonI: Int?, alt: Int?,
+                             hopsAway: Int?, battery: UInt?, hwModel: Int?, role: Int?,
+                             longName: String) {
+        val ni = WireWriter()
+        ni.u32(1, num.toLong()) // NodeInfo.num
+        if (latI != null || lonI != null || alt != null) {
+            val pos = WireWriter()
+            latI?.let { pos.fixed32Field(1, it.toUInt()) }  // latitude_i (sfixed32)
+            lonI?.let { pos.fixed32Field(2, it.toUInt()) }  // longitude_i (sfixed32)
+            alt?.let { pos.u32(3, it.toLong()) }            // altitude (varint)
+            ni.bytes(3, pos.toByteArray()) // NodeInfo.position = 3
+        }
+        if (battery != null) {
+            val metrics = WireWriter().apply { u32(1, battery.toLong()) }
+            ni.bytes(6, metrics.toByteArray()) // NodeInfo.device_metrics = 6
+        }
+        hopsAway?.let { ni.i32(9, it) } // NodeInfo.hops_away = 9
+        if (longName.isNotEmpty() || hwModel != null || role != null) {
+            val user = WireWriter()
+            if (longName.isNotEmpty()) user.bytes(2, longName.toByteArray())
+            hwModel?.let { user.u32(5, it.toLong()) }
+            role?.let { user.u32(7, it.toLong()) }
+            ni.bytes(2, user.toByteArray()) // NodeInfo.user = 2
+        }
+        ni.fixed32Field(5, (System.currentTimeMillis() / 1000).toUInt()) // last_heard (fixed32)
+        val fromRadio = WireWriter().apply { bytes(4, ni.toByteArray()) }.toByteArray()
+        session.handleFromRadioBytes(fromRadio)
+    }
+
+    private fun textPacket(from: UInt, to: UInt, id: UInt, channel: UInt, text: String): ByteArray {
+        val data = WireWriter().apply {
+            u32(1, 1) // Data.portnum = TEXT_MESSAGE
+            bytes(2, text.toByteArray()) // Data.payload
+        }.toByteArray()
+        // MeshPacket.from/to/id — fixed32; channel — varint
+        val pktFixed = WireWriter()
+        pktFixed.fixed32Field(1, from)  // from
+        pktFixed.fixed32Field(2, to)    // to
+        if (channel != 0u) pktFixed.u32(3, channel.toLong()) // channel
+        pktFixed.fixed32Field(6, id)    // id
+        pktFixed.bytes(4, data)         // decoded
+        return WireWriter().apply { bytes(2, pktFixed.toByteArray()) }.toByteArray()
+    }
+
+    private fun reactionPacket(from: UInt, to: UInt, id: UInt, channel: UInt,
+                               emoji: String, replyID: UInt): ByteArray {
+        val data = WireWriter().apply {
+            u32(1, 1)                      // portnum TEXT_MESSAGE
+            bytes(2, emoji.toByteArray()) // payload = эмодзи
+            fixed32Field(7, replyID)       // reply_id
+            fixed32Field(8, 1u)            // Data.emoji = 1 (tapback)
+        }.toByteArray()
+        val pkt = WireWriter()
+        pkt.fixed32Field(1, from)
+        pkt.fixed32Field(2, to)
+        if (channel != 0u) pkt.u32(3, channel.toLong())
+        pkt.fixed32Field(6, id)
+        pkt.bytes(4, data)
+        return WireWriter().apply { bytes(2, pkt.toByteArray()) }.toByteArray()
+    }
+
+    private fun routingPacket(requestID: UInt, errorReason: Int?, from: UInt = 0u): ByteArray {
+        val routing = WireWriter()
+        errorReason?.let { routing.u32(3, it.toLong()) } // Routing.error_reason
+        val data = WireWriter().apply {
+            u32(1, 5) // portnum ROUTING
+            bytes(2, routing.toByteArray())
+            fixed32Field(6, requestID) // Data.request_id
+        }.toByteArray()
+        val pkt = WireWriter()
+        pkt.fixed32Field(1, from)
+        pkt.fixed32Field(6, 999u) // id routing-пакета (не requestID!)
+        pkt.bytes(4, data)
+        return WireWriter().apply { bytes(2, pkt.toByteArray()) }.toByteArray()
+    }
+
+    /** ToRadio{packet: MeshPacket} → FromRadio{packet: MeshPacket} */
+    private fun wrapToRadioAsFromRadio(toRadio: ByteArray): ByteArray {
+        // ToRadio.packet = field 1, wire LEN: tag 0x0A, varint length
+        assertEquals(0x0A.toByte(), toRadio[0])
+        val (length, offset) = readVarInt(toRadio, 1)
+        val pkt = toRadio.copyOfRange(offset, offset + length)
+        return WireWriter().apply { bytes(2, pkt) }.toByteArray() // FromRadio.packet = 2
+    }
+
+    private fun readVarInt(data: ByteArray, start: Int): Pair<Int, Int> {
+        var result = 0L
+        var shift = 0
+        var i = start
+        while (i < data.size) {
+            val b = data[i].toInt() and 0xFF
+            result = result or ((b and 0x7F).toLong() shl shift)
+            i++
+            if (b and 0x80 == 0) break
+            shift += 7
+        }
+        return result.toInt() to i
+    }
+
+    // ---- Минимальный wire-писатель (protobuf) ----
+
+    private class WireWriter {
+        private val out = ByteArrayOutputStream()
+
+        fun u32(field: Int, value: Long) {
+            writeVarInt(((field shl 3) or 0).toLong())
+            writeVarInt(value)
+        }
+
+        fun u32(field: Int, value: Int) = u32(field, value.toLong())
+
+        fun i32(field: Int, value: Int) = u32(field, value.toLong())
+
+        fun fixed32Field(field: Int, value: UInt) {
+            writeVarInt(((field shl 3) or 5).toLong())
+            val v = value
+            out.write((v and 0xFFu).toByte().toInt())
+            out.write(((v shr 8) and 0xFFu).toByte().toInt())
+            out.write(((v shr 16) and 0xFFu).toByte().toInt())
+            out.write(((v shr 24) and 0xFFu).toByte().toInt())
+        }
+
+        fun bytes(field: Int, data: ByteArray) {
+            writeVarInt(((field shl 3) or 2).toLong())
+            writeVarInt(data.size.toLong())
+            out.write(data)
+        }
+
+        private fun writeVarInt(variant: Long) {
+            var v = variant
+            while (v and 0x7FL.inv() != 0L) {
+                out.write(((v and 0x7F) or 0x80).toInt())
+                v = v shr 7
+            }
+            out.write(v.toInt())
+        }
+
+        fun toByteArray(): ByteArray = out.toByteArray()
+    }
+}

@@ -117,6 +117,17 @@ ToRadio + декод FromRadio→JSON); Kotlin-эталон API — `MeshCBridge
 `libmeshc_jni.so` ELF ARM64). Хост-JNI-тесты (`Tests/MeshCJniTest`, JDK)
 выполняются в том же `Scripts/run_ctests.sh`.
 
+**Android-приложение** (`android/`, этап 4 порта): Kotlin-проект
+(Gradle 8.13 + AGP 8.9 + NDK r27c + SDK 35) — `MeshtasticBle.kt`
+(BluetoothGatt-транспорт: MTU-чанки, CCCD-нотификации, дренаж/пробник/
+watchdog — логика 1:1 с macOS-версией), `MeshSession.kt` (порт сессии:
+конфиг-цикл, узлы/каналы/чаты, ACK/NAK, реакции, все admin-операции через
+общее C-ядро), debug-консоль MainActivity. APK ~1 МБ с `libmeshc_jni.so`.
+Сборка: `cd android && gradle :app:assembleDebug`; юнит-тесты полного
+конвейера (байты → JNI → C-декодер → JSON → сессия, 11 сценариев):
+`gradle :app:testDebugUnitTest`. Полноценный UI/foreground service —
+этапы 5–6.
+
 Кодирование исходящих пакетов, **декодирование входящего потока `FromRadio`** и
 **все admin-сообщения** (`set_owner`, `set_config` bluetooth/lora полной секции,
 `set_fixed_position`, `remove_fixed_position`) выполняются через C-ядро (`MeshC`,

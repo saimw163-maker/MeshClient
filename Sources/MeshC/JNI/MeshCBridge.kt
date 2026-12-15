@@ -16,7 +16,13 @@ package org.meshtastic.meshc
 object MeshCBridge {
 
     init {
-        System.loadLibrary("meshc_jni")
+        // Тесты (JVM/хост): абсолютный путь через -Dmeshc.jni.lib=...
+        val path = System.getProperty("meshc.jni.lib")
+        if (path != null) {
+            System.load(path)
+        } else {
+            System.loadLibrary("meshc_jni")
+        }
     }
 
     // ---- Кодирование ToRadio (byte[]; null — ошибка кодирования) ----

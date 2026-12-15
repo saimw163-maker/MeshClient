@@ -1,0 +1,143 @@
+package org.meshtastic.meshclient
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.Date
+
+/**
+ * Персистентность истории (порт ChatStore.swift):
+ * JSON-файл {direct, channels, reactions} в filesDir.
+ * org.json — встроен в Android; в JVM-тестах — артефакт org.json:json.
+ */
+class ChatStore(private val file: File) {
+
+    class Archive {
+        val direct = mutableMapOf<UInt, MutableList<ChatMessage>>()
+        val channels = mutableMapOf<Int, MutableList<ChatMessage>>()
+        val reactions = mutableMapOf<String, MutableList<Reaction>>()
+    }
+
+    fun load(): Archive {
+        val archive = Archive()
+        try {
+            if (!file.exists()) return archive
+            val root = JSONObject(file.readText())
+            root.optJSONObject("direct")?.let { directObj ->
+                for (key in directObj.keys()) {
+                    val num = key.toUIntOrNull() ?: continue
+                    archive.direct[num] = decodeMessages(directObj.getJSONArray(key))
+                }
+            }
+            root.optJSONObject("channels")?.let { chanObj ->
+                for (key in chanObj.keys()) {
+                    val idx = key.toIntOrNull() ?: continue
+                    archive.channels[idx] = decodeMessages(chanObj.getJSONArray(key))
+                }
+            }
+            root.optJSONObject("reactions")?.let { reactObj ->
+                for (key in reactObj.keys()) {
+                    archive.reactions[key] = decodeReactions(reactObj.getJSONArray(key))
+                }
+            }
+        } catch (e: Exception) {
+            Diagnostics.log("ChatStore: load error: ${e.message}")
+        }
+        return archive
+    }
+
+    fun save(archive: Archive) {
+        try {
+            val root = JSONObject()
+            val directObj = JSONObject()
+            for ((num, messages) in archive.direct) {
+                directObj.put(num.toString(), encodeMessages(messages))
+            }
+            root.put("direct", directObj)
+            val chanObj = JSONObject()
+            for ((idx, messages) in archive.channels) {
+                chanObj.put(idx.toString(), encodeMessages(messages))
+            }
+            root.put("channels", chanObj)
+            val reactObj = JSONObject()
+            for ((key, reactions) in archive.reactions) {
+                reactObj.put(key, encodeReactions(reactions))
+            }
+            root.put("reactions", reactObj)
+            file.parentFile?.mkdirs()
+            file.writeText(root.toString())
+        } catch (e: Exception) {
+            Diagnostics.log("ChatStore: save error: ${e.message}")
+        }
+    }
+
+    // ---- Кодирование/декодирование ----
+
+    private fun encodeMessages(messages: List<ChatMessage>): JSONArray {
+        val arr = JSONArray()
+        for (m in messages) {
+            val o = JSONObject()
+            o.put("packetID", m.packetID.toLong())
+            o.put("fromNode", m.fromNode.toLong())
+            o.put("text", m.text)
+            o.put("date", m.date.time)
+            o.put("isIncoming", m.isIncoming)
+            o.put("status", m.status.ordinal)
+            o.put("channelIndex", m.channelIndex)
+            if (m.replyID != null) o.put("replyID", m.replyID!!.toLong())
+            arr.put(o)
+        }
+        return arr
+    }
+
+    private fun decodeMessages(arr: JSONArray): MutableList<ChatMessage> {
+        val list = mutableListOf<ChatMessage>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            list.add(
+                ChatMessage(
+                    packetID = o.getLong("packetID").toUInt(),
+                    fromNode = o.getLong("fromNode").toUInt(),
+                    text = o.optString("text", ""),
+                    date = Date(o.optLong("date", System.currentTimeMillis())),
+                    isIncoming = o.optBoolean("isIncoming", true),
+                    status = MessageStatus.entries.getOrElse(o.optInt("status", 1)) { MessageStatus.Delivered },
+                    channelIndex = o.optInt("channelIndex", 0),
+                    replyID = if (o.has("replyID")) o.getLong("replyID").toUInt() else null,
+                )
+            )
+        }
+        return list
+    }
+
+    private fun encodeReactions(reactions: List<Reaction>): JSONArray {
+        val arr = JSONArray()
+        for (r in reactions) {
+            val o = JSONObject()
+            o.put("emoji", r.emoji)
+            o.put("fromNode", r.fromNode.toLong())
+            o.put("packetID", r.packetID.toLong())
+            o.put("date", r.date.time)
+            o.put("status", r.status.ordinal)
+            arr.put(o)
+        }
+        return arr
+    }
+
+    private fun decodeReactions(arr: JSONArray): MutableList<Reaction> {
+        val list = mutableListOf<Reaction>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            list.add(
+                Reaction(
+                    emoji = o.optString("emoji", ""),
+                    fromNode = o.getLong("fromNode").toUInt(),
+                    packetID = o.getLong("packetID").toUInt(),
+                    date = Date(o.optLong("date", System.currentTimeMillis())),
+                    status = MessageStatus.entries.getOrElse(o.optInt("status", 1)) { MessageStatus.Delivered },
+                )
+            )
+        }
+        return list
+    }
+}
