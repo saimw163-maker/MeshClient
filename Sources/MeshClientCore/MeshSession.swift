@@ -33,6 +33,11 @@ public final class MeshSession: ObservableObject {
     /// Счётчики непрочитанных: "node:N" / "chan:N" → число входящих,
     /// полученных пока чат был закрыт. Сбрасывается при открытии чата.
     @Published public var unreadCounts: [String: Int] = [:]
+    /// Пользовательские настройки нод (персистятся + зеркалируются на рацию
+    /// admin-операциями favorite/ignored/muted)
+    @Published public private(set) var favoriteNodes: Set<UInt32> = []
+    @Published public private(set) var ignoredNodes: Set<UInt32> = []
+    @Published public private(set) var mutedNodes: Set<UInt32> = []
     /// Tapback-реакции: ключ "<convKey>|<targetPacketID>" → список реакций
     @Published public var reactions: [String: [Reaction]] = [:]
     @Published public var lastError: String?
@@ -81,6 +86,8 @@ public final class MeshSession: ObservableObject {
     private var adminRequests: [UInt32: String] = [:]
     /// packetID реакции → (ключ разговора, id целевого сообщения) — доставка
     private var reactionPackets: [UInt32: (convKey: String, targetID: UInt32)] = [:]
+    /// packetID операции над нодой → (kind, узел): rollback/commit по ACK/NAK
+    private var nodeOps: [UInt32: (kind: NodeOpKind, nodeNum: UInt32)] = [:]
     private var reconnectTask: Task<Void, Never>?
     private var lastConnectedDevice: DiscoveredDevice?
     private var cancellables = Set<AnyCancellable>()
@@ -91,6 +98,9 @@ public final class MeshSession: ObservableObject {
         channelMessages = archive.channels
         reactions = archive.reactions
         unreadCounts = archive.unread
+        favoriteNodes = archive.nodePrefs.favorites
+        ignoredNodes = archive.nodePrefs.ignored
+        mutedNodes = archive.nodePrefs.muted
 
         // Выделение в sidebar отдельно от правой панели:
         // .node → подсветить ноду; .map → сохранить подсветку ноды;
@@ -509,6 +519,119 @@ public final class MeshSession: ObservableObject {
                        description: "remove_fixed_position")
     }
 
+    // MARK: Управление нодами (избранное / игнор / mute / удаление)
+
+    /// Вид операции над нодой (для корреляции ACK/NAK и отката)
+    private enum NodeOpKind {
+        case remove, favAdd, favRemove, ignAdd, ignRemove, muteToggle
+
+        var label: String {
+            switch self {
+            case .remove: return "remove_by_nodenum"
+            case .favAdd: return "set_favorite_node"
+            case .favRemove: return "remove_favorite_node"
+            case .ignAdd: return "set_ignored_node"
+            case .ignRemove: return "remove_ignored_node"
+            case .muteToggle: return "toggle_muted_node"
+            }
+        }
+    }
+
+    /// Удалить ноду из nodedb рации. Необратимо на стороне рации;
+    /// после ACK клиент дополнительно стирает кэш ноды и историю чата.
+    public func removeNode(_ nodeNum: UInt32) {
+        sendNodeOp(.remove, nodeNum)
+    }
+
+    /// Добавить/убрать ноду из избранного (избранные — первыми в списке)
+    public func toggleFavorite(_ nodeNum: UInt32) {
+        sendNodeOp(favoriteNodes.contains(nodeNum) ? .favRemove : .favAdd, nodeNum)
+    }
+
+    /// Игнорировать ноду: рация игнорирует её пакеты; клиент приглушает её
+    /// в списке и не шлёт уведомления
+    public func toggleIgnored(_ nodeNum: UInt32) {
+        sendNodeOp(ignoredNodes.contains(nodeNum) ? .ignRemove : .ignAdd, nodeNum)
+    }
+
+    /// Заглушить ноду: без уведомлений, сообщения остаются в истории
+    public func toggleMuted(_ nodeNum: UInt32) {
+        sendNodeOp(.muteToggle, nodeNum)
+    }
+
+    private func sendNodeOp(_ kind: NodeOpKind, _ nodeNum: UInt32) {
+        guard state == .connected, myNodeNum != 0 else {
+            lastError = "Рация не подключена"
+            return
+        }
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+        let n = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+            switch kind {
+            case .remove:
+                return Int(meshc_enc_admin_remove_by_nodenum(ptr.baseAddress!, ptr.count, packetID, myNodeNum, nodeNum))
+            case .favAdd:
+                return Int(meshc_enc_admin_set_favorite_node(ptr.baseAddress!, ptr.count, packetID, myNodeNum, nodeNum))
+            case .favRemove:
+                return Int(meshc_enc_admin_remove_favorite_node(ptr.baseAddress!, ptr.count, packetID, myNodeNum, nodeNum))
+            case .ignAdd:
+                return Int(meshc_enc_admin_set_ignored_node(ptr.baseAddress!, ptr.count, packetID, myNodeNum, nodeNum))
+            case .ignRemove:
+                return Int(meshc_enc_admin_remove_ignored_node(ptr.baseAddress!, ptr.count, packetID, myNodeNum, nodeNum))
+            case .muteToggle:
+                return Int(meshc_enc_admin_toggle_muted_node(ptr.baseAddress!, ptr.count, packetID, myNodeNum, nodeNum))
+            }
+        }
+        guard n > 0 else {
+            lastError = "MeshC: ошибка кодирования операции над нодой"
+            return
+        }
+        // Оптимистичное локальное состояние (при NAK — откат, как с реакциями)
+        applyNodeOpOnSend(kind, nodeNum)
+        nodeOps[packetID] = (kind, nodeNum)
+        ble.send(Data(buf.prefix(n)))
+        statusText = "Отправляю операцию над нодой \(String(format: "!%08x", nodeNum)) на рацию…"
+        Diagnostics.log("nodeop: \(kind.label) \(String(format: "!%08x", nodeNum)) pid=\(packetID) [MeshC]")
+    }
+
+    /// Оптимистичное состояние при отправке
+    private func applyNodeOpOnSend(_ kind: NodeOpKind, _ nodeNum: UInt32) {
+        switch kind {
+        case .favAdd: favoriteNodes.insert(nodeNum)
+        case .favRemove: favoriteNodes.remove(nodeNum)
+        case .ignAdd: ignoredNodes.insert(nodeNum)
+        case .ignRemove: ignoredNodes.remove(nodeNum)
+        case .muteToggle:
+            if mutedNodes.contains(nodeNum) { mutedNodes.remove(nodeNum) }
+            else { mutedNodes.insert(nodeNum) }
+        case .remove: break // без оптимизации — состояние меняется по ACK
+        }
+        persist()
+    }
+
+    /// NAK: откат оптимистичного состояния
+    private func rollbackNodeOp(_ kind: NodeOpKind, _ nodeNum: UInt32) {
+        switch kind {
+        case .favAdd: favoriteNodes.remove(nodeNum)
+        case .favRemove: favoriteNodes.insert(nodeNum)
+        case .ignAdd: ignoredNodes.remove(nodeNum)
+        case .ignRemove: ignoredNodes.insert(nodeNum)
+        case .muteToggle:
+            if mutedNodes.contains(nodeNum) { mutedNodes.remove(nodeNum) }
+            else { mutedNodes.insert(nodeNum) }
+        case .remove: break
+        }
+        persist()
+    }
+
+    /// ACK: для remove — стираем кэш ноды и историю чата на клиенте
+    private func commitNodeOpOnAck(_ kind: NodeOpKind, _ nodeNum: UInt32) {
+        guard kind == .remove else { return } // остальные уже в оптимистичном состоянии
+        nodes.removeValue(forKey: nodeNum)
+        conversations.removeValue(forKey: nodeNum)
+        persist()
+    }
+
 
     /// Отправить сообщение в групповой чат канала (broadcast всем участникам канала);
     /// `replyToID` — id пакета сообщения, на который это ответ
@@ -891,6 +1014,20 @@ public final class MeshSession: ObservableObject {
                 Diagnostics.log("reaction: \(status == .failed ? "NAK" : "ACK") для пакета \(requestID)")
                 return
             }
+            // Операция над нодой: NAK → откат оптимистичного состояния, ACK → commit
+            if let op = nodeOps[requestID] {
+                nodeOps.removeValue(forKey: requestID)
+                if let errorReason, errorReason != 0 {
+                    rollbackNodeOp(op.kind, op.nodeNum)
+                    lastError = "Рация отклонила операцию над нодой \(String(format: "!%08x", op.nodeNum)): \(routingErrorText(errorReason))"
+                    statusText = "Ошибка операции"
+                    Diagnostics.log("nodeop NAK: \(op.kind.label) \(op.nodeNum): \(routingErrorText(errorReason))")
+                } else {
+                    Diagnostics.log("nodeop ACK: \(op.kind.label) \(op.nodeNum)")
+                    commitNodeOpOnAck(op.kind, op.nodeNum)
+                }
+                return
+            }
             if let adminDesc = adminRequests[requestID] {
                 adminRequests.removeValue(forKey: requestID)
                 if let errorReason, errorReason != 0 {
@@ -1015,7 +1152,8 @@ public final class MeshSession: ObservableObject {
 
     private func persist() {
         store.save(direct: conversations, channels: channelMessages, reactions: reactions,
-                   unread: unreadCounts)
+                   unread: unreadCounts,
+                   prefs: NodePrefs(favorites: favoriteNodes, ignored: ignoredNodes, muted: mutedNodes))
     }
 
     // MARK: Непрочитанные

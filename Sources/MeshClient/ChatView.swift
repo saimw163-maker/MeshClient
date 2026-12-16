@@ -357,79 +357,139 @@ struct NodeInfoPanel: View {
     let node: MeshNode
 
     var body: some View {
-        Grid(horizontalSpacing: 14, verticalSpacing: 5) {
-            infoRow("ID узла", "\(node.nodeIDString)  (\(node.num))")
-            if !node.userID.isEmpty && node.userID != node.nodeIDString {
-                infoRow("User ID", node.userID)
-            }
-            if !node.longName.isEmpty { infoRow("Имя", node.longName) }
-            if !node.shortName.isEmpty { infoRow("Сокр. имя", node.shortName) }
-            if let hw = node.hwModelText { infoRow("Аппаратное обеспечение", hw) }
-            if let role = node.roleText { infoRow("Роль", role) }
+        VStack(alignment: .leading, spacing: 8) {
+            Grid(horizontalSpacing: 14, verticalSpacing: 5) {
+                infoRow("ID узла", "\(node.nodeIDString)  (\(node.num))")
+                if !node.userID.isEmpty && node.userID != node.nodeIDString {
+                    infoRow("User ID", node.userID)
+                }
+                if !node.longName.isEmpty { infoRow("Имя", node.longName) }
+                if !node.shortName.isEmpty { infoRow("Сокр. имя", node.shortName) }
+                if let hw = node.hwModelText { infoRow("Аппаратное обеспечение", hw) }
+                if let role = node.roleText { infoRow("Роль", role) }
 
-            if let lat = node.latitude, let lon = node.longitude {
-                GridRow {
-                    Text("Позиция").foregroundStyle(.secondary)
-                    HStack(spacing: 8) {
-                        Text(String(format: "%.5f, %.5f", lat, lon)).monospacedDigit()
-                        if let alt = node.altitude {
-                            Text("выс. \(alt) м").foregroundStyle(.secondary)
+                if let lat = node.latitude, let lon = node.longitude {
+                    GridRow {
+                        Text("Позиция").foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Text(String(format: "%.5f, %.5f", lat, lon)).monospacedDigit()
+                            if let alt = node.altitude {
+                                Text("выс. \(alt) м").foregroundStyle(.secondary)
+                            }
+                            if node.num == session.myNodeNum, session.manualPosition != nil {
+                                Label("зафиксирована вручную", systemImage: "lock.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.green)
+                            }
+                            Button("На карте") {
+                                session.mapFocusNodeNum = node.num
+                                session.selection = .map
+                            }
+                            .buttonStyle(.link)
                         }
-                        if node.num == session.myNodeNum, session.manualPosition != nil {
-                            Label("зафиксирована вручную", systemImage: "lock.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.green)
-                        }
-                        Button("На карте") {
-                            session.mapFocusNodeNum = node.num
-                            session.selection = .map
-                        }
-                        .buttonStyle(.link)
                     }
                 }
-            }
 
-            if let lastHeard = node.lastHeard {
-                GridRow {
-                    Text("В сети").foregroundStyle(.secondary)
-                    Text(lastHeard.formatted(.relative(presentation: .named)))
-                        + Text(" · \(lastHeard.formatted(date: .abbreviated, time: .shortened))")
-                        .foregroundStyle(.secondary)
+                if let lastHeard = node.lastHeard {
+                    GridRow {
+                        Text("В сети").foregroundStyle(.secondary)
+                        Text(lastHeard.formatted(.relative(presentation: .named)))
+                            + Text(" · \(lastHeard.formatted(date: .abbreviated, time: .shortened))")
+                            .foregroundStyle(.secondary)
+                    }
                 }
-            }
 
-            if let snr = node.snr {
-                infoRow("SNR", String(format: "%.1f dB", snr))
-            }
-            if let hops = node.hopsAway {
-                infoRow("Хопов до нас", "\(hops)")
-            }
-            if node.channel > 0 {
-                infoRow("Канал", "индекс \(node.channel)")
-            }
-            if let battery = node.batteryText {
-                infoRow("Батарея", battery)
-            }
-            if let voltage = node.voltage, voltage > 0 {
-                infoRow("Напряжение", String(format: "%.2f V", voltage))
-            }
-            if let util = node.channelUtilization, util > 0 {
-                infoRow("Загрузка канала", String(format: "%.0f%%", util * 100))
-            }
-            if let airtime = node.airUtilTx, airtime > 0 {
-                infoRow("Эфирное время (Tx)", String(format: "%.1f%%", airtime * 100))
-            }
-            if node.viaMqtt {
-                infoRow("MQTT", "через MQTT-шлюз")
+                if let snr = node.snr {
+                    infoRow("SNR", String(format: "%.1f dB", snr))
+                }
+                if let hops = node.hopsAway {
+                    infoRow("Хопов до нас", "\(hops)")
+                }
+                if node.channel > 0 {
+                    infoRow("Канал", "индекс \(node.channel)")
+                }
+                if let battery = node.batteryText {
+                    infoRow("Батарея", battery)
+                }
+                if let voltage = node.voltage, voltage > 0 {
+                    infoRow("Напряжение", String(format: "%.2f V", voltage))
+                }
+                if let util = node.channelUtilization, util > 0 {
+                    infoRow("Загрузка канала", String(format: "%.0f%%", util * 100))
+                }
+                if let airtime = node.airUtilTx, airtime > 0 {
+                    infoRow("Эфирное время (Tx)", String(format: "%.1f%%", airtime * 100))
+                }
+                if node.viaMqtt {
+                    infoRow("MQTT", "через MQTT-шлюз")
+                }
+            } // Grid
+            .font(.callout)
+
+            // Управление нодой — не для своей ноды
+            if node.num != session.myNodeNum {
+                Divider()
+                NodeActionButtons(nodeNum: node.num)
             }
         }
-        .font(.callout)
     }
 
     private func infoRow(_ title: String, _ value: String) -> some View {
         GridRow {
             Text(title).foregroundStyle(.secondary)
             Text(value)
+        }
+    }
+}
+
+/// Кнопки управления нодой: избранное / mute / игнор / удаление.
+/// Зеркалит контекст-меню строки в sidebar; состояние — в MeshSession.
+struct NodeActionButtons: View {
+    @EnvironmentObject var session: MeshSession
+    let nodeNum: UInt32
+    @State private var confirmDelete = false
+
+    private var isFavorite: Bool { session.favoriteNodes.contains(nodeNum) }
+    private var isMuted: Bool { session.mutedNodes.contains(nodeNum) }
+    private var isIgnored: Bool { session.ignoredNodes.contains(nodeNum) }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button {
+                session.toggleFavorite(nodeNum)
+            } label: {
+                Label(isFavorite ? "Не избранное" : "В избранное",
+                      systemImage: isFavorite ? "star.slash" : "star")
+            }
+            Button {
+                session.toggleMuted(nodeNum)
+            } label: {
+                Label(isMuted ? "Разглушить" : "Заглушить",
+                      systemImage: isMuted ? "bell" : "bell.slash")
+            }
+            Button {
+                session.toggleIgnored(nodeNum)
+            } label: {
+                Label(isIgnored ? "Не игнорировать" : "Игнорировать",
+                      systemImage: isIgnored ? "eye" : "eye.slash")
+            }
+            Spacer()
+            Button(role: .destructive) {
+                confirmDelete = true
+            } label: {
+                Label("Удалить ноду…", systemImage: "trash")
+            }
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+        .disabled(session.state != .connected)
+        .alert("Удалить ноду?", isPresented: $confirmDelete) {
+            Button("Отмена", role: .cancel) {}
+            Button("Удалить", role: .destructive) {
+                session.removeNode(nodeNum)
+            }
+        } message: {
+            Text("Нода будет удалена из памяти рации (admin remove_by_nodenum), а её история чата — на этом устройстве. Это действие необратимо.")
         }
     }
 }

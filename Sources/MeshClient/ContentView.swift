@@ -147,6 +147,10 @@ struct SidebarView: View {
         }
         result.removeValue(forKey: session.myNodeNum)
         return result.values.sorted { lhs, rhs in
+            // Избранные ноды — всегда первыми
+            let lFav = session.favoriteNodes.contains(lhs.num)
+            let rFav = session.favoriteNodes.contains(rhs.num)
+            if lFav != rFav { return lFav }
             let lRecent = lhs.isRecentlyHeard()
             let rRecent = rhs.isRecentlyHeard()
             // Слышимые за последний час — первыми
@@ -342,6 +346,11 @@ struct ConversationRow: View {
     let nodeNum: UInt32
     let node: MeshNode?
     let lastMessage: ChatMessage?
+    @State private var confirmDelete = false
+
+    private var isFavorite: Bool { session.favoriteNodes.contains(nodeNum) }
+    private var isMuted: Bool { session.mutedNodes.contains(nodeNum) }
+    private var isIgnored: Bool { session.ignoredNodes.contains(nodeNum) }
 
     private var isSelected: Bool {
         // Выделение живёт отдельно от выбора правой панели:
@@ -387,6 +396,24 @@ struct ConversationRow: View {
                             .foregroundStyle(.secondary)
                             .help(String(format: "Геопозиция: %.4f, %.4f — показывается на карте", lat, lon))
                     }
+                    if isFavorite {
+                        Image(systemName: "star.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.yellow)
+                            .help("Избранная нода")
+                    }
+                    if isMuted {
+                        Image(systemName: "bell.slash")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .help("Уведомления заглушены")
+                    }
+                    if isIgnored {
+                        Image(systemName: "eye.slash")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .help("Игнорируется: рация игнорирует пакеты этой ноды")
+                    }
                 }
                 Spacer()
                 if unread > 0 {
@@ -409,12 +436,47 @@ struct ConversationRow: View {
                     .foregroundStyle(.tertiary)
             }
         }
+        .opacity(isIgnored ? 0.55 : 1)
         .padding(.vertical, 2)
         .padding(.horizontal, 6)
         .background(
             RoundedRectangle(cornerRadius: 8)
                 .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
         )
+        .contextMenu {
+            Button {
+                session.toggleFavorite(nodeNum)
+            } label: {
+                Label(isFavorite ? "Убрать из избранного" : "В избранное",
+                      systemImage: isFavorite ? "star.slash" : "star")
+            }
+            Button {
+                session.toggleMuted(nodeNum)
+            } label: {
+                Label(isMuted ? "Включить уведомления" : "Заглушить уведомления",
+                      systemImage: isMuted ? "bell" : "bell.slash")
+            }
+            Button {
+                session.toggleIgnored(nodeNum)
+            } label: {
+                Label(isIgnored ? "Прекратить игнорировать" : "Игнорировать",
+                      systemImage: isIgnored ? "eye" : "eye.slash")
+            }
+            Divider()
+            Button(role: .destructive) {
+                confirmDelete = true
+            } label: {
+                Label("Удалить ноду…", systemImage: "trash")
+            }
+        }
+        .alert("Удалить ноду?", isPresented: $confirmDelete) {
+            Button("Отмена", role: .cancel) {}
+            Button("Удалить", role: .destructive) {
+                session.removeNode(nodeNum)
+            }
+        } message: {
+            Text("Нода будет удалена из памяти рации (admin remove_by_nodenum), а её история чата — на этом устройстве. Это действие необратимо.")
+        }
     }
 }
 
