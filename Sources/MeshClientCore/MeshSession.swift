@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Foundation
 import MeshC
@@ -124,6 +125,11 @@ public final class MeshSession: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+
+        // Тап по уведомлению → открыть соответствующий чат
+        Notifier.shared.onOpenConversation = { [weak self] selection in
+            Task { @MainActor in self?.selection = selection }
+        }
 
         ble.onStateChanged = { [weak self] newState in
             Task { @MainActor in self?.handleStateChange(newState) }
@@ -703,6 +709,7 @@ public final class MeshSession: ObservableObject {
         if connected {
             configReady = false
             lastError = nil
+            Notifier.shared.requestAuthorizationIfNeeded()
             pairingModeText = nil
             pairingIsOpen = false
             firmwareVersion = nil
@@ -999,6 +1006,21 @@ public final class MeshSession: ObservableObject {
             if !isConversationOpen(convKey) {
                 unreadCounts[convKey, default: 0] += 1
                 Diagnostics.log("unread: \(convKey) → \(unreadCounts[convKey] ?? 0)")
+            }
+            // Уведомление: разговор не открыт либо приложение не в фокусе;
+            // muted/ignored-ноды не уведомляют (сообщения в истории остаются)
+            if (!isConversationOpen(convKey) || !NSApp.isActive),
+               !ignoredNodes.contains(msg.fromNode),
+               !mutedNodes.contains(msg.fromNode) {
+                let senderName = nodes[msg.fromNode]?.displayName
+                    ?? String(format: "!%08x", msg.fromNode)
+                let target: ChatSelection = evt.pkt_to == MESHC_BROADCAST_ADDR
+                    ? .channel(Int32(truncatingIfNeeded: evt.pkt_channel))
+                    : .node(evt.pkt_from)
+                Notifier.shared.notifyIncoming(senderName: senderName, text: text,
+                                               selection: target,
+                                               totalUnread: unreadCounts.values.reduce(0, +))
+                Diagnostics.log("notify: \(senderName) → \(convKey)")
             }
 
         case UInt32(MESHC_PORT_ROUTING):
