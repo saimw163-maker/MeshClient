@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Фон иконки: диагональный градиент тёмно-синий → синий → бирюзовый
+     (палитра make_icon.swift) + мягкий световой блик сверху.
+     108×108dp — стандарт адаптивных иконок; маска наложит лаунчер. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Диагональный градиент (#0A1F3D → #10457E → #068CA6) -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="0"
+                android:startY="0"
+                android:endX="108"
+                android:endY="108"
+                android:startColor="#0A1F3D"
+                android:centerColor="#10457E"
+                android:endColor="#068CA6" />
+        </aapt:attr>
+    </path>
+
+    <!-- Мягкий световой блик сверху (белый 0.12 → прозрачный, верхние 65%) -->
+    <path android:pathData="M0,0h108v70h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="0"
+                android:endX="54"
+                android:endY="70"
+                android:startColor="#1FFFFFFF"
+                android:endColor="#00FFFFFF" />
+        </aapt:attr>
+    </path>
+</vector>

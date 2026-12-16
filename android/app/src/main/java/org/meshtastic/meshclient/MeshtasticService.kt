@@ -9,7 +9,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 
 /**
@@ -34,6 +38,15 @@ class MeshtasticService : Service() {
         var instance: MeshtasticService? = null
             private set
 
+        /**
+         * Тик UI (Compose snapshot state): пишется из главного потока сервиса
+         * (pollRunnable / session.onChange / колбэки BLE), читается в
+         * MeshClientApp напрямую из тела композиable. Прямой снимок вместо
+         * StateFlow+collectAsState: меньше движущихся частей моста —
+         * подписка регистрируется гарантированно (чтение в scope композиable).
+         */
+        val uiTick = mutableStateOf(0)
+
         const val CHANNEL_SERVICE = "meshtastic_service"
         const val CHANNEL_MESSAGES = "meshtastic_messages"
         const val NOTIF_ID_SERVICE = 1
@@ -47,7 +60,36 @@ class MeshtasticService : Service() {
     lateinit var session: MeshSession
         private set
 
+    /** Список найденных раций: обновляется на каждом результате скана —
+     *  Compose-экраны подписываются через collectAsState (мгновенно,
+     *  не ждут секунднего poll) */
+    val discoveredState = MutableStateFlow<List<DiscoveredDevice>>(emptyList())
+
     private val prefs by lazy { getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
+
+    // MARK: Мост состояния UI (этап 6)
+    //
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pollCount = 0
+    private val pollRunnable = object : Runnable {
+        override fun run() {
+            bumpUi()  // poll 1с: временные состояния («в эфире»)
+            pollCount++
+            if (pollCount % 5 == 0) {
+                Diagnostics.log("poll: tick=$pollCount disc=${ble.discoveredSnapshot().size}")
+            }
+            mainHandler.postDelayed(this, 1_000)
+        }
+    }
+
+    /** Бамп тика UI из любого потока (snapshot-запись — через главный поток) */
+    private fun bumpUi() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            uiTick.value += 1
+        } else {
+            mainHandler.post { uiTick.value += 1 }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -64,17 +106,37 @@ class MeshtasticService : Service() {
         // Уведомления о входящих сообщениях
         session.onIncomingMessage = { message, _ -> onIncomingMessage(message) }
 
+        // Мост UI: любое изменение сессии → bump версии для Compose +
+        // обновление уведомления подключения (заряд рации приходит через
+        // nodeinfo своей ноды ПОСЛЕ подключения — текст обновляется по мере
+        // поступления данных)
+        session.onChange = {
+            bumpUi()
+            refreshConnectionNotification()
+        }
+        mainHandler.postDelayed(pollRunnable, 1_000)
+
         ble.onFromRadioData = { data -> session.handleFromRadioBytes(data) }
         ble.onConnectionChanged = { connected ->
             session.handleConnectionChanged(connected)
-            if (connected) updateServiceNotification("Подключено к рации")
+            refreshConnectionNotification()
         }
         ble.onError = { message ->
             Diagnostics.log("service: BLE error: $message")
+            // дублируем в секцию «Устройство и подключение» («Ошибка») —
+            // видно прямо в приложении, не только в уведомлении
+            session.reportExternalError(message)
             updateServiceNotification("Ошибка BLE: $message")
         }
         ble.onStateChanged = { state ->
             Diagnostics.log("service: BLE state = $state")
+            bumpUi()
+        }
+        // Мгновенный мост сканирования: каждый найденный рации → StateFlow
+        // (список для Compose) + тик (прочие экраны)
+        ble.onDiscovered = { list ->
+            discoveredState.value = list
+            bumpUi()
         }
         ble.start()
 
@@ -96,6 +158,7 @@ class MeshtasticService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         Diagnostics.log("service: onDestroy")
+        mainHandler.removeCallbacks(pollRunnable)
         ble.dispose()
         instance = null
     }
@@ -159,7 +222,38 @@ class MeshtasticService : Service() {
             .build()
     }
 
+    /** Последний показанный текст уведомления (чтобы не спамить notify) */
+    private var lastNotifText: String? = null
+
+    /**
+     * Уведомление сервиса в соответствии с состоянием подключения: при
+     * подключении — с уровнем заряда рации (если уже известен); при
+     * разрыве — «Отключено» (иначе оставался бы устаревший «Подключено»).
+     */
+    private fun refreshConnectionNotification() {
+        val text = if (session.connected) {
+            connectionNotificationText()
+        } else {
+            "Отключено"
+        }
+        if (text != lastNotifText) {
+            updateServiceNotification(text)
+        }
+    }
+
+    /** «Подключено к рации» + уровень заряда рации (если известен) */
+    private fun connectionNotificationText(): String {
+        val level = session.node(session.myNodeNum)?.batteryLevel
+        return when {
+            level == null || level == 1001u -> "Подключено к рации"
+            level == 101u -> "Подключено к рации · питание USB"
+            level <= 100u -> "Подключено к рации · батарея $level%"
+            else -> "Подключено к рации"
+        }
+    }
+
     private fun updateServiceNotification(text: String) {
+        lastNotifText = text
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(NOTIF_ID_SERVICE, buildServiceNotification(text))

@@ -73,6 +73,14 @@ class MeshSession(
         convKey: "node:<peer>" или "chan:<index>" */
     var onIncomingMessage: ((message: ChatMessage, convKey: String) -> Unit)? = null
 
+    /** UI-слушатель (компонентный мост): состояние изменилось.
+        Вызывается на потоке изменения; мост постит на main. */
+    var onChange: (() -> Unit)? = null
+
+    private fun notifyChanged() {
+        onChange?.invoke()
+    }
+
     private var wantConfigID: UInt = 0u
     private var configPacketsReceived = 0
     private var configRetryCount = 0
@@ -111,13 +119,29 @@ class MeshSession(
             .filter { it.num != myNodeNum }
             .sortedWith(
                 compareByDescending<MeshNode> { it.isRecentlyHeard() }
-                    .thenByDescending { it.lastHeard?.time ?: 0 }
+                    // 0L, не 0: `time` — Long; Int-литерал боксился как Integer
+                    // и при сравнении с Long давал ClassCastException (краш
+                    // вкладки «Узлы» при смешанных null/не-null lastHeard)
+                    .thenByDescending { it.lastHeard?.time ?: 0L }
                     .thenBy { it.displayName.lowercase() }
             )
     }
 
     fun channelsSnapshot(): List<ChannelInfo> = synchronized(this) {
         channels.values.sortedBy { it.index }
+    }
+
+    /** Индексы каналов с историей сообщений — для каналов-заглушек в списке
+        (порт macOS visibleChannels: история есть, конфигурация не пришла) */
+    fun channelsWithHistory(): List<Int> = synchronized(this) {
+        channelMessages.keys.sorted()
+    }
+
+    /** Регистрация ошибки извне (скан BLE, геолокация и т.п.) — показывается
+        в секции «Устройство и подключение»; сбрасывается на config_complete */
+    fun reportExternalError(message: String) {
+        synchronized(this) { lastError = message }
+        notifyChanged()
     }
 
     fun conversation(nodeNum: UInt): List<ChatMessage> = synchronized(this) {
@@ -141,7 +165,7 @@ class MeshSession(
                 configPacketsReceived = 0
                 configRetryCount = 0
                 statusText = "Подключено. Запрашиваю базу узлов…"
-                deviceInfo = DeviceInfo(name = deviceInfo.name)
+                deviceInfo = DeviceInfo(name = deviceInfo.name, connectedAt = Date())
                 bluetoothInfo = null
                 loraInfo = null
                 positionFixed = null
@@ -156,6 +180,7 @@ class MeshSession(
                 statusText = "Отключено"
             }
         }
+        notifyChanged()
     }
 
     private fun requestConfig() {
@@ -246,7 +271,13 @@ class MeshSession(
             is MeshEvent.NodeInfo -> applyNodeInfo(event)
 
             is MeshEvent.Channel -> {
-                val name = event.name.ifEmpty { "channel ${event.index}" }
+                // Пустое имя основного канала (индекс 0) — дефолтное имя
+                // прошивки «LongFast» (стандартный primary-канал; так же
+                // назывался до очистки конфигурации); остальные каналы —
+                // «channel N» (fallback как в macOS)
+                val name = event.name.ifEmpty {
+                    if (event.index == 0u) "LongFast" else "channel ${event.index}"
+                }
                 channels[event.index.toInt()] = ChannelInfo(
                     index = event.index.toInt(),
                     name = name,
@@ -281,6 +312,7 @@ class MeshSession(
 
             MeshEvent.Unknown -> {}
         }
+        notifyChanged()
     }
 
     private fun applyNodeInfo(info: MeshEvent.NodeInfo) {
@@ -315,6 +347,8 @@ class MeshSession(
         if (info.hasDeviceMetrics) {
             info.batteryLevel?.let { node.batteryLevel = it }
             info.voltage?.let { node.voltage = it }
+            info.channelUtilization?.let { node.channelUtilization = it }
+            info.airUtilTx?.let { node.airUtilTx = it }
         }
         info.hwModel?.let { if (it >= 0) node.hwModelText = HardwareModelLabels.label(it) }
         info.role?.let { if (it >= 0) node.roleText = roleLabel(it) }
@@ -492,6 +526,7 @@ class MeshSession(
             ),
             nodeNum,
         )
+        notifyChanged()
     }
 
     /** Сообщение в групповой чат канала (broadcast) */
@@ -521,6 +556,7 @@ class MeshSession(
             ),
             channelIndex,
         )
+        notifyChanged()
     }
 
     /** Канал для личного сообщения: канал получателя → primary → любой включённый → 0 */
@@ -592,6 +628,7 @@ class MeshSession(
             Reaction(emoji = trimmed, fromNode = myNodeNum, packetID = packetID,
                 status = MessageStatus.Sending))
         Diagnostics.log("reaction: send $trimmed → target $targetPacketID ($convKey)")
+        notifyChanged()
     }
 
     /** Агрегированные чипы: по одному на эмодзи, count — уникальные ноды */
@@ -662,6 +699,7 @@ class MeshSession(
             list.removeAll { it.fromNode == myNodeNum && reactionKey(it.emoji) == normKey }
             if (list.isEmpty()) reactions.remove(key) else persist()
         }
+        notifyChanged()
     }
 
     // MARK: Каналы (local admin через ADMIN_APP)
@@ -794,6 +832,7 @@ class MeshSession(
         // Жёсткая фиксация: пока пользователь не сбросит позицию,
         // входящие broadcast-координаты своей ноды её не переопределяют
         manualPosition = ManualPosition(latitude, longitude, altitude)
+        notifyChanged()
 
         // Оптимистично обновляем свою ноду
         nodes[myNodeNum]?.let { myNode ->
@@ -836,6 +875,7 @@ class MeshSession(
         Diagnostics.log("admin: $description [MeshC]")
         statusText = "Сохраняю настройки на рации…"
         scheduleConfigRefresh()
+        notifyChanged()
     }
 
     private fun appendMessage(message: ChatMessage, nodeNum: UInt) {

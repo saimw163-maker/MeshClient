@@ -11,6 +11,8 @@ struct GroupChatView: View {
     @State private var showEditor = false
     @State private var replyTarget: ChatMessage?
     @State private var showEmojiPicker = false
+    /// Сообщение, ожидающее выбора эмодзи своей реакции (режим пикера)
+    @State private var reactionTarget: ChatMessage?
 
     private var channelInfo: ChannelInfo {
         session.channels[channelIndex] ?? ChannelInfo(index: channelIndex,
@@ -46,6 +48,11 @@ struct GroupChatView: View {
                                     session.sendReaction(toChannel: channelIndex, emoji: emoji,
                                                          targetPacketID: message.packetID)
                                 },
+                                onCustomReaction: {
+                                    // Открыть пикер в режиме реакции
+                                    reactionTarget = message
+                                    showEmojiPicker = true
+                                },
                                 onToggleMine: { emoji in
                                     session.removeMyReaction(convKey: "chan:\(channelIndex)",
                                                              targetPacketID: message.packetID,
@@ -73,6 +80,7 @@ struct GroupChatView: View {
 
             inputBar
         }
+        .background(TelegramPatternBackground())
         .navigationTitle(channelName)
         .navigationSubtitle("Групповой чат · все участники канала \(channelIndex)")
         .onAppear { inputFocused = true }
@@ -146,8 +154,23 @@ struct GroupChatView: View {
             .help("Эмодзи")
             .disabled(session.state != .connected)
             .popover(isPresented: $showEmojiPicker, arrowEdge: .top) {
-                EmojiPickerView { emoji in
-                    draft += emoji
+                EmojiPickerView(title: reactionTarget != nil ? "Реакция" : nil) { emoji in
+                    if let target = reactionTarget {
+                        // Режим реакции: эмодзи уходит как tapback, поповер
+                        // закрывается (одна реакция на открытие)
+                        session.sendReaction(toChannel: channelIndex, emoji: emoji,
+                                             targetPacketID: target.packetID)
+                        reactionTarget = nil
+                        showEmojiPicker = false
+                    } else {
+                        draft += emoji
+                    }
+                }
+            }
+            .onChange(of: showEmojiPicker) {
+                // Поповер закрыт без выбора — выйти из режима реакции
+                if !showEmojiPicker {
+                    reactionTarget = nil
                 }
             }
 

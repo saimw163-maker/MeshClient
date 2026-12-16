@@ -34,6 +34,20 @@ size_t meshc_varint_decode_ref(const uint8_t *in, size_t in_len, uint64_t *out) 
     return 0; /* больше 10 байт или обрыв — некорректно */
 }
 
+/* ---- Varint: фолбэк для не-ARM64 платформ ----
+   Ассемблерный остров (mesh_varint_asm.S) собирается только на ARM64
+   (см. CMakeLists.txt); на остальных архитектурах (x86_64 Linux и т.п.)
+   основную роль играют C-референсы. */
+#if !defined(__aarch64__) && !defined(__arm64__)
+size_t meshc_varint_encode(uint64_t value, uint8_t *out) {
+    return meshc_varint_encode_ref(value, out);
+}
+
+size_t meshc_varint_decode(const uint8_t *in, size_t in_len, uint64_t *out) {
+    return meshc_varint_decode_ref(in, in_len, out);
+}
+#endif
+
 /* ---- Writer ---- */
 
 void meshc_writer_init(MeshcWriter *w, uint8_t *buf, size_t cap) {

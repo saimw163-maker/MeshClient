@@ -31,6 +31,8 @@ data class MeshNode(
     var hopsAway: UInt? = null,
     var batteryLevel: UInt? = null,
     var voltage: Float? = null,
+    var channelUtilization: Float? = null,
+    var airUtilTx: Float? = null,
     var hwModelText: String? = null,
     var roleText: String? = null,
     var viaMqtt: Boolean = false,
@@ -42,6 +44,19 @@ data class MeshNode(
         val lastHeard = lastHeard ?: return false
         return lastHeard.time > now.time - windowSeconds * 1000
     }
+
+    /** Батарея: 101 = «Питание USB», 1001 = «Неизвестно», 0–100 = проценты
+        (порт batteryText из macOS Models.swift) */
+    val batteryText: String?
+        get() {
+            val b = batteryLevel ?: return null
+            return when {
+                b == 101u -> "Питание USB"
+                b == 1001u -> "Неизвестно"
+                b <= 100u -> "$b%"
+                else -> b.toString()
+            }
+        }
 }
 
 /** Сообщение чата (порт ChatMessage) */
@@ -152,4 +167,6 @@ data class DeviceInfo(
     var firmwareEdition: String? = null,
     var pairingModeText: String? = null,
     var pairingIsOpen: Boolean = false,
+    /** Время подключения к рации (порт DeviceInfo.connectedAt) */
+    var connectedAt: Date? = null,
 )

@@ -1,0 +1,462 @@
+package org.meshtastic.meshclient.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import org.meshtastic.meshclient.ChatMessage
+import org.meshtastic.meshclient.ChannelInfo
+import org.meshtastic.meshclient.ChannelRole
+import org.meshtastic.meshclient.MeshtasticService
+import org.meshtastic.meshclient.MeshNode
+import java.text.SimpleDateFormat
+import java.util.Locale
+
+private val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
+
+@Composable
+internal fun NotReadyPlaceholder() {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Text("BLE-сервис запускается…", color = MaterialTheme.colorScheme.secondary)
+    }
+}
+
+@Composable
+internal fun EmptyPlaceholder(text: String) {
+    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        Text(text, color = MaterialTheme.colorScheme.secondary)
+    }
+}
+
+// ---- Экран узлов ----
+
+@Composable
+fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
+    // Прямая подписка на тик сервиса в своём scope (чтение uiTick): экран
+    // гарантированно перерисовывается на каждое обновление сервиса. Параметр
+    // version от родителя scope надёжно не инвалидирует (content-lambda
+    // Scaffold / strong skipping) — баг «список нод замер на заглушке».
+    MeshtasticService.uiTick.value
+    val service = MeshtasticService.instance ?: run {
+        NotReadyPlaceholder()
+        return
+    }
+    val session = service.session
+    val nodes = session.nodesSnapshot()
+    if (nodes.isEmpty()) {
+        EmptyPlaceholder("Узлов пока нет — подключитесь к рации (Настройки → Устройство)")
+        return
+    }
+    Column(Modifier.fillMaxSize()) {
+        // Сводка «Слышу за час: X из Y» (порт сводки sidebar macOS)
+        val recentCount = nodes.count { it.isRecentlyHeard() }
+        Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "📡 Слышу за час: $recentCount из ${nodes.size}",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+        }
+        LazyColumn(Modifier.weight(1f)) {
+            items(nodes, key = { it.num.toLong() }) { node ->
+                NodeRow(
+                    node = node,
+                    lastMessage = session.conversation(node.num).lastOrNull(),
+                    onClick = { onOpenChat(node.num) },
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
+        }
+    }
+}
+
+@Composable
+private fun NodeRow(node: MeshNode, lastMessage: ChatMessage?, onClick: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // Индикатор «в эфире» (порт зелёной точки macOS ConversationRow).
+        // Порядок модификаторов важен: padding СНАРУЖИ, size ВНУТРИ — иначе
+        // отступ вычитался бы из 9dp-блока и точка схлопалась бы в 1-2px
+        Surface(
+            shape = CircleShape,
+            color = if (node.isRecentlyHeard()) Color(0xFF4CAF50) else Color.Transparent,
+            modifier = Modifier.padding(end = 8.dp).size(9.dp),
+        ) {}
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    node.displayName,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (node.hopsAway != null) {
+                    Text(
+                        "  ${node.hopsAway} хоп.",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.outline,
+                    )
+                }
+                if (node.latitude != null) {
+                    Text("  📍", fontSize = 11.sp)
+                }
+            }
+            if (lastMessage != null) {
+                Text(
+                    lastMessage.text,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.secondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            } else {
+                Text(
+                    "Нет сообщений",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.outline,
+                )
+            }
+        }
+        lastMessage?.let {
+            Text(
+                timeFormat.format(it.date),
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.outline,
+                modifier = Modifier.padding(start = 8.dp),
+            )
+        }
+    }
+}
+
+// ---- Экран каналов ----
+
+@Composable
+fun ChannelsScreen(version: Int, onOpenChat: (Int) -> Unit) {
+    MeshtasticService.uiTick.value // подписка на тик в своём scope (см. NodesScreen)
+    val service = MeshtasticService.instance ?: run {
+        NotReadyPlaceholder()
+        return
+    }
+    val session = service.session
+    // Как visibleChannels в macOS (ContentView.swift): из конфигурации —
+    // только включённые каналы (прошивка шлёт 8 слотов, пустые приходят
+    // с role=disabled и дефолтными именами «channel N» — они не показываются);
+    // + каналы-заглушки для истории, которой нет в конфигурации вообще
+    val allConfigChannels = session.channelsSnapshot()
+    val configChannels = allConfigChannels.filter { it.roleRaw != 0 }
+    val historyOnly = session.channelsWithHistory().filter { idx ->
+        allConfigChannels.none { it.index == idx }
+    }
+    val channels = (configChannels + historyOnly.map { idx ->
+        ChannelInfo(
+            index = idx,
+            name = "Канал $idx",
+            uplinkEnabled = false,
+            roleRaw = 2,
+            pskSize = 0,
+            psk = ByteArray(0),
+        )
+    }).sortedBy { it.index }
+    var showCreate by remember { mutableStateOf(false) }
+    var editingChannel by remember { mutableStateOf<ChannelInfo?>(null) }
+
+    Column(Modifier.fillMaxSize()) {
+        if (channels.isEmpty()) {
+            EmptyPlaceholder("Каналов нет — создайте канал")
+        } else {
+            LazyColumn(Modifier.weight(1f)) {
+                items(channels, key = { it.index.toLong() }) { channel ->
+                    ChannelRow(
+                        name = channel.name,
+                        roleLabel = when (channel.roleRaw) {
+                            0 -> "выключен"
+                            1 -> "основной"
+                            else -> "secondary"
+                        },
+                        lastMessage = session.channelConversation(channel.index).lastOrNull(),
+                        onClick = { if (channel.roleRaw != 0) onOpenChat(channel.index) },
+                        // Долгий тап — редактирование канала (порт macOS
+                        // ChannelEditorView через pencil в GroupChatView)
+                        onLongClick = { editingChannel = channel },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
+            }
+        }
+        Button(
+            onClick = { showCreate = true },
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+        ) {
+            Text("+ Создать канал")
+        }
+    }
+
+    if (showCreate) {
+        ChannelEditorDialog(
+            initial = null, // создание
+            onDismiss = { showCreate = false },
+            onSave = { name, psk, _ ->
+                session.createChannel(name, psk)
+                showCreate = false
+            },
+        )
+    }
+    editingChannel?.let { channel ->
+        ChannelEditorDialog(
+            initial = channel,
+            onDismiss = { editingChannel = null },
+            onSave = { name, psk, role ->
+                session.setChannel(channel.index, name, psk, role)
+                editingChannel = null
+            },
+        )
+    }
+}
+
+@Composable
+@OptIn(ExperimentalFoundationApi::class)
+private fun ChannelRow(
+    name: String,
+    roleLabel: String,
+    lastMessage: ChatMessage?,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(name, fontWeight = FontWeight.Medium)
+            Text(
+                lastMessage?.text ?: "—",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.secondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Column(horizontalAlignment = Alignment.End) {
+            Text(
+                roleLabel,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.outline,
+            )
+            // Время последнего сообщения (порт ChannelRow macOS)
+            lastMessage?.let {
+                Text(
+                    timeFormat.format(it.date),
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.outline,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChannelEditorDialog(
+    initial: ChannelInfo?, // null — создание канала
+    onDismiss: () -> Unit,
+    onSave: (name: String, psk: ByteArray, role: ChannelRole) -> Unit,
+) {
+    val isEdit = initial != null
+    var name by remember {
+        mutableStateOf(initial?.name?.takeIf { it != "channel ${initial.index}" }.orEmpty())
+    }
+    var pskText by remember {
+        mutableStateOf(
+            initial?.psk?.takeIf { it.isNotEmpty() }
+                ?.let { android.util.Base64.encodeToString(it, android.util.Base64.NO_WRAP) }
+                .orEmpty()
+        )
+    }
+    var role by remember {
+        mutableStateOf(
+            initial?.let { info -> ChannelRole.entries.firstOrNull { it.raw == info.roleRaw } }
+                ?: ChannelRole.Secondary
+        )
+    }
+    var error by remember { mutableStateOf<String?>(null) }
+    var warning by remember { mutableStateOf<String?>(null) }
+    // Тип ключа (порт keyKindText macOS)
+    val keyHint = if (isEdit && initial != null) {
+        when {
+            initial.pskSize == 0 -> "Ключ: без шифрования"
+            initial.pskSize == 1 -> "Ключ: default-ключ сети"
+            else -> "Ключ: свой (${initial.pskSize} байт)"
+        }
+    } else null
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(if (isEdit) "Канал «${initial?.name}»" else "Новый канал")
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Название") },
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = pskText,
+                    onValueChange = { pskText = it },
+                    label = {
+                        Text(
+                            if (isEdit) "PSK (base64 или hex)"
+                            else "PSK (base64 или hex, пусто — default-ключ)"
+                        )
+                    },
+                    singleLine = true,
+                )
+                keyHint?.let {
+                    Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
+                }
+                if (isEdit) {
+                    // Роль редактируется (в режиме создания канал всегда
+                    // secondary — порт disabled-пикера macOS); выбранная
+                    // роль — залитая кнопка (как режимы Bluetooth ниже)
+                    Text("Роль", fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        ChannelRole.entries.forEach { r ->
+                            val label = when (r) {
+                                ChannelRole.Disabled -> "Отключён"
+                                ChannelRole.Primary -> "Primary"
+                                ChannelRole.Secondary -> "Secondary"
+                            }
+                            if (role == r) {
+                                Button(
+                                    onClick = { role = r },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(label, fontSize = 12.sp)
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { role = r },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(label, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+                error?.let {
+                    Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+                }
+                warning?.let {
+                    Text(it, fontSize = 12.sp, color = Color(0xFFE65100))
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val trimmed = name.trim()
+                    if (trimmed.isEmpty()) {
+                        error = "Введите название канала"
+                        return@TextButton
+                    }
+                    val psk = parsePsk(pskText)
+                    if (psk == null) {
+                        error = "Не удалось декодировать PSK — ожидается base64 или hex"
+                        return@TextButton
+                    }
+                    if (psk.isNotEmpty() && psk.size !in setOf(1, 16, 32)) {
+                        // Нестандартный размер — сохраняем, но предупреждаем
+                        // (порт ChannelEditorView macOS)
+                        warning = "Нестандартный размер ключа (${psk.size} байт) — " +
+                            "сохранено, но проверьте ключ"
+                    }
+                    onSave(trimmed, psk, role)
+                },
+            ) {
+                Text(if (isEdit) "Сохранить" else "Создать")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        },
+    )
+}
+
+/**
+ * Разбор PSK (порт ChannelEditorView macOS): base64 → hex (с необязательным
+ * префиксом 0x) → null (ошибка). Пустая строка = default-ключ (пустой PSK).
+ */
+private fun parsePsk(text: String): ByteArray? {
+    val t = text.trim()
+    if (t.isEmpty()) return ByteArray(0)
+    if (t.startsWith("0x") || t.startsWith("0X")) {
+        return runCatching { hexToBytes(t.substring(2)) }.getOrNull()
+    }
+    // base64 — первым (порядок как в macOS-версии)
+    val fromBase64 = runCatching {
+        android.util.Base64.decode(t, android.util.Base64.DEFAULT)
+    }.getOrNull()
+    if (fromBase64 != null && fromBase64.isNotEmpty()) return fromBase64
+    // hex без префикса
+    val clean = t.replace(" ", "")
+    if (clean.matches(Regex("[0-9a-fA-F]+")) && clean.length % 2 == 0) {
+        return runCatching { hexToBytes(clean) }.getOrNull()
+    }
+    return null
+}
+
+internal fun hexToBytes(hex: String): ByteArray {
+    val clean = hex.replace(" ", "")
+    require(clean.length % 2 == 0) { "нечётная hex-строка" }
+    return ByteArray(clean.length / 2) { i ->
+        ((Character.digit(clean[2 * i], 16) shl 4) + Character.digit(clean[2 * i + 1], 16)).toByte()
+    }
+}

@@ -35,6 +35,8 @@ sealed class MeshEvent {
         val hasDeviceMetrics: Boolean,
         val batteryLevel: UInt?,
         val voltage: Float?,
+        val channelUtilization: Float?,
+        val airUtilTx: Float?,
         val hwModel: Int?,
         val role: Int?,
     ) : MeshEvent()
@@ -169,9 +171,12 @@ object MeshEventParser {
                     latitudeI = if (o.has("latitude_i")) o.getInt("latitude_i") else null,
                     longitudeI = if (o.has("longitude_i")) o.getInt("longitude_i") else null,
                     altitude = if (o.has("altitude")) o.getInt("altitude") else null,
-                    hasDeviceMetrics = o.has("battery_level") || o.has("voltage"),
+                    hasDeviceMetrics = o.has("battery_level") || o.has("voltage") ||
+                        o.has("channel_utilization") || o.has("air_util_tx"),
                     batteryLevel = if (o.has("battery_level")) o.getUInt("battery_level") else null,
                     voltage = if (o.has("voltage")) o.getDouble("voltage").toFloat() else null,
+                    channelUtilization = if (o.has("channel_utilization")) o.getDouble("channel_utilization").toFloat() else null,
+                    airUtilTx = if (o.has("air_util_tx")) o.getDouble("air_util_tx").toFloat() else null,
                     hwModel = if (o.has("hw_model")) o.getInt("hw_model") else null,
                     role = if (o.has("role")) o.getInt("role") else null,
                 )

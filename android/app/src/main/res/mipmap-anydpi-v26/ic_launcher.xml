@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Adaptive-icon MeshClient: тот же мотив, что и иконка macOS
+     (mesh-сеть + пузырь сообщения на тёмно-синем градиенте).
+     minSdk 26 — adaptive-icon поддержан на всех устройствах. -->
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@drawable/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>

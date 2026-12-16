@@ -1,0 +1,729 @@
+package org.meshtastic.meshclient.ui
+
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.background
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import org.meshtastic.meshclient.ChatMessage
+import org.meshtastic.meshclient.MeshtasticService
+import org.meshtastic.meshclient.MessageStatus
+import org.meshtastic.meshclient.MeshNode
+import org.meshtastic.meshclient.MeshSession
+import org.meshtastic.meshclient.ReactionChip
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.cos
+import kotlin.math.sin
+
+/** Быстрые реакции (как в macOS-версии) */
+private val quickReactionEmojis = listOf("👍", "👎", "❤️", "😂", "🎉", "🔥", "✅", "❌", "❓", "🙏")
+
+private val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
+
+// ---- Экраны-обёртки ----
+
+/** Личный чат с нодой */
+@Composable
+fun PersonalChatScreen(
+    nodeNum: UInt,
+    version: Int,
+    onShowOnMap: (UInt) -> Unit,
+    onBack: () -> Unit,
+) {
+    MeshtasticService.uiTick.value // подписка на тик в своём scope (см. NodesScreen)
+    val service = MeshtasticService.instance ?: run {
+        ServiceNotReadyPlaceholder()
+        return
+    }
+    val session = service.session
+    val node = session.node(nodeNum)
+    ChatScreenScaffold(
+        title = node?.displayName ?: nodeNum.toString(),
+        messages = session.conversation(nodeNum),
+        groupMode = false,
+        senderNameFor = { null },
+        hopsAwayFor = { session.node(it)?.hopsAway },
+        chipsFor = { targetID -> session.reactionChips("node:$nodeNum", targetID) },
+        onSend = { text, replyToID -> session.sendText(nodeNum, text, replyToID) },
+        onQuickReact = { targetID, emoji -> session.sendReaction(nodeNum, emoji, targetID) },
+        onToggleMine = { targetID, emoji ->
+            session.removeMyReaction("node:$nodeNum", targetID, emoji)
+        },
+        // Панель информации о ноде (порт macOS ChatView NodeInfoPanel)
+        nodeInfo = node,
+        nodeInfoManualLocked = node != null && node.num == session.myNodeNum &&
+            session.manualPosition != null,
+        onShowOnMap = { onShowOnMap(nodeNum) },
+        onBack = onBack,
+    )
+}
+
+/** Групповой чат канала */
+@Composable
+fun GroupChatScreen(channelIndex: Int, version: Int, onBack: () -> Unit) {
+    MeshtasticService.uiTick.value // подписка на тик в своём scope (см. NodesScreen)
+    val service = MeshtasticService.instance ?: run {
+        ServiceNotReadyPlaceholder()
+        return
+    }
+    val session = service.session
+    val channel = session.channelsSnapshot().firstOrNull { it.index == channelIndex }
+    ChatScreenScaffold(
+        title = channel?.name ?: "Канал $channelIndex",
+        messages = session.channelConversation(channelIndex),
+        groupMode = true,
+        senderNameFor = { session.node(it)?.displayName ?: "!%08x".format(it.toLong()) },
+        hopsAwayFor = { session.node(it)?.hopsAway },
+        chipsFor = { targetID -> session.reactionChips("chan:$channelIndex", targetID) },
+        onSend = { text, replyToID -> session.sendText(channelIndex, text, replyToID) },
+        onQuickReact = { targetID, emoji -> session.sendReaction(channelIndex, emoji, targetID) },
+        onToggleMine = { targetID, emoji ->
+            session.removeMyReaction("chan:$channelIndex", targetID, emoji)
+        },
+        onBack = onBack,
+    )
+}
+
+@Composable
+private fun ServiceNotReadyPlaceholder() {
+    Column(
+        Modifier.fillMaxSize().padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text("BLE-сервис запускается…", color = MaterialTheme.colorScheme.secondary)
+    }
+}
+
+// ---- Общий экран чата ----
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChatScreenScaffold(
+    title: String,
+    messages: List<ChatMessage>,
+    groupMode: Boolean,
+    senderNameFor: (UInt) -> String?,
+    hopsAwayFor: (UInt) -> UInt?,
+    chipsFor: (UInt) -> List<ReactionChip>,
+    onSend: (String, UInt?) -> Unit,
+    onQuickReact: (UInt, String) -> Unit,
+    onToggleMine: (UInt, String) -> Unit,
+    nodeInfo: MeshNode? = null,
+    nodeInfoManualLocked: Boolean = false,
+    onShowOnMap: (() -> Unit)? = null,
+    onBack: () -> Unit,
+) {
+    var draft by remember { mutableStateOf("") }
+    var replyTarget by remember { mutableStateOf<ChatMessage?>(null) }
+    var showEmoji by remember { mutableStateOf(false) }
+    var reactTarget by remember { mutableStateOf<ChatMessage?>(null) }
+    // Сообщение, для которого ждём выбор эмодзи в полном пикере (реакция)
+    var reactionEmojiTarget by remember { mutableStateOf<ChatMessage?>(null) }
+    val listState = rememberLazyListState()
+    val clipboard = LocalClipboardManager.current
+
+    // Автопрокрутка вниз при новых сообщениях
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.size - 1)
+        }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                navigationIcon = {
+                    IconButton(onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "Назад")
+                    }
+                },
+            )
+        },
+    ) { padding ->
+        // Фон в стиле Telegram: по ЭФФЕКТИВНОЙ теме приложения (LocalDarkTheme
+        // учитывает выбор «Внешний вид»), а не по системной — иначе при
+        // «Светлая» в приложении и ночном режиме телефона фон расходился
+        // с цветовой схемой, и текст ввода становился невидим
+        val (bgBase, motifColor) = if (LocalDarkTheme.current) {
+            Color(0xFF1C2B3A) to Color.White.copy(alpha = 0.07f)
+        } else {
+            Color(0xFFE7EEF5) to Color.White.copy(alpha = 0.40f)
+        }
+        Column(
+            Modifier
+                .padding(padding)
+                .fillMaxSize()
+                .background(bgBase)
+                .drawBehind { drawTelegramPattern(motifColor) },
+        ) {
+            // Панель информации о ноде (личный чат; порт macOS DisclosureGroup
+            // «Информация о ноде», по умолчанию развёрнута)
+            nodeInfo?.let { node ->
+                NodeInfoPanel(
+                    node = node,
+                    manualLocked = nodeInfoManualLocked,
+                    onShowOnMap = onShowOnMap,
+                )
+            }
+            // Баннер ответа
+            replyTarget?.let { target ->
+                ReplyBanner(target = target, onCancel = { replyTarget = null })
+            }
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items(messages, key = { it.packetID.toLong() }) { message ->
+                    MessageBubble(
+                        message = message,
+                        senderName = if (groupMode && message.isIncoming) {
+                            senderNameFor(message.fromNode)
+                        } else {
+                            null
+                        },
+                        replyExcerpt = message.replyID?.let { rid ->
+                            messages.firstOrNull { it.packetID == rid }?.text?.take(60)
+                        },
+                        hopsAway = if (message.isIncoming) hopsAwayFor(message.fromNode) else null,
+                        chips = chipsFor(message.packetID),
+                        onToggleMine = { emoji -> onToggleMine(message.packetID, emoji) },
+                        onLongPress = { reactTarget = message },
+                    )
+                }
+            }
+
+            // Попап реакции (долгий тап по пузырю)
+            reactTarget?.let { target ->
+                AlertDialog(
+                    onDismissRequest = { reactTarget = null },
+                    title = { Text("Действия с сообщением") },
+                    text = {
+                        Column {
+                            @OptIn(ExperimentalLayoutApi::class)
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                quickReactionEmojis.forEach { emoji ->
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.surfaceVariant,
+                                        modifier = Modifier.clickable {
+                                            onQuickReact(target.packetID, emoji)
+                                            reactTarget = null
+                                        },
+                                    ) {
+                                        Text(emoji, fontSize = 20.sp, modifier = Modifier.padding(6.dp))
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            // Полный пикер эмодзи: любая реакция, а не только 10 быстрых
+                            TextButton(onClick = {
+                                reactionEmojiTarget = target
+                                reactTarget = null
+                            }) {
+                                Text("😊 Своя реакция…")
+                            }
+                            TextButton(onClick = {
+                                replyTarget = target
+                                reactTarget = null
+                            }) {
+                                Text("↩ Ответить")
+                            }
+                            TextButton(onClick = {
+                                clipboard.setText(AnnotatedString(target.text))
+                                reactTarget = null
+                            }) {
+                                Text("⧉ Копировать")
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { reactTarget = null }) { Text("Закрыть") }
+                    },
+                )
+            }
+
+            // Поле ввода
+            Row(
+                Modifier.fillMaxWidth().padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = { showEmoji = true }) {
+                    Text("☺", fontSize = 22.sp)
+                }
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    modifier = Modifier.weight(1f),
+                    placeholder = { Text("Сообщение…") },
+                    maxLines = 4,
+                )
+                IconButton(
+                    onClick = {
+                        val trimmed = draft.trim()
+                        if (trimmed.isNotEmpty()) {
+                            onSend(trimmed, replyTarget?.packetID)
+                            draft = ""
+                            replyTarget = null
+                        }
+                    },
+                    enabled = draft.isNotBlank(),
+                ) {
+                    Icon(Icons.Default.Send, "Отправить")
+                }
+            }
+        }
+    }
+
+    if (showEmoji) {
+        EmojiPickerSheet(
+            onPick = { draft += it },
+            onDismiss = { showEmoji = false },
+        )
+    }
+
+    // Пикер эмодзи в режиме реакции: выбранный эмодзи уходит как tapback
+    reactionEmojiTarget?.let { target ->
+        EmojiPickerSheet(
+            title = "Реакция",
+            onPick = { emoji ->
+                onQuickReact(target.packetID, emoji)
+                reactionEmojiTarget = null
+            },
+            onDismiss = { reactionEmojiTarget = null },
+        )
+    }
+}
+
+// ---- Пузырь сообщения ----
+
+@Composable
+private fun MessageBubble(
+    message: ChatMessage,
+    senderName: String?,
+    replyExcerpt: String?,
+    hopsAway: UInt?,
+    chips: List<ReactionChip>,
+    onToggleMine: (String) -> Unit,
+    onLongPress: () -> Unit,
+) {
+    val incoming = message.isIncoming
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .pointerInput(onLongPress) {
+                detectTapGestures(onLongPress = { onLongPress() })
+            },
+        horizontalAlignment = if (incoming) Alignment.Start else Alignment.End,
+    ) {
+        if (senderName != null) {
+            Text(
+                senderName,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.secondary,
+                modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 2.dp),
+            )
+        }
+        Surface(
+            color = if (incoming) {
+                MaterialTheme.colorScheme.surfaceVariant
+            } else {
+                MaterialTheme.colorScheme.primaryContainer
+            },
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.widthIn(max = 320.dp),
+        ) {
+            Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                if (replyExcerpt != null) {
+                    Text(
+                        "↳ $replyExcerpt",
+                        fontSize = 11.sp,
+                        fontStyle = FontStyle.Italic,
+                        color = MaterialTheme.colorScheme.secondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text(message.text, fontSize = 15.sp)
+
+                // Чипы реакций
+                if (chips.isNotEmpty()) {
+                    Row(
+                        Modifier.padding(top = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        chips.forEach { chip ->
+                            ReactionChipView(
+                                chip = chip,
+                                onClick = { if (chip.mine) onToggleMine(chip.emoji) },
+                            )
+                        }
+                    }
+                }
+
+                // Мета-строка: время, хопы, статус
+                Row(
+                    Modifier.padding(top = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        timeFormat.format(message.date),
+                        fontSize = 10.sp,
+                        color = MaterialTheme.colorScheme.outline,
+                    )
+                    if (incoming && hopsAway != null) {
+                        Text(
+                            "$hopsAway хоп.",
+                            fontSize = 10.sp,
+                            color = MaterialTheme.colorScheme.outline,
+                        )
+                    }
+                    if (!incoming) {
+                        StatusMark(message.status)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReactionChipView(chip: ReactionChip, onClick: () -> Unit) {
+    Surface(
+        shape = CircleShape,
+        color = if (chip.mine) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
+        } else {
+            MaterialTheme.colorScheme.secondary.copy(alpha = 0.12f)
+        },
+        modifier = Modifier.clickable(onClick = onClick),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(chip.emoji, fontSize = 13.sp)
+            if (chip.count > 1) {
+                Text(
+                    "${chip.count}",
+                    fontSize = 10.sp,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatusMark(status: MessageStatus) {
+    when (status) {
+        MessageStatus.Sending -> Text("⏳", fontSize = 10.sp, color = MaterialTheme.colorScheme.outline)
+        MessageStatus.Delivered -> Text("✓", fontSize = 10.sp, color = MaterialTheme.colorScheme.primary)
+        MessageStatus.Failed -> Text("✗", fontSize = 10.sp, color = MaterialTheme.colorScheme.error)
+    }
+}
+
+// ---- Баннер ответа ----
+
+@Composable
+private fun ReplyBanner(target: ChatMessage, onCancel: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "Ответ",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    target.text.take(80),
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            IconButton(onCancel) {
+                Text("✕", fontSize = 14.sp)
+            }
+        }
+    }
+}
+
+// ---- Панель информации о ноде (порт macOS ChatView NodeInfoPanel) ----
+
+/**
+ * Раскрывающаяся панель «Информация о ноде» над лентой личного чата:
+ * ID, User ID, имена, аппаратное обеспечение, роль, позиция (+ «На карте»),
+ * время в сети, SNR, хопы, канал, батарея, напряжение, загрузка канала,
+ * эфирное время (Tx), MQTT. Каждая строка опциональна — показывается
+ * только при наличии данных.
+ */
+@Composable
+private fun NodeInfoPanel(
+    node: MeshNode,
+    manualLocked: Boolean,
+    onShowOnMap: (() -> Unit)?,
+) {
+    var expanded by remember { mutableStateOf(true) }
+    Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)) {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Информация о ноде",
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 13.sp,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    if (expanded) "▾" else "▸",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
+            if (expanded) {
+                val nodeIdString = "!%08x".format(node.num.toLong())
+                InfoLine("ID узла", "$nodeIdString (${node.num})")
+                if (node.userID.isNotEmpty() && node.userID != nodeIdString) {
+                    InfoLine("User ID", node.userID)
+                }
+                if (node.longName.isNotEmpty()) InfoLine("Имя", node.longName)
+                if (node.shortName.isNotEmpty()) InfoLine("Сокр. имя", node.shortName)
+                node.hwModelText?.let { InfoLine("Аппаратное обеспечение", it) }
+                node.roleText?.let { InfoLine("Роль", it) }
+                if (node.latitude != null && node.longitude != null) {
+                    val posText = String.format(
+                        Locale.US, "%.5f, %.5f", node.latitude!!, node.longitude!!,
+                    ) + (node.altitude?.let { " · выс. $it м" } ?: "")
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Позиция",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(posText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        if (onShowOnMap != null) {
+                            TextButton(onClick = onShowOnMap) {
+                                Text("На карте", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    if (manualLocked) {
+                        Text(
+                            "🔒 позиция зафиксирована вручную",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+                node.lastHeard?.let { InfoLine("В сети", formatLastHeard(it)) }
+                node.snr?.let {
+                    InfoLine("SNR", String.format(Locale.US, "%.1f dB", it))
+                }
+                node.hopsAway?.let { InfoLine("Хопов до нас", "$it") }
+                if (node.channel > 0u) InfoLine("Канал", "${node.channel}")
+                node.batteryText?.let { InfoLine("Батарея", it) }
+                node.voltage?.let {
+                    if (it > 0f) InfoLine("Напряжение", String.format(Locale.US, "%.2f V", it))
+                }
+                node.channelUtilization?.let {
+                    if (it > 0f) InfoLine("Загрузка канала", "${(it * 100).toInt()}%")
+                }
+                node.airUtilTx?.let {
+                    if (it > 0f) InfoLine("Эфирное время (Tx)", "${(it * 100).toInt()}%")
+                }
+                if (node.viaMqtt) InfoLine("MQTT", "через MQTT-шлюз")
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun InfoLine(label: String, value: String) {
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(label, fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
+        Text(value, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+/** «5 мин назад · 15.12, 18:20» (порт относительного+абсолютного lastHeard) */
+private fun formatLastHeard(date: Date): String {
+    val diffMs = Date().time - date.time
+    val abs = SimpleDateFormat("dd.MM, HH:mm", Locale.getDefault()).format(date)
+    val rel = when {
+        diffMs < 60_000 -> "только что"
+        diffMs < 3_600_000 -> "${diffMs / 60_000} мин назад"
+        diffMs < 86_400_000 -> "${diffMs / 3_600_000} ч назад"
+        else -> "${diffMs / 86_400_000} дн назад"
+    }
+    return "$rel · $abs"
+}
+
+// ---- Фон чата в стиле Telegram ----
+
+/** Тонкий узор дудлов (пузыри, сердца, звёзды, три точки) — тот же мотив,
+    что и в macOS-версии (TelegramBackground.swift) */
+private fun DrawScope.drawTelegramPattern(motifColor: Color) {
+    val spacing = 150.dp.toPx()
+    val motifSize = 26.dp.toPx()
+    val color = motifColor
+    var row = 0
+    var y = -spacing
+    while (y < size.height + spacing) {
+        val offsetX = if (row % 2 == 0) 0f else spacing / 2f
+        var col = 0
+        var x = -spacing + offsetX
+        while (x < size.width + spacing) {
+            drawTelegramMotif(color, x, y, motifSize, (row * 7 + col * 3) % 4)
+            x += spacing
+            col++
+        }
+        y += spacing
+        row++
+    }
+}
+
+/** Один мотив узора: 0 — пузырь, 1 — сердце, 2 — звезда, 3 — три точки */
+private fun DrawScope.drawTelegramMotif(
+    color: Color, cx: Float, cy: Float, s: Float, index: Int,
+) {
+    when (index) {
+        0 -> {
+            // Пузырь сообщения: скруглённый прямоугольник + хвостик
+            val w = s
+            val h = s * 0.68f
+            val left = cx - w / 2f
+            val top = cy - h / 2f - s * 0.06f
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(left, top),
+                size = Size(w, h),
+                cornerRadius = CornerRadius(s * 0.2f, s * 0.2f),
+            )
+            val tail = Path().apply {
+                moveTo(cx - s * 0.3f, top + h - s * 0.02f)
+                lineTo(cx - s * 0.38f, top + h + s * 0.24f)
+                lineTo(cx - s * 0.12f, top + h - s * 0.02f)
+                close()
+            }
+            drawPath(tail, color)
+        }
+        1 -> {
+            // Сердце (две кубические кривые Безье)
+            val path = Path().apply {
+                moveTo(cx, cy + s * 0.4f)
+                cubicTo(
+                    cx - s * 0.5f, cy + s * 0.05f,
+                    cx - s * 0.45f, cy - s * 0.4f,
+                    cx, cy - s * 0.12f,
+                )
+                cubicTo(
+                    cx + s * 0.45f, cy - s * 0.4f,
+                    cx + s * 0.5f, cy + s * 0.05f,
+                    cx, cy + s * 0.4f,
+                )
+                close()
+            }
+            drawPath(path, color)
+        }
+        2 -> {
+            // Пятилучевая звезда
+            val path = Path()
+            val outer = s * 0.5f
+            val inner = s * 0.21f
+            for (i in 0 until 10) {
+                val angle = Math.toRadians((-90 + i * 36).toDouble())
+                val radius = if (i % 2 == 0) outer else inner
+                val px = cx + radius * cos(angle).toFloat()
+                val py = cy + radius * sin(angle).toFloat()
+                if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+            }
+            path.close()
+            drawPath(path, color)
+        }
+        else -> {
+            // «Печатает…» — три точки
+            val r = s * 0.09f
+            drawCircle(color, r, Offset(cx - s * 0.28f, cy))
+            drawCircle(color, r, Offset(cx, cy))
+            drawCircle(color, r, Offset(cx + s * 0.28f, cy))
+        }
+    }
+}

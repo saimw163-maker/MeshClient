@@ -10,6 +10,10 @@ struct ChatView: View {
     @State private var showNodeInfo = true
     @State private var replyTarget: ChatMessage?
     @State private var showEmojiPicker = false
+    /// Сообщение, ожидающее выбора эмодзи своей реакции (пункт «Своя
+    /// реакция…» в меню «Реакция»); пока задан, пикер работает в режиме
+    /// реакции — выбранный эмодзи уходит tapback-пакетом
+    @State private var reactionTarget: ChatMessage?
 
     private var node: MeshNode? {
         //Fallback-заглушка: панель информации показываем всегда при выборе ноды,
@@ -51,6 +55,12 @@ struct ChatView: View {
                                               session.sendReaction(toNode: nodeNum, emoji: emoji,
                                                                    targetPacketID: message.packetID)
                                           },
+                                          onCustomReaction: {
+                                              // Открыть пикер в режиме реакции
+                                              // (поповер привязан к showEmojiPicker)
+                                              reactionTarget = message
+                                              showEmojiPicker = true
+                                          },
                                           onToggleMine: { emoji in
                                               session.removeMyReaction(convKey: "node:\(nodeNum)",
                                                                        targetPacketID: message.packetID,
@@ -77,6 +87,7 @@ struct ChatView: View {
 
             inputBar
         }
+        .background(TelegramPatternBackground())
         .navigationTitle(node?.displayName ?? String(format: "!%08x", nodeNum))
         .navigationSubtitle(node?.userID ?? "")
         .onAppear { inputFocused = true }
@@ -93,8 +104,24 @@ struct ChatView: View {
             .help("Эмодзи")
             .disabled(session.state != .connected)
             .popover(isPresented: $showEmojiPicker, arrowEdge: .top) {
-                EmojiPickerView { emoji in
-                    draft += emoji
+                EmojiPickerView(title: reactionTarget != nil ? "Реакция" : nil) { emoji in
+                    if let target = reactionTarget {
+                        // Режим реакции: эмодзи уходит как tapback, поповер
+                        // закрывается (одна реакция на открытие)
+                        session.sendReaction(toNode: nodeNum, emoji: emoji,
+                                             targetPacketID: target.packetID)
+                        reactionTarget = nil
+                        showEmojiPicker = false
+                    } else {
+                        draft += emoji
+                    }
+                }
+            }
+            .onChange(of: showEmojiPicker) {
+                // Поповер закрыт без выбора (Esc / клик мимо) — выйти из
+                // режима реакции, чтобы кнопка эмодзи не осталась «реакционной»
+                if !showEmojiPicker {
+                    reactionTarget = nil
                 }
             }
 
@@ -178,6 +205,8 @@ struct MessageBubble: View {
     var chips: [ReactionChip] = []
     /// Быстрая реакция из контекст-меню
     var onQuickReact: ((String) -> Void)? = nil
+    /// «Своя реакция…» — открыть полный пикер эмодзи для этого сообщения
+    var onCustomReaction: (() -> Void)? = nil
     /// Снятие своей реакции (тап по чипу)
     var onToggleMine: ((String) -> Void)? = nil
 
@@ -287,6 +316,14 @@ struct MessageBubble: View {
                 Menu("Реакция") {
                     ForEach(Self.quickReactionEmojis, id: \.self) { emoji in
                         Button(emoji) { onQuickReact(emoji) }
+                    }
+                    if let onCustomReaction {
+                        Divider()
+                        Button {
+                            onCustomReaction()
+                        } label: {
+                            Label("Своя реакция…", systemImage: "face.smiling")
+                        }
                     }
                 }
             }

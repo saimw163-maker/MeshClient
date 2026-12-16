@@ -6,11 +6,18 @@ project(meshc LANGUAGES C ASM)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
-add_library(meshc STATIC
+# ARM64 asm-остров varint подключается только на ARM64-платформах
+# (Apple Silicon, Android NDK arm64); на остальных архитектурах
+# mesh_proto.c предоставляет C-фолбэк meshc_varint_encode/decode.
+set(MESHC_SOURCES
     src/mesh_proto.c
     src/mesh_codec.c
-    src/mesh_varint_asm.S
 )
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|armv8|ARM64)")
+    list(APPEND MESHC_SOURCES src/mesh_varint_asm.S)
+endif()
+
+add_library(meshc STATIC ${MESHC_SOURCES})
 target_include_directories(meshc PUBLIC include)
 target_compile_options(meshc PRIVATE -Wall -Wextra -O2)
 

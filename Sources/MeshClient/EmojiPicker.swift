@@ -1,10 +1,13 @@
 import SwiftUI
 
 /// Попап-выбор эмодзи: курируемый список по категориям.
-/// Выбранный эмодзи вставляется в текст сообщения (обычный UTF-8 —
-/// совместим со всеми клиентами Meshtastic).
+/// Выбранный эмодзи передаётся в onPick: в текст сообщения (обычный UTF-8 —
+/// совместим со всеми клиентами Meshtastic) или, в режиме реакции, — как
+/// tapback-реакция (заголовок задаёт вызывающий).
 struct EmojiPickerView: View {
     var onPick: (String) -> Void
+    /// Заголовок (например «Реакция» в режиме реакции); nil — не показывать
+    var title: String? = nil
 
     private static let categories: [(String, [String])] = [
         ("Смайлы", [
@@ -40,6 +43,10 @@ struct EmojiPickerView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
+                if let title {
+                    Text(title)
+                        .font(.headline)
+                }
                 ForEach(Self.categories, id: \.0) { category, emojis in
                     Text(category)
                         .font(.caption.weight(.semibold))
