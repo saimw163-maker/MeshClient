@@ -88,7 +88,7 @@ Xcode (`sudo xcodebuild -license accept`) и переключить `xcode-selec
 Sources/
   MeshC/                 # C-ядро протокола + ARM64 asm varint (гибрид)
     include/               mesh_proto.h, mesh_codec.h
-    src/                   mesh_proto.c, mesh_codec.c, mesh_varint_asm.s
+    src/                   mesh_proto.c, mesh_codec.c, mesh_varint_asm.S
     JNI/                   JNI-мост для Android (mesh_jni.c, MeshCBridge.kt)
   MeshtasticProto/     # сгенерированный protobuf (meshtastic/protobufs)
   MeshClientCore/

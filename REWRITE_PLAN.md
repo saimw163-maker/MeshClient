@@ -6,7 +6,7 @@
   остров varint (ARM64):
   - `Sources/MeshC/include/mesh_proto.h`, `mesh_codec.h` — wire-примитивы
     и кодек подмножества Meshtastic (C11);
-  - `Sources/MeshC/src/mesh_varint_asm.s` — варинт encode/decode вручную
+  - `Sources/MeshC/src/mesh_varint_asm.S` — варинт encode/decode вручную
     на ARM64 (AAPCS64); C-референс для кросс-проверки;
   - `Sources/MeshC/src/mesh_codec.c` — кодирование ToRadio (want_config_id,
     text message, admin set_channel) и декодирование FromRadio в события;
