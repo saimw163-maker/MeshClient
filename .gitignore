@@ -1,8 +1,25 @@
-# Android (этап 4 порта)
-android/.gradle/
+# macOS
+.DS_Store
+
+# Артефакты сборки (SwiftPM / Xcode / упаковка)
+.build/
+build/
+dist/
+*.dSYM/
+
+# Android / Gradle
+.gradle/
 android/build/
 android/app/build/
+android/app/.cxx/
 android/local.properties
 *.iml
 .idea/
-.DS_Store
+
+# Инструменты генерации protobuf (ставятся Scripts/fetch_tools.sh):
+# protoc, swift-protobuf, meshtastic-protobufs
+tools/
+third_party/
+
+# Прочее
+*.o
