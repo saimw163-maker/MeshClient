@@ -7,8 +7,9 @@ let package = Package(
         .macOS(.v14)
     ],
     dependencies: [
-        // Локальный клон apple/swift-protobuf (сборка без сети)
-        .package(path: "tools/swift-protobuf")
+        // SwiftProtobuf нужен только таргету MeshtasticProto (кросс-валидация
+        // в тестах MeshCTests; основной кодек — C-ядро MeshC).
+        .package(url: "https://github.com/apple/swift-protobuf.git", from: "1.43.0")
     ],
     targets: [
         // Сгенерированный код protobuf Meshtastic (third_party/meshtastic-protobufs)

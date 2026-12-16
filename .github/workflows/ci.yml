@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-c:
+    name: MeshC ядро — C-тесты (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Сборка + ctest
+        run: |
+          cmake -S Sources/MeshC -B build-meshc \
+            -DMESHCT_BUILD_TESTS=ON -DMESHCT_BUILD_JNI=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-meshc
+          ctest --test-dir build-meshc --output-on-failure
+
+  swift:
+    name: Swift-сборка + тесты ядра (macOS)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: swift build (release)
+        run: swift build -c release
+      - name: MeshCTests (golden vectors + fuzz asm-vs-ref + кросс-валидация)
+        run: swift run MeshCTests
+
+  android:
+    name: Android unit-тесты (JNI-конвейер)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Установка NDK r27c
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "ndk;27.0.12077973"
+      - name: Gradle unit-тесты
+        run: ./gradlew --no-daemon :app:testDebugUnitTest
+        working-directory: android

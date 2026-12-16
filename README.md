@@ -1,7 +1,15 @@
 # MeshClient
 
+English version: [README.en.md](README.en.md)
+
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
+[![CI](https://img.shields.io/badge/CI-GitHub%20Actions-lightgrey.svg)](.github/workflows/ci.yml)
+[![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black.svg?logo=apple)](#)
+[![Android 8+](https://img.shields.io/badge/Android-8%2B-3DDC84.svg?logo=android&logoColor=white)](#)
+
 Нативный мессенджер для macOS, подключающийся к LoRa-рации **Meshtastic** по Bluetooth.
 Swift / SwiftUI / CoreBluetooth, протокол Meshtastic 2.x (protobuf `ToRadio`/`FromRadio`).
+Android-версия (Kotlin + Compose, общее C-ядро) — см. раздел «Android» ниже.
 
 ## Возможности (MVP)
 
@@ -81,6 +89,7 @@ Sources/
   MeshC/                 # C-ядро протокола + ARM64 asm varint (гибрид)
     include/               mesh_proto.h, mesh_codec.h
     src/                   mesh_proto.c, mesh_codec.c, mesh_varint_asm.s
+    JNI/                   JNI-мост для Android (mesh_jni.c, MeshCBridge.kt)
   MeshtasticProto/     # сгенерированный protobuf (meshtastic/protobufs)
   MeshClientCore/
     MeshtasticBLE.swift  # BLE-транспорт: скан, коннект, GATT, цикл чтения FromRadio
@@ -88,14 +97,23 @@ Sources/
     Models.swift         # MeshNode, ChatMessage, MessageStatus, ChannelInfo
     ChatStore.swift      # персистентность истории (JSON)
   MeshClient/           # SwiftUI: sidebar (устройства/чаты), чат, статус
+android/                # Android-приложение (Kotlin + Compose, JNI → MeshC)
 Tests/
   MeshCTests/          # автономный прогон тестов MeshC (swift run MeshCTests)
   MeshCCtests/         # pure-C тесты ядра (host/Android/Linux, без Swift)
+Scripts/fetch_tools.sh  # загрузка protoc + swift-protobuf + meshtastic-protobufs
 Scripts/run_ctests.sh    # сборка+прогон C-тестов + ELF-кросс-сборка под Android
 Scripts/make_app.sh     # сборка .app-бандла
 Sources/MeshC/CMakeLists.txt  # C-сборка ядра (host/Android NDK/Linux)
-third_party/meshtastic-protobufs/  # proto-источники (клонируется отдельно)
-tools/                          # protoc + swift-protobuf (инструменты генерации)
+VERSION                    # единая версия macOS и Android
+```
+
+Инструменты генерации (`tools/protoc`, `tools/swift-protobuf`) и
+`third_party/meshtastic-protobufs` в репозиторий не входят — ставятся
+одной командой:
+
+```bash
+./Scripts/fetch_tools.sh
 ```
 
 ## Тесты C-ядра
@@ -183,6 +201,9 @@ ACK/NAK: `PortNum.ROUTING_APP`, `decoded.request_id` = id исходного п�
 
 ## Регенерация protobuf
 
+Сначала загрузите инструменты: `./Scripts/fetch_tools.sh` (однократно).
+Затем:
+
 ```bash
 cd third_party/meshtastic-protobufs
 ../../tools/protoc/bin/protoc \
@@ -191,6 +212,26 @@ cd third_party/meshtastic-protobufs
   --swift_out=../../Sources/MeshtasticProto/Generated \
   -I. meshtastic/*.proto nanopb.proto
 ```
+
+## Приватность и безопасность
+
+- PSK каналов хранятся только в памяти приложения (рация шифрует/расшифровывает
+  сама); на диск PSK не пишутся и не логируются.
+- История чатов — локальный JSON открытым текстом
+  (`~/Library/Application Support/MeshClient/chats.json` на macOS, приватное
+  хранилище приложения на Android). Считайте его таким же, как переписка
+  в мессенджере на разблокированном телефоне.
+- Уязвимости сообщайте согласно [SECURITY.md](SECURITY.md), не через issues.
+
+## Лицензия
+
+[GPL-3.0](LICENSE) — как и vendored proto-источники
+(meshtastic/protobufs) и прошивка Meshtastic. См. также [LICENSE](LICENSE).
+
+## Вклад
+
+См. [CONTRIBUTING.md](CONTRIBUTING.md): как собрать, прогнать тесты и
+оформить PR. Баги — через [issues](../../issues) с шаблоном.
 
 ## Планы (не в MVP)
 

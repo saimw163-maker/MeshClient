@@ -1,0 +1,53 @@
+name: Bug report
+description: Сообщение об ошибке (BLE, чаты, codecs, UI)
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Спасибо! Перед отправкой проверьте: код 133 и «pairing»-ошибки
+        обычно лечатся удалением устройства из настроек Bluetooth macOS/Android.
+  - type: input
+    id: radio
+    attributes:
+      label: Модель рации
+      placeholder: "например: T-Beam v1.1 / Heltec V3 / Rak4631"
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Версия прошивки Meshtastic
+      placeholder: "например 2.7.19 (видна в «Настройки устройства»)"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Платформа
+      options:
+        - macOS (Swift-приложение)
+        - Android
+    validations:
+      required: true
+  - type: input
+    id: os-version
+    attributes:
+      label: Версия ОС
+      placeholder: "например macOS 15.2 / Android 15"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: Что произошло
+      description: Шаги воспроизведения, фактический результат. Если есть — приложите хвост `diagnostics.log` (Application Support/MeshClient или лог Android-сервиса).
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Ожидаемое поведение
+    validations:
+      required: false

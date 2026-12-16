@@ -12,17 +12,21 @@ plugins {
 
 val projectRoot = rootProject.projectDir.parentFile
 val hostJniLib = layout.buildDirectory.file("host-jni/libmeshc_jni.dylib")
+// Единый источник версии для macOS (Scripts/make_app.sh) и Android
+val appVersion = file("${projectRoot.absolutePath}/VERSION").readText().trim()
 
 android {
     namespace = "org.meshtastic.meshclient"
     compileSdk = 35
+    // Детерминизм: тот же NDK, что задокументирован в README (r27c) и в CI
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "org.meshtastic.meshclient"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.4-stage4"
+        versionCode = 5
+        versionName = appVersion
 
         ndk {
             //_asm-остров varint (mesh_varint_asm.S) — только ARM64
@@ -73,22 +77,31 @@ android {
 // Host-JNI dylib для unit-тестов (macOS; clang + JDK-заголовки gradle-JVM)
 val buildHostJniLib = tasks.register<Exec>("buildHostJniLib") {
     group = "verification"
-    description = "Host-JNI dylib для unit-тестов MeshC"
-    onlyIf {
-        System.getProperty("os.name").lowercase().contains("mac")
-    }
+    description = "Host-JNI shared library для unit-тестов MeshC (macOS/Linux)"
     outputs.file(hostJniLib)
     doFirst { hostJniLib.get().asFile.parentFile.mkdirs() }
+    val isMac = System.getProperty("os.name").lowercase().contains("mac")
     val jniHome = System.getProperty("java.home")
+    val arch = System.getProperty("os.arch").lowercase()
+    val asmSources = if (arch == "aarch64" || arch == "arm64") {
+        listOf("${projectRoot.absolutePath}/Sources/MeshC/src/mesh_varint_asm.S")
+    } else {
+        // Не-ARM64 (x86_64): C-фолбэк meshc_varint_encode/decode из mesh_proto.c
+        emptyList()
+    }
     commandLine(
-        "xcrun", "clang", "-dynamiclib", "-std=c11", "-O1",
-        "-I${projectRoot.absolutePath}/Sources/MeshC/include",
-        "-I$jniHome/include", "-I$jniHome/include/darwin",
-        "${projectRoot.absolutePath}/Sources/MeshC/JNI/mesh_jni.c",
-        "${projectRoot.absolutePath}/Sources/MeshC/src/mesh_proto.c",
-        "${projectRoot.absolutePath}/Sources/MeshC/src/mesh_codec.c",
-        "${projectRoot.absolutePath}/Sources/MeshC/src/mesh_varint_asm.S",
-        "-o", hostJniLib.get().asFile.absolutePath,
+        (if (isMac) listOf("xcrun", "clang", "-dynamiclib")
+         else listOf("cc", "-shared", "-fPIC")) +
+        listOf(
+            "-std=c11", "-O1",
+            "-I${projectRoot.absolutePath}/Sources/MeshC/include",
+            "-I$jniHome/include",
+            "-I${if (isMac) "$jniHome/include/darwin" else "$jniHome/include/linux"}",
+            "${projectRoot.absolutePath}/Sources/MeshC/JNI/mesh_jni.c",
+            "${projectRoot.absolutePath}/Sources/MeshC/src/mesh_proto.c",
+            "${projectRoot.absolutePath}/Sources/MeshC/src/mesh_codec.c",
+        ) + asmSources +
+        listOf("-o", hostJniLib.get().asFile.absolutePath)
     )
 }
 

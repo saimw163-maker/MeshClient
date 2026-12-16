@@ -3,6 +3,8 @@
 # Бандл нужен, чтобы macOS показала запрос разрешения на Bluetooth (TCC).
 set -euo pipefail
 cd "$(dirname "$0")/.."
+VERSION="$(cat VERSION 2>/dev/null || echo 0.0.0)"
+BUILD_NUMBER="$(cat BUILD_NUMBER 2>/dev/null || echo 1)"
 
 echo "==> swift build (release)"
 # Если активны Command Line Tools (без прин.acceptlicense Xcode), подключаем
@@ -30,7 +32,7 @@ if [ ! -f build/AppIcon.icns ]; then
 fi
 cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
-cat > "$APP/Contents/Info.plist" <<'EOF'
+cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -41,13 +43,13 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
     <key>CFBundleExecutable</key>        <string>MeshClient</string>
     <key>CFBundleIconFile</key>          <string>AppIcon</string>
     <key>CFBundlePackageType</key>       <string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
-    <key>CFBundleVersion</key>           <string>1</string>
+    <key>CFBundleShortVersionString</key><string>${VERSION}</string>
+    <key>CFBundleVersion</key>           <string>${BUILD_NUMBER}</string>
     <key>LSMinimumSystemVersion</key>    <string>14.0</string>
     <key>NSHighResolutionCapable</key>   <true/>
     <key>NSBluetoothAlwaysUsageDescription</key>
     <string>MeshClient использует Bluetooth для подключения к LoRa-рации Meshtastic и обмена сообщениями в mesh-сети.</string>
-    <key>NSHumanReadableCopyright</key>  <string>MIT</string>
+    <key>NSHumanReadableCopyright</key>  <string>Copyright © 2026 Andy Skachkov. Licensed under GPL-3.0.</string>
 </dict>
 </plist>
 EOF

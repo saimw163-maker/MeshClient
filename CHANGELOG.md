@@ -1,0 +1,63 @@
+# Changelog
+
+Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
+проект следует [семантическому версионированию](https://semver.org/lang/ru/).
+
+## [0.5.0] — 2026-12-16
+
+### Добавлено
+- Compose UI для Android (этап 6): нижняя навигация (Узлы/Каналы/Карта/
+  Настройки), личный и групповой чаты с пузырями, цитатами ответов,
+  tapback-реакциями, пикером эмодзи, панель «Информация о ноде»,
+  карта на osmdroid, полный набор настроек устройства.
+- Фон чатов в стиле Telegram (узор-дудлы, светлая/тёмная темы) —
+  macOS и Android.
+- Подготовка к публикации: лицензия GPL-3.0, CI (C-тесты macOS/Linux,
+  Swift-сборка, Android unit-тесты), CONTRIBUTING/SECURITY/CHANGELOG,
+  gradle wrapper, скрипт загрузки инструментов `Scripts/fetch_tools.sh`.
+
+### Изменено
+- C-ядро переносимо на не-ARM64 платформы: asm-остров варинтов
+  подключается только на ARM64, для остальных архитектур — C-фолбэк.
+- Версия Android и macOS берётся из единого файла `VERSION`;
+  зафиксирован NDK r27c (`ndkVersion`).
+- Зависимость swift-protobuf — по URL с SemVer-диапазоном (ранее —
+  локальный клон в `tools/`).
+- Build-артефакты и vendored-инструменты убраны из репозитория
+  (`.gitignore`, чистка истории).
+
+## [0.4.0] — Android: foreground-сервис и UI-этапы
+
+- Foreground-сервис `MeshtasticService` (тип `connectedDevice`,
+  START_STICKY): фоновое BLE-соединение, авто-reconnect, уведомления
+  о входящих сообщениях.
+- Debug-консоль и юнит-тесты полного конвейера
+  (байты → JNI → C-декодер → JSON → сессия, 12 сценариев).
+
+## [0.3.0] — Android-порт: JNI-мост
+
+- JNI-мост `Sources/MeshC/JNI/` (`meshc_event_to_json`, `mesh_jni.c`,
+  10 native-методов), Kotlin-эталон API `MeshCBridge.kt`.
+- Кросс-сборка `libmeshc.a` + `libmeshc_jni.so` под NDK r27c.
+
+## [0.2.0] — переход на C-ядро и ASM
+
+- Декодирование FromRadio и все admin-сообщения через C-ядро MeshC;
+  SwiftProtobuf удалён из клиента (бинарник 12.7 МБ → 1.94 МБ).
+- ARM64 asm-остров varint (`mesh_varint_asm.S`) с fuzz-проверкой
+  asm-vs-ref и кросс-валидацией против SwiftProtobuf.
+
+## [0.1.0] — первый релиз (macOS)
+
+- BLE-транспорт Meshtastic (скан, коннект, GATT, read-цикл FromRadio).
+- Личные и групповые чаты, ACK/NAK-статусы, ответы на сообщения,
+  tapback-реакции, эмодзи-пикер.
+- Карта узлов (MapKit), настройки устройства (owner/bluetooth/LoRa/
+  позиция), редактирование каналов, история чатов в JSON,
+  авто-reconnect, классификация pairing-ошибок (код 133 и др.).
+
+[0.5.0]: https://github.com/OWNER/MeshClient/commits/main
+[0.4.0]: https://github.com/OWNER/MeshClient/commits/main
+[0.3.0]: https://github.com/OWNER/MeshClient/commits/main
+[0.2.0]: https://github.com/OWNER/MeshClient/commits/main
+[0.1.0]: https://github.com/OWNER/MeshClient/commits/main
