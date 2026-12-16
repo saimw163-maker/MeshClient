@@ -13,6 +13,9 @@ struct GroupChatView: View {
     @State private var showEmojiPicker = false
     /// Сообщение, ожидающее выбора эмодзи своей реакции (режим пикера)
     @State private var reactionTarget: ChatMessage?
+    /// Поиск по сообщениям канала (фильтр списка)
+    @State private var showSearch = false
+    @State private var searchText = ""
 
     private var channelInfo: ChannelInfo {
         session.channels[channelIndex] ?? ChannelInfo(index: channelIndex,
@@ -26,12 +29,27 @@ struct GroupChatView: View {
     }
     private var messages: [ChatMessage] { session.channelMessages[channelIndex] ?? [] }
 
+    /// Сообщения с учётом поиска (пустой запрос — полная история)
+    private var displayedMessages: [ChatMessage] {
+        guard !searchText.isEmpty else { return messages }
+        let q = searchText.lowercased()
+        return messages.filter { $0.text.lowercased().contains(q) }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
+            if showSearch {
+                MessageSearchBar(searchText: $searchText,
+                                 matchCount: displayedMessages.count) {
+                    showSearch = false
+                    searchText = ""
+                }
+            }
+
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 8) {
-                        ForEach(messages) { message in
+                        ForEach(displayedMessages) { message in
                             MessageBubble(
                                 message: message,
                                 senderName: message.isIncoming
@@ -66,6 +84,8 @@ struct GroupChatView: View {
                 }
                 .defaultScrollAnchor(.bottom)
                 .onChange(of: messages.count) {
+                    // Автопрокрутка вниз — только вне режима поиска
+                    guard searchText.isEmpty else { return }
                     if let last = messages.last {
                         proxy.scrollTo(last.id, anchor: .bottom)
                     }
@@ -85,6 +105,13 @@ struct GroupChatView: View {
         .navigationSubtitle("Групповой чат · все участники канала \(channelIndex)")
         .onAppear { inputFocused = true }
         .toolbar {
+            Button {
+                showSearch.toggle()
+                if !showSearch { searchText = "" }
+            } label: {
+                Label("Поиск в чате", systemImage: "magnifyingglass")
+            }
+            .help("Поиск по сообщениям канала")
             Button {
                 showEditor = true
             } label: {

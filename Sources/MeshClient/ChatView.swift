@@ -14,6 +14,9 @@ struct ChatView: View {
     /// реакция…» в меню «Реакция»); пока задан, пикер работает в режиме
     /// реакции — выбранный эмодзи уходит tapback-пакетом
     @State private var reactionTarget: ChatMessage?
+    /// Поиск по сообщениям открытого чата (фильтр списка)
+    @State private var showSearch = false
+    @State private var searchText = ""
 
     private var node: MeshNode? {
         //Fallback-заглушка: панель информации показываем всегда при выборе ноды,
@@ -22,6 +25,13 @@ struct ChatView: View {
                                            userID: "", lastHeard: nil)
     }
     private var messages: [ChatMessage] { session.conversations[nodeNum] ?? [] }
+
+    /// Сообщения с учётом поиска (пустой запрос — полная история)
+    private var displayedMessages: [ChatMessage] {
+        guard !searchText.isEmpty else { return messages }
+        let q = searchText.lowercased()
+        return messages.filter { $0.text.lowercased().contains(q) }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -39,10 +49,18 @@ struct ChatView: View {
                 Divider()
             }
 
+            if showSearch {
+                MessageSearchBar(searchText: $searchText,
+                                 matchCount: displayedMessages.count) {
+                    showSearch = false
+                    searchText = ""
+                }
+            }
+
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 8) {
-                        ForEach(messages) { message in
+                        ForEach(displayedMessages) { message in
                             MessageBubble(message: message,
                                           replyExcerpt: replyExcerpt(for: message),
                                           onReply: { replyTarget = message },
@@ -73,6 +91,8 @@ struct ChatView: View {
                 }
                 .defaultScrollAnchor(.bottom)
                 .onChange(of: messages.count) {
+                    // Автопрокрутка вниз — только вне режима поиска
+                    guard searchText.isEmpty else { return }
                     if let last = messages.last {
                         proxy.scrollTo(last.id, anchor: .bottom)
                     }
@@ -91,6 +111,15 @@ struct ChatView: View {
         .navigationTitle(node?.displayName ?? String(format: "!%08x", nodeNum))
         .navigationSubtitle(node?.userID ?? "")
         .onAppear { inputFocused = true }
+        .toolbar {
+            Button {
+                showSearch.toggle()
+                if !showSearch { searchText = "" }
+            } label: {
+                Label("Поиск в чате", systemImage: "magnifyingglass")
+            }
+            .help("Поиск по сообщениям этого чата")
+        }
     }
 
     private var inputBar: some View {
@@ -439,6 +468,49 @@ struct NodeInfoPanel: View {
             Text(title).foregroundStyle(.secondary)
             Text(value)
         }
+    }
+}
+
+/// Полоса поиска по сообщениям (общая для ChatView и GroupChatView):
+/// фильтр списка + счётчик совпадений + кнопка закрытия
+struct MessageSearchBar: View {
+    @Binding var searchText: String
+    let matchCount: Int
+    let onClose: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(.secondary)
+            TextField("Поиск по сообщениям…", text: $searchText)
+                .textFieldStyle(.roundedBorder)
+            if !searchText.isEmpty {
+                Text("\(matchCount) \(MessagePlural.matches(matchCount))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+            Button(action: onClose) {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Закрыть поиск")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Color.secondary.opacity(0.06))
+    }
+}
+
+/// Русская плюрализация для «N совпадений/совпадение/совпадения»
+enum MessagePlural {
+    static func matches(_ n: Int) -> String {
+        let mod10 = n % 10
+        let mod100 = n % 100
+        if mod10 == 1 && mod100 != 11 { return "совпадение" }
+        if (2...4).contains(mod10) && !(12...14).contains(mod100) { return "совпадения" }
+        return "совпадений"
     }
 }
 

@@ -52,6 +52,8 @@ struct SidebarView: View {
     @AppStorage("sidebarChannelsExpanded") private var channelsExpanded = true
     @AppStorage("sidebarNodesExpanded") private var nodesExpanded = true
     @State private var showChannelCreator = false
+    /// Строка поиска: фильтрует узлы (имя/сокращение/ID/номер) и каналы (имя)
+    @State private var searchText = ""
 
     var body: some View {
         List(selection: $session.selection) {
@@ -61,14 +63,12 @@ struct SidebarView: View {
             }
 
             Section(isExpanded: $channelsExpanded) {
-                if visibleChannels.isEmpty {
-                    Text(session.state == .connected || session.state == .connecting
-                         ? "Каналы появятся после загрузки конфигурации"
-                         : "Нет подключения к рации")
+                if filteredChannels.isEmpty {
+                    Text(emptyChannelsText)
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 } else {
-                    ForEach(visibleChannels, id: \.index) { info in
+                    ForEach(filteredChannels, id: \.index) { info in
                         ChannelRow(info: info,
                                    lastMessage: session.channelMessages[info.index]?.last)
                             .tag(ChatSelection.channel(info.index))
@@ -83,12 +83,13 @@ struct SidebarView: View {
                 .buttonStyle(.plain)
                 .disabled(session.state != .connected)
             } header: {
-                Text("Каналы (\(visibleChannels.count))")
+                Text("Каналы (\(filteredChannels.count))")
             }
 
             Section(isExpanded: $nodesExpanded) {
-                if visibleNodes.isEmpty {
-                    Text(configStatusText)
+                if filteredNodes.isEmpty {
+                    Text(searchText.isEmpty ? configStatusText
+                                            : "Ничего не найдено по запросу «\(searchText)»")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 } else {
@@ -101,7 +102,7 @@ struct SidebarView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                    ForEach(visibleNodes, id: \.num) { node in
+                    ForEach(filteredNodes, id: \.num) { node in
                         ConversationRow(nodeNum: node.num,
                                         node: node,
                                         lastMessage: session.conversations[node.num]?.last)
@@ -109,10 +110,11 @@ struct SidebarView: View {
                     }
                 }
             } header: {
-                Text("Узлы (\(visibleNodes.count))")
+                Text("Узлы (\(filteredNodes.count))")
             }
         }
         .listStyle(.sidebar)
+        .searchable(text: $searchText, placement: .sidebar, prompt: "Поиск нод и каналов")
         .safeAreaInset(edge: .bottom) {
             StatusFooter()
         }
@@ -120,6 +122,36 @@ struct SidebarView: View {
             ChannelEditorView(mode: .create)
                 .environmentObject(session)
         }
+    }
+
+    private var emptyChannelsText: String {
+        if !searchText.isEmpty {
+            return "Ничего не найдено по запросу «\(searchText)»"
+        }
+        return session.state == .connected || session.state == .connecting
+            ? "Каналы появятся после загрузки конфигурации"
+            : "Нет подключения к рации"
+    }
+
+    /// Узлы, отфильтрованные поиском (имя / сокращение / user ID / номер)
+    private var filteredNodes: [MeshNode] {
+        let all = visibleNodes
+        guard !searchText.isEmpty else { return all }
+        let q = searchText.lowercased()
+        return all.filter { node in
+            node.displayName.lowercased().contains(q)
+                || node.shortName.lowercased().contains(q)
+                || node.userID.lowercased().contains(q)
+                || node.nodeIDString.lowercased().contains(q)
+                || String(node.num).contains(q)
+        }
+    }
+
+    /// Каналы, отфильтрованные поиском (по имени)
+    private var filteredChannels: [ChannelInfo] {
+        guard !searchText.isEmpty else { return visibleChannels }
+        let q = searchText.lowercased()
+        return visibleChannels.filter { $0.name.lowercased().contains(q) }
     }
 
     private var configStatusText: String {
@@ -167,7 +199,7 @@ struct SidebarView: View {
     /// Ноды, чей nodeinfo слышен за последний час («в эфире»):
     /// lastHeard свежее, чем час назад
     private var recentlyHeardCount: Int {
-        visibleNodes.filter { $0.isRecentlyHeard() }.count
+        filteredNodes.filter { $0.isRecentlyHeard() }.count
     }
 
     /// Каналы из конфигурации (без отключённых) + каналы, в которых уже есть история
