@@ -264,6 +264,9 @@ class MeshtasticService : Service() {
 
     private fun onIncomingMessage(message: ChatMessage) {
         if (!message.isIncoming) return
+        // заглушённые/игнорируемые ноды не уведомляют (как в macOS-версии);
+        // сообщения при этом остаются в истории чата
+        if (session.isMuted(message.fromNode) || session.isIgnored(message.fromNode)) return
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !nm.areNotificationsEnabled()) {

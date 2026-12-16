@@ -79,6 +79,14 @@ val buildHostJniLib = tasks.register<Exec>("buildHostJniLib") {
     group = "verification"
     description = "Host-JNI shared library для unit-тестов MeshC (macOS/Linux)"
     outputs.file(hostJniLib)
+    // Инпуты: исходники ядра + JNI-мост. Без них Exec-таск считает себя
+    // up-to-date и НЕ пересобирает dylib после правок C-кода — новые
+    // native-методы падают с UnsatisfiedLinkError в unit-тестах.
+    inputs.files(
+        fileTree("${projectRoot.absolutePath}/Sources/MeshC/src"),
+        fileTree("${projectRoot.absolutePath}/Sources/MeshC/include"),
+        file("${projectRoot.absolutePath}/Sources/MeshC/JNI/mesh_jni.c"),
+    )
     doFirst { hostJniLib.get().asFile.parentFile.mkdirs() }
     val isMac = System.getProperty("os.name").lowercase().contains("mac")
     val jniHome = System.getProperty("java.home")

@@ -73,6 +73,12 @@ class MeshSession(
         convKey: "node:<peer>" или "chan:<index>" */
     var onIncomingMessage: ((message: ChatMessage, convKey: String) -> Unit)? = null
 
+    /** Разговор, открытый в UI сейчас (null — не открыт): входящие в него
+         не считаются непрочитанными. Ставится/снимается экранами чата. */
+    @Volatile
+    var activeConvKey: String? = null
+        private set
+
     /** UI-слушатель (компонентный мост): состояние изменилось.
         Вызывается на потоке изменения; мост постит на main. */
     var onChange: (() -> Unit)? = null
@@ -92,11 +98,19 @@ class MeshSession(
     private val conversations = mutableMapOf<UInt, MutableList<ChatMessage>>()
     private val channelMessages = mutableMapOf<Int, MutableList<ChatMessage>>()
     private val reactions = mutableMapOf<String, MutableList<Reaction>>()
+    /** Счётчики непрочитанных ("node:N"/"chan:N" → count); персистятся */
+    private val unreadCounts = mutableMapOf<String, Int>()
+    /** Настройки нод (персистятся + зеркалируются на рацию admin-операциями) */
+    private val favoriteNodes = mutableSetOf<UInt>()
+    private val ignoredNodes = mutableSetOf<UInt>()
+    private val mutedNodes = mutableSetOf<UInt>()
 
     // Корреляция доставки
     private val pendingAcks = mutableMapOf<UInt, UInt>()          // packetID → nodeNum
     private val adminRequests = mutableMapOf<UInt, String>()      // packetID → описание
     private val reactionPackets = mutableMapOf<UInt, Pair<String, UInt>>() // packetID → (convKey, targetID)
+    /** packetID операции над нодой → (вид, узел): rollback/commit по ACK/NAK */
+    private val nodeOps = mutableMapOf<UInt, Pair<NodeOpKind, UInt>>()
 
     private var sendChannelIndex = 0
 
@@ -107,6 +121,10 @@ class MeshSession(
                 conversations.putAll(archive.direct)
                 channelMessages.putAll(archive.channels)
                 reactions.putAll(archive.reactions)
+                unreadCounts.putAll(archive.unread)
+                favoriteNodes.addAll(archive.favorites)
+                ignoredNodes.addAll(archive.ignored)
+                mutedNodes.addAll(archive.muted)
             }
         }
     }
@@ -118,7 +136,9 @@ class MeshSession(
         nodes.values
             .filter { it.num != myNodeNum }
             .sortedWith(
-                compareByDescending<MeshNode> { it.isRecentlyHeard() }
+                compareByDescending<MeshNode> { favoriteNodes.contains(it.num) }
+                    // Избранные — всегда первыми (порт macOS visibleNodes)
+                    .thenByDescending { it.isRecentlyHeard() }
                     // 0L, не 0: `time` — Long; Int-литерал боксился как Integer
                     // и при сравнении с Long давал ClassCastException (краш
                     // вкладки «Узлы» при смешанных null/не-null lastHeard)
@@ -420,11 +440,17 @@ class MeshSession(
                 )
                 if (pkt.to == MeshEventParser.BROADCAST_ADDR) {
                     appendChannelMessage(msg, pkt.channel.toInt())
-                    onIncomingMessage?.invoke(msg, "chan:${pkt.channel.toInt()}")
                 } else {
                     appendMessage(msg, pkt.from)
-                    onIncomingMessage?.invoke(msg, "node:${pkt.from}")
                 }
+                val convKey = if (pkt.to == MeshEventParser.BROADCAST_ADDR)
+                    "chan:${pkt.channel.toInt()}" else "node:${pkt.from}"
+                // Непрочитанные: считаем, если разговор не открыт в UI
+                if (convKey != activeConvKey) {
+                    unreadCounts[convKey] = (unreadCounts[convKey] ?: 0) + 1
+                    Diagnostics.log("unread: $convKey → ${unreadCounts[convKey]}")
+                }
+                onIncomingMessage?.invoke(msg, convKey)
             }
 
             MeshEventParser.PORT_ROUTING -> {
@@ -438,6 +464,26 @@ class MeshSession(
                         MessageStatus.Failed else MessageStatus.Delivered
                     updateReactionStatus(convKey, targetID, requestID, status)
                     Diagnostics.log("reaction: ${if (status == MessageStatus.Failed) "NAK" else "ACK"} для пакета $requestID")
+                    return
+                }
+
+                // Операция над нодой: NAK → откат оптимистичного состояния,
+                // ACK → commit (для Remove — стираем кэш ноды и историю чата)
+                nodeOps[requestID]?.let { (kind, nodeNum) ->
+                    nodeOps.remove(requestID)
+                    if (errorReason != null && errorReason != 0) {
+                        rollbackNodeOp(kind, nodeNum)
+                        lastError = "Рация отклонила операцию над нодой " +
+                            "!%08x".format(nodeNum.toLong()) + ": ${routingErrorText(errorReason)}"
+                        statusText = "Ошибка операции"
+                        Diagnostics.log("nodeop NAK: ${kind.label} $nodeNum: ${routingErrorText(errorReason)}")
+                    } else {
+                        Diagnostics.log("nodeop ACK: ${kind.label} $nodeNum")
+                        if (kind == NodeOpKind.Remove) {
+                            nodes.remove(nodeNum)
+                            conversations.remove(nodeNum)
+                        }
+                    }
                     return
                 }
 
@@ -867,6 +913,121 @@ class MeshSession(
         sendAdminBytes(encoded, packetID, "remove_fixed_position")
     }
 
+    // MARK: Непрочитанные
+
+    /** Число непрочитанных в разговоре (ключ "node:N" / "chan:N") */
+    fun unreadCount(convKey: String): Int = synchronized(this) {
+        unreadCounts[convKey] ?: 0
+    }
+
+    /** Разговор открыт в UI — сбросить его счётчик */
+    fun markConversationRead(convKey: String) {
+        synchronized(this) { unreadCounts.remove(convKey) }
+        notifyChanged()
+    }
+
+    /** Установить/снять активный разговор (вызывается экранами чата) */
+    fun setActiveConversation(convKey: String?) {
+        synchronized(this) { activeConvKey = convKey }
+        notifyChanged()
+    }
+
+    // MARK: Управление нодами (избранное / игнор / mute / удаление)
+
+    /** Вид операции над нодой (корреляция ACK/NAK и откат) */
+    enum class NodeOpKind(val label: String) {
+        Remove("remove_by_nodenum"),
+        FavAdd("set_favorite_node"),
+        FavRemove("remove_favorite_node"),
+        IgnAdd("set_ignored_node"),
+        IgnRemove("remove_ignored_node"),
+        MuteToggle("toggle_muted_node"),
+    }
+
+    fun isFavorite(nodeNum: UInt): Boolean = synchronized(this) { favoriteNodes.contains(nodeNum) }
+    fun isIgnored(nodeNum: UInt): Boolean = synchronized(this) { ignoredNodes.contains(nodeNum) }
+    fun isMuted(nodeNum: UInt): Boolean = synchronized(this) { mutedNodes.contains(nodeNum) }
+
+    /** Добавить/убрать ноду из избранного (избранные — первыми в списке) */
+    fun toggleFavorite(nodeNum: UInt) {
+        sendNodeOp(if (isFavorite(nodeNum)) NodeOpKind.FavRemove else NodeOpKind.FavAdd, nodeNum)
+    }
+
+    /** Игнорировать ноду: рация игнорирует её пакеты; UI приглушает ноду,
+         уведомления не шлются */
+    fun toggleIgnored(nodeNum: UInt) {
+        sendNodeOp(if (isIgnored(nodeNum)) NodeOpKind.IgnRemove else NodeOpKind.IgnAdd, nodeNum)
+    }
+
+    /** Заглушить ноду: без уведомлений; сообщения остаются в истории */
+    fun toggleMuted(nodeNum: UInt) {
+        sendNodeOp(NodeOpKind.MuteToggle, nodeNum)
+    }
+
+    /** Удалить ноду из nodedb рации; после ACK клиент стирает кэш ноды
+         и историю чата. Необратимо на стороне рации. */
+    fun removeNode(nodeNum: UInt) {
+        sendNodeOp(NodeOpKind.Remove, nodeNum)
+    }
+
+    private fun sendNodeOp(kind: NodeOpKind, nodeNum: UInt) {
+        if (!connected || myNodeNum == 0u) {
+            lastError = "Рация не подключена"
+            notifyChanged()
+            return
+        }
+        val field = when (kind) {
+            NodeOpKind.Remove -> MeshCBridge.NodeOpField.REMOVE_BY_NODENUM
+            NodeOpKind.FavAdd -> MeshCBridge.NodeOpField.SET_FAVORITE_NODE
+            NodeOpKind.FavRemove -> MeshCBridge.NodeOpField.REMOVE_FAVORITE_NODE
+            NodeOpKind.IgnAdd -> MeshCBridge.NodeOpField.SET_IGNORED_NODE
+            NodeOpKind.IgnRemove -> MeshCBridge.NodeOpField.REMOVE_IGNORED_NODE
+            NodeOpKind.MuteToggle -> MeshCBridge.NodeOpField.TOGGLE_MUTED_NODE
+        }
+        val packetID = randomPacketID()
+        val encoded = MeshCBridge.nativeEncodeAdminNodeOp(
+            myNodeNum.toInt(), packetID.toInt(), field, nodeNum.toInt(),
+        )
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования операции над нодой"
+            notifyChanged()
+            return
+        }
+        // Оптимистичное локальное состояние (при NAK — откат, как с реакциями)
+        applyNodeOpOnSend(kind, nodeNum)
+        nodeOps[packetID] = kind to nodeNum
+        transport.send(encoded)
+        Diagnostics.log("nodeop: ${kind.label} !%08x".format(nodeNum.toLong()) + " pid=$packetID [MeshC]")
+        statusText = "Отправляю операцию над нодой на рацию…"
+        notifyChanged()
+    }
+
+    /** Оптимистичное состояние при отправке */
+    private fun applyNodeOpOnSend(kind: NodeOpKind, nodeNum: UInt) {
+        when (kind) {
+            NodeOpKind.FavAdd -> favoriteNodes.add(nodeNum)
+            NodeOpKind.FavRemove -> favoriteNodes.remove(nodeNum)
+            NodeOpKind.IgnAdd -> ignoredNodes.add(nodeNum)
+            NodeOpKind.IgnRemove -> ignoredNodes.remove(nodeNum)
+            NodeOpKind.MuteToggle -> if (!mutedNodes.add(nodeNum)) mutedNodes.remove(nodeNum)
+            NodeOpKind.Remove -> {} // без оптимизации — состояние меняется по ACK
+        }
+        persist()
+    }
+
+    /** NAK: откат оптимистичного состояния */
+    private fun rollbackNodeOp(kind: NodeOpKind, nodeNum: UInt) {
+        when (kind) {
+            NodeOpKind.FavAdd -> favoriteNodes.remove(nodeNum)
+            NodeOpKind.FavRemove -> favoriteNodes.add(nodeNum)
+            NodeOpKind.IgnAdd -> ignoredNodes.remove(nodeNum)
+            NodeOpKind.IgnRemove -> ignoredNodes.add(nodeNum)
+            NodeOpKind.MuteToggle -> if (!mutedNodes.add(nodeNum)) mutedNodes.remove(nodeNum)
+            NodeOpKind.Remove -> {}
+        }
+        persist()
+    }
+
     // MARK: Вспомогательное
 
     private fun sendAdminBytes(data: ByteArray, packetID: UInt, description: String) {
@@ -916,6 +1077,10 @@ class MeshSession(
                 archive.direct.putAll(conversations)
                 archive.channels.putAll(channelMessages)
                 archive.reactions.putAll(reactions)
+                archive.unread.putAll(unreadCounts)
+                archive.favorites.addAll(favoriteNodes)
+                archive.ignored.addAll(ignoredNodes)
+                archive.muted.addAll(mutedNodes)
                 s.save(archive)
             }
         }

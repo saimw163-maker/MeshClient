@@ -253,6 +253,34 @@ Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminRemoveFixedPosition(JNIEn
     return n > 0 ? to_jbytes(env, buf, n) : NULL;
 }
 
+/* ---- Управление нодами: AdminMessage{field: uint32 node_num} ----
+   adminField — номер поля AdminMessage (admin.proto):
+   38 remove_by_nodenum, 39 set_favorite_node, 40 remove_favorite_node,
+   47 set_ignored_node, 48 remove_ignored_node, 49 toggle_muted_node.
+   Все шесть операций имеют одинаковую форму, поэтому один JNI-метод
+   с диспетчеризацией по номеру поля (константы — MeshCBridge.NodeOpField). */
+JNIEXPORT jbyteArray JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminNodeOp(JNIEnv *env, jclass cls,
+                                                              jint myNodeNum, jint packetId,
+                                                              jint adminField, jint nodeNum) {
+    (void)cls;
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    uint32_t my = (uint32_t)myNodeNum;
+    uint32_t pid = (uint32_t)packetId;
+    uint32_t node = (uint32_t)nodeNum;
+    size_t n;
+    switch (adminField) {
+        case 38: n = meshc_enc_admin_remove_by_nodenum(buf, sizeof(buf), pid, my, node); break;
+        case 39: n = meshc_enc_admin_set_favorite_node(buf, sizeof(buf), pid, my, node); break;
+        case 40: n = meshc_enc_admin_remove_favorite_node(buf, sizeof(buf), pid, my, node); break;
+        case 47: n = meshc_enc_admin_set_ignored_node(buf, sizeof(buf), pid, my, node); break;
+        case 48: n = meshc_enc_admin_remove_ignored_node(buf, sizeof(buf), pid, my, node); break;
+        case 49: n = meshc_enc_admin_toggle_muted_node(buf, sizeof(buf), pid, my, node); break;
+        default: return NULL; /* неизвестное поле — не кодируем */
+    }
+    return n > 0 ? to_jbytes(env, buf, n) : NULL;
+}
+
 /* ---- Декодирование: FromRadio byte[] → JSON-строка события (NULL = ошибка) ---- */
 
 JNIEXPORT jstring JNICALL

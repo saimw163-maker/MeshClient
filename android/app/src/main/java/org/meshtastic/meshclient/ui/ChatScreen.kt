@@ -1,5 +1,6 @@
 package org.meshtastic.meshclient.ui
 
+import android.content.Intent
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -35,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +45,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.draw.drawBehind
@@ -89,6 +93,21 @@ fun PersonalChatScreen(
         return
     }
     val session = service.session
+    // Открытый чат: входящие в него не считаются непрочитанными;
+    // при открытии счётчик сбрасывается (порт macOS selection-sink)
+    LaunchedEffect(nodeNum) {
+        session.setActiveConversation("node:$nodeNum")
+        session.markConversationRead("node:$nodeNum")
+    }
+    DisposableEffect(nodeNum) {
+        onDispose {
+            // Снимаем только если это всё ещё наш разговор (могли уже
+            // переключиться на другой чат)
+            if (session.activeConvKey == "node:$nodeNum") {
+                session.setActiveConversation(null)
+            }
+        }
+    }
     val node = session.node(nodeNum)
     ChatScreenScaffold(
         title = node?.displayName ?: nodeNum.toString(),
@@ -108,6 +127,14 @@ fun PersonalChatScreen(
             session.manualPosition != null,
         onShowOnMap = { onShowOnMap(nodeNum) },
         onBack = onBack,
+        session = session,
+        forwardDestinations = buildForwardDestinations(session),
+        onForwardSend = { dest, text ->
+            when (dest) {
+                is ForwardDest.Node -> session.sendText(dest.num, text)
+                is ForwardDest.Channel -> session.sendText(dest.index, text)
+            }
+        },
     )
 }
 
@@ -120,6 +147,18 @@ fun GroupChatScreen(channelIndex: Int, version: Int, onBack: () -> Unit) {
         return
     }
     val session = service.session
+    // Открытый чат канала: входящие не считаются непрочитанными
+    LaunchedEffect(channelIndex) {
+        session.setActiveConversation("chan:$channelIndex")
+        session.markConversationRead("chan:$channelIndex")
+    }
+    DisposableEffect(channelIndex) {
+        onDispose {
+            if (session.activeConvKey == "chan:$channelIndex") {
+                session.setActiveConversation(null)
+            }
+        }
+    }
     val channel = session.channelsSnapshot().firstOrNull { it.index == channelIndex }
     ChatScreenScaffold(
         title = channel?.name ?: "Канал $channelIndex",
@@ -134,6 +173,14 @@ fun GroupChatScreen(channelIndex: Int, version: Int, onBack: () -> Unit) {
             session.removeMyReaction("chan:$channelIndex", targetID, emoji)
         },
         onBack = onBack,
+        session = session,
+        forwardDestinations = buildForwardDestinations(session),
+        onForwardSend = { dest, text ->
+            when (dest) {
+                is ForwardDest.Node -> session.sendText(dest.num, text)
+                is ForwardDest.Channel -> session.sendText(dest.index, text)
+            }
+        },
     )
 }
 
@@ -165,6 +212,9 @@ private fun ChatScreenScaffold(
     nodeInfo: MeshNode? = null,
     nodeInfoManualLocked: Boolean = false,
     onShowOnMap: (() -> Unit)? = null,
+    session: MeshSession,
+    forwardDestinations: List<ForwardDest>,
+    onForwardSend: (ForwardDest, String) -> Unit,
     onBack: () -> Unit,
 ) {
     var draft by remember { mutableStateOf("") }
@@ -173,12 +223,25 @@ private fun ChatScreenScaffold(
     var reactTarget by remember { mutableStateOf<ChatMessage?>(null) }
     // Сообщение, для которого ждём выбор эмодзи в полном пикере (реакция)
     var reactionEmojiTarget by remember { mutableStateOf<ChatMessage?>(null) }
+    // Поиск по сообщениям открытого чата (порт MessageSearchBar macOS)
+    var showSearch by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    // Пересылка: сообщение, для которого открыт sheet выбора назначения
+    var forwardTarget by remember { mutableStateOf<ChatMessage?>(null) }
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
+
+    // Сообщения с учётом поиска (пустой запрос — полная история)
+    val displayedMessages = if (searchQuery.isBlank()) messages else {
+        val q = searchQuery.trim()
+        messages.filter { it.text.contains(q, ignoreCase = true) }
+    }
 
     // Автопрокрутка вниз при новых сообщениях
     LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
+        // Только вне режима поиска (иначе прокрутка мешает фильтру)
+        if (searchQuery.isBlank() && messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
         }
     }
@@ -190,6 +253,15 @@ private fun ChatScreenScaffold(
                 navigationIcon = {
                     IconButton(onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "Назад")
+                    }
+                },
+                actions = {
+                    // Поиск по сообщениям чата
+                    IconButton(onClick = {
+                        showSearch = !showSearch
+                        if (!showSearch) searchQuery = ""
+                    }) {
+                        Text(if (showSearch) "🔍✕" else "🔍", fontSize = 16.sp)
                     }
                 },
             )
@@ -214,10 +286,20 @@ private fun ChatScreenScaffold(
             // Панель информации о ноде (личный чат; порт macOS DisclosureGroup
             // «Информация о ноде», по умолчанию развёрнута)
             nodeInfo?.let { node ->
+                // Состояние ноды читается в scope родителя (подписанного на
+                // uiTick) и передаётся параметрами: NodeInfoPanel с неизменными
+                // параметрами пропускается Compose (strong skipping), и её
+                // внутренние чтения session не выполняются повторно — ярлыки
+                // кнопок «замерли» бы (тот же грабли, что описаны в
+                // комментарии NodesScreen про подписку на тик)
                 NodeInfoPanel(
                     node = node,
                     manualLocked = nodeInfoManualLocked,
                     onShowOnMap = onShowOnMap,
+                    session = session,
+                    isFavorite = session.isFavorite(node.num),
+                    isMuted = session.isMuted(node.num),
+                    isIgnored = session.isIgnored(node.num),
                 )
             }
             // Баннер ответа
@@ -225,12 +307,42 @@ private fun ChatScreenScaffold(
                 ReplyBanner(target = target, onCancel = { replyTarget = null })
             }
 
+            // Полоса поиска по сообщениям: фильтр + счётчик совпадений
+            if (showSearch) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("🔍", fontSize = 14.sp)
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
+                        placeholder = { Text("Поиск по сообщениям…") },
+                        singleLine = true,
+                    )
+                    if (searchQuery.isNotBlank()) {
+                        Text(
+                            "${displayedMessages.size} ${pluralMatches(displayedMessages.size)}",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                    IconButton(onClick = {
+                        showSearch = false
+                        searchQuery = ""
+                    }) {
+                        Text("✕", fontSize = 14.sp)
+                    }
+                }
+            }
+
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                items(messages, key = { it.packetID.toLong() }) { message ->
+                items(displayedMessages, key = { it.packetID.toLong() }) { message ->
                     MessageBubble(
                         message = message,
                         senderName = if (groupMode && message.isIncoming) {
@@ -294,6 +406,23 @@ private fun ChatScreenScaffold(
                             }) {
                                 Text("⧉ Копировать")
                             }
+                            TextButton(onClick = {
+                                forwardTarget = target
+                                reactTarget = null
+                            }) {
+                                Text("➦ Переслать…")
+                            }
+                            TextButton(onClick = {
+                                reactTarget = null
+                                // Системный шеринг (порт ShareLink macOS)
+                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, target.text)
+                                }
+                                context.startActivity(Intent.createChooser(intent, "Поделиться сообщением"))
+                            }) {
+                                Text("↗ Поделиться")
+                            }
                         }
                     },
                     confirmButton = {
@@ -350,6 +479,19 @@ private fun ChatScreenScaffold(
                 reactionEmojiTarget = null
             },
             onDismiss = { reactionEmojiTarget = null },
+        )
+    }
+
+    // Пересылка: выбор назначения + редактируемый текст
+    forwardTarget?.let { msg ->
+        ForwardDialog(
+            message = msg,
+            destinations = forwardDestinations,
+            onDismiss = { forwardTarget = null },
+            onSend = { dest, text ->
+                onForwardSend(dest, text)
+                forwardTarget = null
+            },
         )
     }
 }
@@ -527,8 +669,15 @@ private fun NodeInfoPanel(
     node: MeshNode,
     manualLocked: Boolean,
     onShowOnMap: (() -> Unit)?,
+    session: MeshSession? = null,
+    // Состояние передаётся родителем параметрами (см. комментарий у вызова):
+    // внутренние чтения session в пропускаемой панели не переинвалидируются
+    isFavorite: Boolean = false,
+    isMuted: Boolean = false,
+    isIgnored: Boolean = false,
 ) {
     var expanded by remember { mutableStateOf(true) }
+    var deleteConfirm by remember { mutableStateOf(false) }
     Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
             Row(
@@ -606,9 +755,82 @@ private fun NodeInfoPanel(
                     if (it > 0f) InfoLine("Эфирное время (Tx)", "${(it * 100).toInt()}%")
                 }
                 if (node.viaMqtt) InfoLine("MQTT", "через MQTT-шлюз")
+                // Управление нодой (порт NodeActionButtons macOS) — не для своей ноды
+                if (session != null && node.num != session.myNodeNum) {
+                    Spacer(Modifier.height(4.dp))
+                    val isFav = isFavorite
+                    val isMut = isMuted
+                    val isIgn = isIgnored
+                    // Два ряда по две кнопки равной ширины (4 в ряд не
+                    // умещаются на экране телефона)
+                    Column(
+                        Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            TextButton(
+                                onClick = { session.toggleFavorite(node.num) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (isFav) "☆ Не избранное" else "⭐ Избранное",
+                                    fontSize = 12.sp, maxLines = 1)
+                            }
+                            TextButton(
+                                onClick = { session.toggleMuted(node.num) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (isMut) "🔔 Разглушить" else "🔕 Заглушить",
+                                    fontSize = 12.sp, maxLines = 1)
+                            }
+                        }
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            TextButton(
+                                onClick = { session.toggleIgnored(node.num) },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text(if (isIgn) "👁 Не игнорировать" else "🚫 Игнорировать",
+                                    fontSize = 12.sp, maxLines = 1)
+                            }
+                            TextButton(
+                                onClick = { deleteConfirm = true },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("🗑 Удалить", fontSize = 12.sp, maxLines = 1,
+                                    color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
             }
         }
+    }
+    if (deleteConfirm && session != null) {
+        AlertDialog(
+            onDismissRequest = { deleteConfirm = false },
+            title = { Text("Удалить ноду?") },
+            text = {
+                Text("Нода будет удалена из памяти рации (admin remove_by_nodenum), " +
+                    "а её история чата — на этом устройстве. Действие необратимо.")
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    session.removeNode(node.num)
+                    deleteConfirm = false
+                }) {
+                    Text("Удалить", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirm = false }) { Text("Отмена") }
+            },
+        )
     }
 }
 
@@ -726,4 +948,129 @@ private fun DrawScope.drawTelegramMotif(
             drawCircle(color, r, Offset(cx + s * 0.28f, cy))
         }
     }
+}
+
+// ---- Пересылка сообщений (порт ForwardSheet macOS) ----
+
+/** Назначение пересылаемого сообщения: личный чат узла или канал */
+private sealed class ForwardDest {
+    data class Node(val num: UInt, val label: String) : ForwardDest()
+    data class Channel(val index: Int, val label: String) : ForwardDest()
+}
+
+/** Русская плюрализация для «N совпадений/совпадение/совпадения»
+    (порт MessagePlural macOS) */
+private fun pluralMatches(n: Int): String {
+    val mod10 = n % 10
+    val mod100 = n % 100
+    return when {
+        mod10 == 1 && mod100 != 11 -> "совпадение"
+        mod10 in 2..4 && mod100 !in 12..14 -> "совпадения"
+        else -> "совпадений"
+    }
+}
+
+/** Назначения пересылки: известные ноды (без себя, избранные первыми —
+    сортировка nodesSnapshot) + включённые каналы */
+private fun buildForwardDestinations(session: MeshSession): List<ForwardDest> {
+    val result = mutableListOf<ForwardDest>()
+    for (node in session.nodesSnapshot()) {
+        result.add(ForwardDest.Node(node.num, node.displayName))
+    }
+    for (chan in session.channelsSnapshot()) {
+        if (!chan.isDisabled) result.add(ForwardDest.Channel(chan.index, chan.name))
+    }
+    return result
+}
+
+/** Dialog «Переслать сообщение»: превью оригинала, выбор назначения
+    и редактируемый текст (по умолчанию — текст оригинала; в протоколе
+    Meshtastic нет семантики forward — сообщение уходит как новое) */
+@Composable
+private fun ForwardDialog(
+    message: ChatMessage,
+    destinations: List<ForwardDest>,
+    onDismiss: () -> Unit,
+    onSend: (ForwardDest, String) -> Unit,
+) {
+    var text by remember { mutableStateOf(message.text) }
+    var selected by remember { mutableStateOf<ForwardDest?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Переслать сообщение") },
+        text = {
+            Column(Modifier.heightIn(max = 440.dp)) {
+                // Превью оригинала
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Text(
+                        message.text.take(140),
+                        fontSize = 12.sp,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(8.dp),
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("Назначение", fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.secondary)
+                LazyColumn(
+                    Modifier.weight(1f, fill = false).heightIn(max = 180.dp),
+                ) {
+                    items(destinations) { dest ->
+                        val label = when (dest) {
+                            is ForwardDest.Node -> "👤 ${dest.label}"
+                            is ForwardDest.Channel -> "👥 ${dest.label}"
+                        }
+                        Surface(
+                            color = if (selected == dest) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.15f)
+                            } else {
+                                Color.Transparent
+                            },
+                            shape = RoundedCornerShape(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { selected = dest },
+                        ) {
+                            Text(
+                                label,
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Текст сообщения") },
+                    maxLines = 4,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val dest = selected
+                    val trimmed = text.trim()
+                    if (dest != null && trimmed.isNotEmpty()) {
+                        onSend(dest, trimmed)
+                    }
+                },
+                enabled = selected != null && text.isNotBlank(),
+            ) {
+                Text("Переслать")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Отмена") }
+        },
+    )
 }

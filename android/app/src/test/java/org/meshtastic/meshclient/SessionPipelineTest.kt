@@ -2,6 +2,8 @@ package org.meshtastic.meshclient
 
 import org.meshtastic.meshc.MeshCBridge
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -294,7 +296,172 @@ class SessionPipelineTest {
         assertEquals("chan", received[1].first.text)
     }
 
+    // ---- Непрочитанные (порт этапа A macOS) ----
+
+    @Test
+    fun testUnreadCounter() {
+        session.handleFromRadioBytes(myInfoPacket(7u))
+
+        // Личные сообщения при закрытом разговоре — копятся
+        session.handleFromRadioBytes(textPacket(from = 555u, to = 7u, id = 100u, channel = 0u, text = "hi"))
+        assertEquals(1, session.unreadCount("node:555"))
+        session.handleFromRadioBytes(textPacket(from = 555u, to = 7u, id = 101u, channel = 0u, text = "hi2"))
+        assertEquals(2, session.unreadCount("node:555"))
+
+        // Открыли разговор — счётчик сброшен
+        session.markConversationRead("node:555")
+        assertEquals(0, session.unreadCount("node:555"))
+
+        // Активный разговор — новые сообщения не считаются
+        session.setActiveConversation("node:555")
+        session.handleFromRadioBytes(textPacket(from = 555u, to = 7u, id = 102u, channel = 0u, text = "hi3"))
+        assertEquals(0, session.unreadCount("node:555"))
+
+        // Broadcast в закрытый канал — ключ chan:
+        session.handleFromRadioBytes(textPacket(from = 556u, to = 0xFFFFFFFFu, id = 103u, channel = 2u, text = "chan"))
+        assertEquals(1, session.unreadCount("chan:2"))
+
+        // Реакция не считается непрочитанным
+        session.handleFromRadioBytes(reactionPacket(from = 555u, to = 7u, id = 104u, channel = 0u,
+            emoji = "👍", replyID = 100u))
+        assertEquals(0, session.unreadCount("node:555"))
+    }
+
+    @Test
+    fun testUnreadAndNodePrefsPersistence() {
+        val storeFile = File.createTempFile("meshclient-chats-test", ".json")
+        storeFile.deleteOnExit()
+        val store = ChatStore(storeFile)
+        val sessionWithStore = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        sessionWithStore.handleConnectionChanged(true)
+        sessionWithStore.handleFromRadioBytes(myInfoPacket(7u))
+        sessionWithStore.handleFromRadioBytes(textPacket(from = 555u, to = 7u, id = 100u, channel = 0u, text = "hi"))
+        sessionWithStore.toggleFavorite(999u)
+        sessionWithStore.toggleMuted(888u)
+
+        // Новая сессия на том же файле — непрочитанные и настройки восстановлены
+        val session2 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        assertEquals(1, session2.unreadCount("node:555"))
+        assertTrue(session2.isFavorite(999u))
+        assertTrue(session2.isMuted(888u))
+    }
+
+    // ---- Управление нодами (порт этапа B macOS) ----
+
+    @Test
+    fun testNodeOpEncodeAndAck() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        sent.clear()
+        session.toggleFavorite(999u)
+
+        val pkt = decodeSentPacket()
+        assertEquals(6u, pkt.portnum) // ADMIN_APP
+        assertTrue(pkt.isAdminResponse)
+        // Golden: AdminMessage{set_favorite_node=39: 999}
+        // tag (39<<3)|0 = 312 → varint B8 02; 999 → varint E7 07
+        assertArrayEquals(
+            byteArrayOf(0xB8.toByte(), 0x02, 0xE7.toByte(), 0x07),
+            pkt.payload,
+        )
+
+        assertTrue(session.isFavorite(999u)) // оптимистично
+        // ACK — состояние подтверждено
+        session.handleFromRadioBytes(routingPacket(requestID = pkt.id, errorReason = null))
+        assertTrue(session.isFavorite(999u))
+    }
+
+    @Test
+    fun testNodeOpNakRollback() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        sent.clear()
+        session.toggleIgnored(999u)
+        assertTrue(session.isIgnored(999u)) // оптимистично
+
+        val pkt = decodeSentPacket()
+        // NAK (NO_ROUTE) — откат оптимистичного состояния
+        session.handleFromRadioBytes(routingPacket(requestID = pkt.id, errorReason = 1))
+        assertFalse(session.isIgnored(999u))
+    }
+
+    @Test
+    fun testMuteToggle() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+
+        sent.clear()
+        session.toggleMuted(999u)
+        assertTrue(session.isMuted(999u)) // оптимистично: заглушено
+        val pkt = decodeSentPacket()
+        session.handleFromRadioBytes(routingPacket(requestID = pkt.id, errorReason = null))
+        assertTrue(session.isMuted(999u))
+
+        // Второй toggle — снова не заглушено
+        sent.clear()
+        session.toggleMuted(999u)
+        assertFalse(session.isMuted(999u))
+        val pkt2 = decodeSentPacket()
+        session.handleFromRadioBytes(routingPacket(requestID = pkt2.id, errorReason = null))
+        assertFalse(session.isMuted(999u))
+    }
+
+    @Test
+    fun testRemoveNodeAckWipesCacheAndHistory() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        // Нода 999: nodeinfo + история чата
+        feedNodeInfo(num = 999u, latI = null, lonI = null, alt = null,
+            hopsAway = null, battery = null, hwModel = null, role = null, longName = "doomed")
+        session.handleFromRadioBytes(textPacket(from = 999u, to = 7u, id = 100u, channel = 0u, text = "hi"))
+        assertNotNull(session.node(999u))
+        assertEquals(1, session.conversation(999u).size)
+
+        sent.clear()
+        session.removeNode(999u)
+        val pkt = decodeSentPacket()
+        // ACK — кэш ноды и история чата стёрты
+        session.handleFromRadioBytes(routingPacket(requestID = pkt.id, errorReason = null))
+        assertNull(session.node(999u))
+        assertTrue(session.conversation(999u).isEmpty())
+    }
+
+    @Test
+    fun testFavoriteNodesFirstInSnapshot() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        feedNodeInfo(num = 100u, latI = null, lonI = null, alt = null,
+            hopsAway = null, battery = null, hwModel = null, role = null, longName = "aaa")
+        feedNodeInfo(num = 200u, latI = null, lonI = null, alt = null,
+            hopsAway = null, battery = null, hwModel = null, role = null, longName = "bbb")
+        session.toggleFavorite(200u)
+
+        val snapshot = session.nodesSnapshot()
+        assertEquals(2, snapshot.size)
+        // Избранная 200 ("bbb") — первыми, несмотря на алфавит
+        assertEquals(200u, snapshot[0].num)
+    }
+
     // ---- Хелперы сборки пакетов ----
+
+    /** Последний отправленный пакет: ToRadio → FromRadio → JNI decode → событие */
+    private fun decodeSentPacket(): MeshEvent.MeshPacketEvent {
+        assertEquals("ожидался один отправленный пакет", 1, sent.size)
+        val fromRadio = wrapToRadioAsFromRadio(sent[0])
+        val json = MeshCBridge.nativeDecodeFromRadio(fromRadio)
+        assertNotNull("закодированный пакет должен декодироваться", json)
+        val event = MeshEventParser.parse(json!!)
+        assertTrue(event is MeshEvent.MeshPacketEvent)
+        return event as MeshEvent.MeshPacketEvent
+    }
 
     private fun myInfoPacket(myNodeNum: UInt): ByteArray {
         val myInfo = WireWriter().apply { u32(1, myNodeNum.toLong()) }.toByteArray()

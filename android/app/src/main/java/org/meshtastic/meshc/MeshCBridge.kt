@@ -84,6 +84,25 @@ object MeshCBridge {
         myNodeNum: Int, packetId: Int
     ): ByteArray?
 
+    /**
+     * Управление нодами: AdminMessage{field: uint32 nodeNum} — единый
+     * энкодер шести операций (номера полей — admin.proto, см. NodeOpField).
+     * Неизвестный adminField → null.
+     */
+    @JvmStatic external fun nativeEncodeAdminNodeOp(
+        myNodeNum: Int, packetId: Int, adminField: Int, nodeNum: Int
+    ): ByteArray?
+
+    /** Номера полей AdminMessage для операций над нодами (admin.proto) */
+    object NodeOpField {
+        const val REMOVE_BY_NODENUM = 38
+        const val SET_FAVORITE_NODE = 39
+        const val REMOVE_FAVORITE_NODE = 40
+        const val SET_IGNORED_NODE = 47
+        const val REMOVE_IGNORED_NODE = 48
+        const val TOGGLE_MUTED_NODE = 49
+    }
+
     // ---- Декодирование ----
 
     /**

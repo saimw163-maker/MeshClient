@@ -7,7 +7,8 @@ import java.util.Date
 
 /**
  * Персистентность истории (порт ChatStore.swift):
- * JSON-файл {direct, channels, reactions} в filesDir.
+ * JSON-файл {direct, channels, reactions, unread, nodeFavorites,
+ * nodeIgnored, nodeMuted} в filesDir.
  * org.json — встроен в Android; в JVM-тестах — артефакт org.json:json.
  */
 class ChatStore(private val file: File) {
@@ -16,6 +17,12 @@ class ChatStore(private val file: File) {
         val direct = mutableMapOf<UInt, MutableList<ChatMessage>>()
         val channels = mutableMapOf<Int, MutableList<ChatMessage>>()
         val reactions = mutableMapOf<String, MutableList<Reaction>>()
+        /** Счётчики непрочитанных ("node:N"/"chan:N" → count) */
+        val unread = mutableMapOf<String, Int>()
+        /** Настройки нод: избранное / игнорируемые / заглушённые */
+        val favorites = mutableSetOf<UInt>()
+        val ignored = mutableSetOf<UInt>()
+        val muted = mutableSetOf<UInt>()
     }
 
     fun load(): Archive {
@@ -38,6 +45,27 @@ class ChatStore(private val file: File) {
             root.optJSONObject("reactions")?.let { reactObj ->
                 for (key in reactObj.keys()) {
                     archive.reactions[key] = decodeReactions(reactObj.getJSONArray(key))
+                }
+            }
+            root.optJSONObject("unread")?.let { unreadObj ->
+                for (key in unreadObj.keys()) {
+                    val count = unreadObj.optInt(key, 0)
+                    if (count > 0) archive.unread[key] = count
+                }
+            }
+            root.optJSONArray("nodeFavorites")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optLong(i).toString().toUIntOrNull()?.let { archive.favorites.add(it) }
+                }
+            }
+            root.optJSONArray("nodeIgnored")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optLong(i).toString().toUIntOrNull()?.let { archive.ignored.add(it) }
+                }
+            }
+            root.optJSONArray("nodeMuted")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optLong(i).toString().toUIntOrNull()?.let { archive.muted.add(it) }
                 }
             }
         } catch (e: Exception) {
@@ -64,6 +92,16 @@ class ChatStore(private val file: File) {
                 reactObj.put(key, encodeReactions(reactions))
             }
             root.put("reactions", reactObj)
+            if (archive.unread.isNotEmpty()) {
+                val unreadObj = JSONObject()
+                for ((key, count) in archive.unread) {
+                    unreadObj.put(key, count)
+                }
+                root.put("unread", unreadObj)
+            }
+            root.put("nodeFavorites", JSONArray(archive.favorites.map { it.toLong() }))
+            root.put("nodeIgnored", JSONArray(archive.ignored.map { it.toLong() }))
+            root.put("nodeMuted", JSONArray(archive.muted.map { it.toLong() }))
             file.parentFile?.mkdirs()
             file.writeText(root.toString())
         } catch (e: Exception) {

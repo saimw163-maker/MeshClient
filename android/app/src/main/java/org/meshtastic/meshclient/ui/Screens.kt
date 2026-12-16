@@ -32,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -75,12 +76,35 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
         return
     }
     val session = service.session
-    val nodes = session.nodesSnapshot()
-    if (nodes.isEmpty()) {
+    val allNodes = session.nodesSnapshot()
+    if (allNodes.isEmpty()) {
         EmptyPlaceholder("Узлов пока нет — подключитесь к рации (Настройки → Устройство)")
         return
     }
+    // Поиск: имя / сокращение / user ID / !hex / номер (порт .searchable sidebar macOS)
+    var searchQuery by remember { mutableStateOf("") }
+    val nodes = if (searchQuery.isBlank()) allNodes else {
+        val q = searchQuery.trim().lowercase()
+        allNodes.filter { node ->
+            node.displayName.lowercase().contains(q) ||
+                node.shortName.lowercase().contains(q) ||
+                node.userID.lowercase().contains(q) ||
+                ("!" + "%08x".format(node.num.toLong())).contains(q) ||
+                node.num.toString().contains(q)
+        }
+    }
+    // Меню действий над нодой (долгий тап) и подтверждение удаления
+    var actionNode by remember { mutableStateOf<MeshNode?>(null) }
+    var deleteNode by remember { mutableStateOf<MeshNode?>(null) }
+
     Column(Modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            placeholder = { Text("Поиск нод…") },
+            singleLine = true,
+        )
         // Сводка «Слышу за час: X из Y» (порт сводки sidebar macOS)
         val recentCount = nodes.count { it.isRecentlyHeard() }
         Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)) {
@@ -95,25 +119,120 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
                 )
             }
         }
-        LazyColumn(Modifier.weight(1f)) {
-            items(nodes, key = { it.num.toLong() }) { node ->
-                NodeRow(
-                    node = node,
-                    lastMessage = session.conversation(node.num).lastOrNull(),
-                    onClick = { onOpenChat(node.num) },
+        if (nodes.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text(
+                    "Ничего не найдено по запросу «$searchQuery»",
+                    color = MaterialTheme.colorScheme.secondary,
                 )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            }
+        } else {
+            LazyColumn(Modifier.weight(1f)) {
+                items(nodes, key = { it.num.toLong() }) { node ->
+                    NodeRow(
+                        node = node,
+                        lastMessage = session.conversation(node.num).lastOrNull(),
+                        unread = session.unreadCount("node:${node.num}"),
+                        isFavorite = session.isFavorite(node.num),
+                        isMuted = session.isMuted(node.num),
+                        isIgnored = session.isIgnored(node.num),
+                        onClick = { onOpenChat(node.num) },
+                        onLongClick = { actionNode = node },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                }
             }
         }
     }
+
+    actionNode?.let { node ->
+        NodeActionDialog(
+            node = node,
+            isFavorite = session.isFavorite(node.num),
+            isMuted = session.isMuted(node.num),
+            isIgnored = session.isIgnored(node.num),
+            onDismiss = { actionNode = null },
+            onFavorite = { session.toggleFavorite(node.num); actionNode = null },
+            onMute = { session.toggleMuted(node.num); actionNode = null },
+            onIgnore = { session.toggleIgnored(node.num); actionNode = null },
+            onDelete = { actionNode = null; deleteNode = node },
+        )
+    }
+    deleteNode?.let { node ->
+        AlertDialog(
+            onDismissRequest = { deleteNode = null },
+            title = { Text("Удалить ноду?") },
+            text = {
+                Text("Нода будет удалена из памяти рации (admin remove_by_nodenum), " +
+                    "а её история чата — на этом устройстве. Действие необратимо.")
+            },
+            confirmButton = {
+                TextButton(onClick = { session.removeNode(node.num); deleteNode = null }) {
+                    Text("Удалить", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteNode = null }) { Text("Отмена") }
+            },
+        )
+    }
+}
+
+/** Меню действий над нодой (порт контекст-меня ConversationRow macOS) */
+@Composable
+private fun NodeActionDialog(
+    node: MeshNode,
+    isFavorite: Boolean,
+    isMuted: Boolean,
+    isIgnored: Boolean,
+    onDismiss: () -> Unit,
+    onFavorite: () -> Unit,
+    onMute: () -> Unit,
+    onIgnore: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(node.displayName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column {
+                TextButton(onClick = onFavorite) {
+                    Text(if (isFavorite) "☆ Убрать из избранного" else "⭐ В избранное")
+                }
+                TextButton(onClick = onMute) {
+                    Text(if (isMuted) "🔔 Включить уведомления" else "🔕 Заглушить уведомления")
+                }
+                TextButton(onClick = onIgnore) {
+                    Text(if (isIgnored) "👁 Прекратить игнорировать" else "🚫 Игнорировать")
+                }
+                TextButton(onClick = onDelete) {
+                    Text("🗑 Удалить ноду…", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Закрыть") }
+        },
+    )
 }
 
 @Composable
-private fun NodeRow(node: MeshNode, lastMessage: ChatMessage?, onClick: () -> Unit) {
+@OptIn(ExperimentalFoundationApi::class)
+private fun NodeRow(
+    node: MeshNode,
+    lastMessage: ChatMessage?,
+    unread: Int,
+    isFavorite: Boolean,
+    isMuted: Boolean,
+    isIgnored: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .alpha(if (isIgnored) 0.55f else 1f)
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -129,11 +248,15 @@ private fun NodeRow(node: MeshNode, lastMessage: ChatMessage?, onClick: () -> Un
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     node.displayName,
-                    fontWeight = FontWeight.Medium,
+                    fontWeight = if (unread > 0) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
+                // Маркеры: избранное / mute / игнор (порт ConversationRow macOS)
+                if (isFavorite) Text("⭐", fontSize = 11.sp)
+                if (isMuted) Text("🔕", fontSize = 11.sp)
+                if (isIgnored) Text("🚫", fontSize = 11.sp)
                 if (node.hopsAway != null) {
                     Text(
                         "  ${node.hopsAway} хоп.",
@@ -161,13 +284,32 @@ private fun NodeRow(node: MeshNode, lastMessage: ChatMessage?, onClick: () -> Un
                 )
             }
         }
-        lastMessage?.let {
-            Text(
-                timeFormat.format(it.date),
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.outline,
-                modifier = Modifier.padding(start = 8.dp),
-            )
+        Column(
+            horizontalAlignment = Alignment.End,
+            modifier = Modifier.padding(start = 8.dp),
+        ) {
+            // Бейдж непрочитанных (порт UnreadBadge macOS)
+            if (unread > 0) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(bottom = 2.dp),
+                ) {
+                    Text(
+                        if (unread > 99) "99+" else "$unread",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+            }
+            lastMessage?.let {
+                Text(
+                    timeFormat.format(it.date),
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.outline,
+                )
+            }
         }
     }
 }
@@ -203,13 +345,33 @@ fun ChannelsScreen(version: Int, onOpenChat: (Int) -> Unit) {
     }).sortedBy { it.index }
     var showCreate by remember { mutableStateOf(false) }
     var editingChannel by remember { mutableStateOf<ChannelInfo?>(null) }
+    // Поиск каналов по имени (порт .searchable sidebar macOS)
+    var searchQuery by remember { mutableStateOf("") }
+    val filteredChannels = if (searchQuery.isBlank()) channels else {
+        val q = searchQuery.trim().lowercase()
+        channels.filter { it.name.lowercase().contains(q) }
+    }
 
     Column(Modifier.fillMaxSize()) {
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+            placeholder = { Text("Поиск каналов…") },
+            singleLine = true,
+        )
         if (channels.isEmpty()) {
             EmptyPlaceholder("Каналов нет — создайте канал")
+        } else if (filteredChannels.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text(
+                    "Ничего не найдено по запросу «$searchQuery»",
+                    color = MaterialTheme.colorScheme.secondary,
+                )
+            }
         } else {
             LazyColumn(Modifier.weight(1f)) {
-                items(channels, key = { it.index.toLong() }) { channel ->
+                items(filteredChannels, key = { it.index.toLong() }) { channel ->
                     ChannelRow(
                         name = channel.name,
                         roleLabel = when (channel.roleRaw) {
@@ -218,6 +380,7 @@ fun ChannelsScreen(version: Int, onOpenChat: (Int) -> Unit) {
                             else -> "secondary"
                         },
                         lastMessage = session.channelConversation(channel.index).lastOrNull(),
+                        unread = session.unreadCount("chan:${channel.index}"),
                         onClick = { if (channel.roleRaw != 0) onOpenChat(channel.index) },
                         // Долгий тап — редактирование канала (порт macOS
                         // ChannelEditorView через pencil в GroupChatView)
@@ -263,6 +426,7 @@ private fun ChannelRow(
     name: String,
     roleLabel: String,
     lastMessage: ChatMessage?,
+    unread: Int,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -274,7 +438,7 @@ private fun ChannelRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(name, fontWeight = FontWeight.Medium)
+            Text(name, fontWeight = if (unread > 0) FontWeight.SemiBold else FontWeight.Medium)
             Text(
                 lastMessage?.text ?: "—",
                 fontSize = 12.sp,
@@ -284,6 +448,21 @@ private fun ChannelRow(
             )
         }
         Column(horizontalAlignment = Alignment.End) {
+            // Бейдж непрочитанных (порт UnreadBadge macOS)
+            if (unread > 0) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(bottom = 2.dp),
+                ) {
+                    Text(
+                        if (unread > 99) "99+" else "$unread",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+            }
             Text(
                 roleLabel,
                 fontSize = 11.sp,
