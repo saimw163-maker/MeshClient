@@ -17,6 +17,8 @@ struct ChatView: View {
     /// Поиск по сообщениям открытого чата (фильтр списка)
     @State private var showSearch = false
     @State private var searchText = ""
+    /// Сообщение, которое пересылаем (sheet выбора назначения)
+    @State private var forwardTarget: ChatMessage?
 
     private var node: MeshNode? {
         //Fallback-заглушка: панель информации показываем всегда при выборе ноды,
@@ -83,7 +85,8 @@ struct ChatView: View {
                                               session.removeMyReaction(convKey: "node:\(nodeNum)",
                                                                        targetPacketID: message.packetID,
                                                                        emoji: emoji)
-                                          })
+                                          },
+                                          onForward: { forwardTarget = message })
                                 .id(message.id)
                         }
                     }
@@ -111,6 +114,10 @@ struct ChatView: View {
         .navigationTitle(node?.displayName ?? String(format: "!%08x", nodeNum))
         .navigationSubtitle(node?.userID ?? "")
         .onAppear { inputFocused = true }
+        .sheet(item: $forwardTarget) { message in
+            ForwardSheet(message: message)
+                .environmentObject(session)
+        }
         .toolbar {
             Button {
                 showSearch.toggle()
@@ -238,6 +245,8 @@ struct MessageBubble: View {
     var onCustomReaction: (() -> Void)? = nil
     /// Снятие своей реакции (тап по чипу)
     var onToggleMine: ((String) -> Void)? = nil
+    /// «Переслать…» — открыть sheet выбора назначения
+    var onForward: (() -> Void)? = nil
 
     static let quickReactionEmojis = ["👍", "👎", "❤️", "😂", "🎉", "🔥", "✅", "❌", "❓", "🙏"]
 
@@ -361,6 +370,16 @@ struct MessageBubble: View {
                 NSPasteboard.general.setString(message.text, forType: .string)
             } label: {
                 Label("Копировать", systemImage: "doc.on.doc")
+            }
+            if let onForward {
+                Button {
+                    onForward()
+                } label: {
+                    Label("Переслать…", systemImage: "arrowshape.turn.up.right")
+                }
+            }
+            ShareLink(item: message.text) {
+                Label("Поделиться", systemImage: "square.and.arrow.up")
             }
         }
     }

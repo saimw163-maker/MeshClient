@@ -16,6 +16,8 @@ struct GroupChatView: View {
     /// Поиск по сообщениям канала (фильтр списка)
     @State private var showSearch = false
     @State private var searchText = ""
+    /// Сообщение, которое пересылаем (sheet выбора назначения)
+    @State private var forwardTarget: ChatMessage?
 
     private var channelInfo: ChannelInfo {
         session.channels[channelIndex] ?? ChannelInfo(index: channelIndex,
@@ -75,7 +77,8 @@ struct GroupChatView: View {
                                     session.removeMyReaction(convKey: "chan:\(channelIndex)",
                                                              targetPacketID: message.packetID,
                                                              emoji: emoji)
-                                }
+                                },
+                                onForward: { forwardTarget = message }
                             )
                             .id(message.id)
                         }
@@ -121,6 +124,10 @@ struct GroupChatView: View {
         }
         .sheet(isPresented: $showEditor) {
             ChannelEditorView(mode: .edit(channelInfo))
+                .environmentObject(session)
+        }
+        .sheet(item: $forwardTarget) { message in
+            ForwardSheet(message: message)
                 .environmentObject(session)
         }
     }
