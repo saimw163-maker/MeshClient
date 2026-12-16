@@ -384,6 +384,57 @@ size_t meshc_enc_admin_remove_fixed_position(uint8_t *buf, size_t cap,
     return enc_admin_packet(buf, cap, my_node_num, packet_id, admin_buf, a.len);
 }
 
+/* ---- Управление нодами ----
+   Все шесть операций одинаковой формы: AdminMessage{field: varint node_num}
+   внутри Data{ADMIN_APP, want_response} + MeshPacket{to=my_node_num}. */
+static size_t enc_admin_node_op(uint8_t *buf, size_t cap, uint32_t admin_field,
+                                uint32_t packet_id, uint32_t my_node_num,
+                                uint32_t node_num) {
+    uint8_t admin_buf[32];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_tag(&a, admin_field, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&a, node_num);
+    if (a.overflow) return 0;
+    return enc_admin_packet(buf, cap, my_node_num, packet_id, admin_buf, a.len);
+}
+
+size_t meshc_enc_admin_remove_by_nodenum(uint8_t *buf, size_t cap,
+                                         uint32_t packet_id, uint32_t my_node_num,
+                                         uint32_t node_num) {
+    return enc_admin_node_op(buf, cap, 38, packet_id, my_node_num, node_num);
+}
+
+size_t meshc_enc_admin_set_favorite_node(uint8_t *buf, size_t cap,
+                                         uint32_t packet_id, uint32_t my_node_num,
+                                         uint32_t node_num) {
+    return enc_admin_node_op(buf, cap, 39, packet_id, my_node_num, node_num);
+}
+
+size_t meshc_enc_admin_remove_favorite_node(uint8_t *buf, size_t cap,
+                                            uint32_t packet_id, uint32_t my_node_num,
+                                            uint32_t node_num) {
+    return enc_admin_node_op(buf, cap, 40, packet_id, my_node_num, node_num);
+}
+
+size_t meshc_enc_admin_set_ignored_node(uint8_t *buf, size_t cap,
+                                        uint32_t packet_id, uint32_t my_node_num,
+                                        uint32_t node_num) {
+    return enc_admin_node_op(buf, cap, 47, packet_id, my_node_num, node_num);
+}
+
+size_t meshc_enc_admin_remove_ignored_node(uint8_t *buf, size_t cap,
+                                           uint32_t packet_id, uint32_t my_node_num,
+                                           uint32_t node_num) {
+    return enc_admin_node_op(buf, cap, 48, packet_id, my_node_num, node_num);
+}
+
+size_t meshc_enc_admin_toggle_muted_node(uint8_t *buf, size_t cap,
+                                         uint32_t packet_id, uint32_t my_node_num,
+                                         uint32_t node_num) {
+    return enc_admin_node_op(buf, cap, 49, packet_id, my_node_num, node_num);
+}
+
 /* ============================ Decode ============================ */
 
 static void copy_str(char *dst, size_t dst_cap, const uint8_t *src, size_t src_len) {

@@ -382,6 +382,148 @@ static void test_event_to_json(void) {
     CHECK(n == 0, "json: переполнение → 0");
 }
 
+/* ------------------------------------------------------------------ */
+/* Управление нодами: AdminMessage{uint32}-операции — структурная      */
+/* проверка ToRadio-байтов (ToRadio → MeshPacket → Data → Admin)       */
+/* ------------------------------------------------------------------ */
+
+/* Минимальный TLV-ридер для тестов: одно поле за проход */
+typedef struct {
+    uint32_t field;
+    uint32_t wire;
+    uint64_t varint;
+    uint32_t fixed32;
+    const uint8_t *bytes;
+    size_t len;
+    bool found;
+} TestField;
+
+static bool test_read_varint(const uint8_t *buf, size_t len, size_t *pos, uint64_t *out) {
+    uint64_t v = 0;
+    int shift = 0;
+    while (*pos < len && shift <= 63) {
+        uint8_t b = buf[(*pos)++];
+        v |= (uint64_t)(b & 0x7F) << shift;
+        if ((b & 0x80) == 0) { *out = v; return true; }
+        shift += 7;
+    }
+    return false;
+}
+
+static bool test_next_field(const uint8_t *buf, size_t len, size_t *pos, TestField *f) {
+    memset(f, 0, sizeof(*f));
+    if (*pos >= len) return false;
+    uint64_t tag = 0;
+    if (!test_read_varint(buf, len, pos, &tag)) return false;
+    f->field = (uint32_t)(tag >> 3);
+    f->wire = (uint32_t)(tag & 7u);
+    if (f->wire == 0) {
+        if (!test_read_varint(buf, len, pos, &f->varint)) return false;
+    } else if (f->wire == 1) { /* fixed64 — в наших тестах не встречается */
+        if (*pos + 8 > len) return false;
+        *pos += 8;
+    } else if (f->wire == 2) {
+        uint64_t l = 0;
+        if (!test_read_varint(buf, len, pos, &l)) return false;
+        if (*pos + l > len) return false;
+        f->bytes = buf + *pos;
+        f->len = (size_t)l;
+        *pos += (size_t)l;
+    } else if (f->wire == 5) { /* fixed32 */
+        if (*pos + 4 > len) return false;
+        memcpy(&f->fixed32, buf + *pos, 4);
+        *pos += 4;
+    } else {
+        return false;
+    }
+    f->found = true;
+    return true;
+}
+
+static void test_node_admin_encoders(void) {
+    struct OpCase {
+        size_t (*enc)(uint8_t *, size_t, uint32_t, uint32_t, uint32_t);
+        uint32_t field;
+        const char *name;
+    };
+    const struct OpCase ops[] = {
+        { meshc_enc_admin_remove_by_nodenum,    38, "remove_by_nodenum" },
+        { meshc_enc_admin_set_favorite_node,    39, "set_favorite_node" },
+        { meshc_enc_admin_remove_favorite_node, 40, "remove_favorite_node" },
+        { meshc_enc_admin_set_ignored_node,     47, "set_ignored_node" },
+        { meshc_enc_admin_remove_ignored_node,  48, "remove_ignored_node" },
+        { meshc_enc_admin_toggle_muted_node,    49, "toggle_muted_node" },
+    };
+    const uint32_t MY = 0xA1B2C3D4u, NODE = 0x12345678u, PID = 0xDEADBEEFu;
+    uint8_t buf[512];
+    char name[96];
+
+    for (size_t i = 0; i < sizeof(ops) / sizeof(ops[0]); i++) {
+        size_t n = ops[i].enc(buf, sizeof(buf), PID, MY, NODE);
+        snprintf(name, sizeof(name), "%s: закодирован", ops[i].name);
+        CHECK(n > 0, name);
+        if (n == 0) continue;
+
+        /* ToRadio { packet=1 } */
+        size_t pos = 0;
+        TestField f;
+        CHECK(test_next_field(buf, n, &pos, &f) && f.found && f.field == 1 && f.wire == 2,
+              "nodeops: ToRadio.packet");
+
+        /* MeshPacket { to=2 fixed32, decoded=4 LEN, id=6 fixed32 } */
+        size_t ppos = 0;
+        /* Буфер пакета — в отдельные переменные: f перезаписывается в цикле */
+        const uint8_t *pkt = f.bytes;
+        size_t pkt_len = f.len;
+        TestField p_to, p_dec, p_id;
+        bool got_to = false, got_dec = false, got_id = false;
+        while (test_next_field(pkt, pkt_len, &ppos, &f)) {
+            if (f.field == 2 && f.wire == 5) { p_to = f; got_to = true; }
+            else if (f.field == 4 && f.wire == 2) { p_dec = f; got_dec = true; }
+            else if (f.field == 6 && f.wire == 5) { p_id = f; got_id = true; }
+        }
+        snprintf(name, sizeof(name), "%s: MeshPacket.to == my_node_num", ops[i].name);
+        CHECK(got_to && p_to.fixed32 == MY, name);
+        snprintf(name, sizeof(name), "%s: MeshPacket.id == packet_id", ops[i].name);
+        CHECK(got_id && p_id.fixed32 == PID, name);
+        snprintf(name, sizeof(name), "%s: MeshPacket.decoded есть", ops[i].name);
+        CHECK(got_dec, name);
+        if (!got_dec) continue;
+
+        /* Data { portnum=1 varint, payload=2 LEN } */
+        size_t dpos = 0;
+        uint32_t portnum = 0;
+        const uint8_t *payload = NULL;
+        size_t payload_len = 0;
+        bool got_port = false, got_payload = false;
+        while (test_next_field(p_dec.bytes, p_dec.len, &dpos, &f)) {
+            if (f.field == 1 && f.wire == 0) { portnum = (uint32_t)f.varint; got_port = true; }
+            else if (f.field == 2 && f.wire == 2) { payload = f.bytes; payload_len = f.len; got_payload = true; }
+        }
+        snprintf(name, sizeof(name), "%s: Data.portnum == ADMIN_APP", ops[i].name);
+        CHECK(got_port && portnum == MESHC_PORT_ADMIN, name);
+        snprintf(name, sizeof(name), "%s: Data.payload есть", ops[i].name);
+        CHECK(got_payload && payload_len > 0, name);
+        if (!got_payload) continue;
+
+        /* AdminMessage { field: varint NODE } — payload ровно tag+varint */
+        size_t apos = 0;
+        uint64_t tag = 0, val = 0;
+        bool ok = test_read_varint(payload, payload_len, &apos, &tag)
+               && test_read_varint(payload, payload_len, &apos, &val)
+               && apos == payload_len;
+        snprintf(name, sizeof(name), "%s: AdminMessage field == %u", ops[i].name, ops[i].field);
+        CHECK(ok && (tag >> 3) == ops[i].field && (tag & 7u) == 0, name);
+        snprintf(name, sizeof(name), "%s: AdminMessage value == node_num", ops[i].name);
+        CHECK(ok && val == NODE, name);
+
+        /* Переполнение буфера → 0 */
+        uint8_t tiny[4];
+        snprintf(name, sizeof(name), "%s: переполнение → 0", ops[i].name);
+        CHECK(ops[i].enc(tiny, sizeof(tiny), PID, MY, NODE) == 0, name);
+    }
+}
+
 int main(void) {
     printf("MeshCCtests: pure-C прогон ядра MeshC (host/Android)\n");
     test_varint_golden();
@@ -390,6 +532,7 @@ int main(void) {
     test_captured_packets();
     test_unknown_len_fields();
     test_encode_goldens();
+    test_node_admin_encoders();
     test_reaction_decode();
     test_routing_and_nodeinfo();
     test_event_to_json();

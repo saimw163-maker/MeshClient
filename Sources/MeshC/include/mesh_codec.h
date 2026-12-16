@@ -132,6 +132,32 @@ size_t meshc_enc_admin_set_fixed_position(uint8_t *buf, size_t cap,
 size_t meshc_enc_admin_remove_fixed_position(uint8_t *buf, size_t cap,
                                              uint32_t packet_id, uint32_t my_node_num);
 
+/* ---- Управление нодами (admin-операции над нодами nodedb) ----
+   Все — AdminMessage{field: uint32 node_num} своей ноде (локальный admin,
+   from==0). Номера полей — admin.proto:
+   remove_by_nodenum=38 (удалить ноду из nodedb рации),
+   set/remove_favorite_node=39/40 (избранная нода),
+   set/remove_ignored_node=47/48 (рация игнорирует пакеты ноды),
+   toggle_muted_node=49 (переключить mute-уведомления ноды). */
+size_t meshc_enc_admin_remove_by_nodenum(uint8_t *buf, size_t cap,
+                                         uint32_t packet_id, uint32_t my_node_num,
+                                         uint32_t node_num);
+size_t meshc_enc_admin_set_favorite_node(uint8_t *buf, size_t cap,
+                                         uint32_t packet_id, uint32_t my_node_num,
+                                         uint32_t node_num);
+size_t meshc_enc_admin_remove_favorite_node(uint8_t *buf, size_t cap,
+                                            uint32_t packet_id, uint32_t my_node_num,
+                                            uint32_t node_num);
+size_t meshc_enc_admin_set_ignored_node(uint8_t *buf, size_t cap,
+                                        uint32_t packet_id, uint32_t my_node_num,
+                                        uint32_t node_num);
+size_t meshc_enc_admin_remove_ignored_node(uint8_t *buf, size_t cap,
+                                           uint32_t packet_id, uint32_t my_node_num,
+                                           uint32_t node_num);
+size_t meshc_enc_admin_toggle_muted_node(uint8_t *buf, size_t cap,
+                                         uint32_t packet_id, uint32_t my_node_num,
+                                         uint32_t node_num);
+
 /* ---- Декодирование FromRadio ---- */
 
 /* Типы событий FromRadio. Именно #define, а не C-enum: Swift-импортёр
