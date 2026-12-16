@@ -1,0 +1,58 @@
+name: Release
+
+# При пуше тега v* собирает обе платформы и прикрепляет артефакты
+# к GitHub Release этого тега (создаёт, если релиза ещё нет).
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Установка NDK r27c
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "ndk;27.0.12077973"
+      - name: Сборка APK
+        run: ./gradlew --no-daemon :app:assembleDebug
+        working-directory: android
+      - name: Загрузка в релиз
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          cp android/app/build/outputs/apk/debug/app-debug.apk MeshClient-debug.apk
+          gh release create "$TAG" --title "MeshClient $TAG" --notes "См. CHANGELOG.md" 2>/dev/null || true
+          gh release upload "$TAG" MeshClient-debug.apk --clobber
+
+  macos:
+    name: macOS .app
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Сборка .app-бандла
+        run: ./Scripts/make_app.sh
+      - name: Упаковка в zip
+        run: cd build && zip -qry MeshClient-macOS.zip MeshClient.app
+      - name: Загрузка в релиз
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" --title "MeshClient $TAG" --notes "См. CHANGELOG.md" 2>/dev/null || true
+          gh release upload "$TAG" build/MeshClient-macOS.zip --clobber

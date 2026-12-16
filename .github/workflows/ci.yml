@@ -39,6 +39,16 @@ jobs:
         run: swift build -c release
       - name: MeshCTests (golden vectors + fuzz asm-vs-ref + кросс-валидация)
         run: swift run MeshCTests
+      - name: Сборка .app-бандла (make_app.sh)
+        run: ./Scripts/make_app.sh
+      - name: Упаковка .app в zip
+        run: cd build && zip -qry MeshClient-macOS.zip MeshClient.app
+      - name: Артефакт MeshClient-macOS
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeshClient-macOS
+          path: build/MeshClient-macOS.zip
+          if-no-files-found: error
 
   android:
     name: Android unit-тесты (JNI-конвейер)
