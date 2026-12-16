@@ -1,6 +1,5 @@
 import SwiftUI
 import MeshClientCore
-import MeshtasticProto
 
 /// Панель информации о подключённой рации — открывается кликом
 /// по строке устройства в секции «Устройство»

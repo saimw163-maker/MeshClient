@@ -1,6 +1,5 @@
 import SwiftUI
 import MeshClientCore
-import MeshtasticProto
 
 /// Настройки устройства (рации): имя узла, Bluetooth, LoRa.
 /// Сохранение — AdminMessage{set_owner / set_config} на локальную рацию.

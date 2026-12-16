@@ -173,7 +173,7 @@ final class MeshtasticBLE: NSObject {
 
     private func pumpWriteQueue() {
         guard !isWriting, !writeQueue.isEmpty,
-              let p = peripheral, let char = toRadioChar else { return }
+              let p = peripheral, toRadioChar != nil else { return }
         isWriting = true
         let chunkSize = max(20, p.maximumWriteValueLength(for: .withResponse) - 3)
         while !writeQueue.isEmpty {
