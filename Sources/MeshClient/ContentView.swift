@@ -188,6 +188,8 @@ struct ChannelRow: View {
         return false
     }
 
+    private var unread: Int { session.unreadCount("chan:\(info.index)") }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
@@ -196,7 +198,7 @@ struct ChannelRow: View {
                     .foregroundStyle(.secondary)
                 Text(info.name)
                     .font(.body)
-                    .fontWeight(isSelected ? .semibold : .regular)
+                    .fontWeight(isSelected || unread > 0 ? .semibold : .regular)
                     .lineLimit(1)
                 if info.isPrimary {
                     Text("primary")
@@ -206,6 +208,9 @@ struct ChannelRow: View {
                         .background(Capsule().fill(Color.secondary.opacity(0.15)))
                 }
                 Spacer()
+                if unread > 0 {
+                    UnreadBadge(count: unread)
+                }
                 if let lastMessage {
                     Text(lastMessage.date, style: .time)
                         .font(.caption2)
@@ -344,6 +349,8 @@ struct ConversationRow: View {
         session.highlightedNodeNum == nodeNum
     }
 
+    private var unread: Int { session.unreadCount("node:\(nodeNum)") }
+
     private var title: String {
         node?.displayName ?? String(format: "!%08x", nodeNum)
     }
@@ -361,7 +368,7 @@ struct ConversationRow: View {
                               : "Позиция/nodeinfo не слышался за последний час")
                     Text(title)
                         .font(.body)
-                        .fontWeight(isSelected ? .semibold : .regular)
+                        .fontWeight(isSelected || unread > 0 ? .semibold : .regular)
                         .lineLimit(1)
                     if let hops = node?.hopsAway {
                         Text("\(hops) хоп.")
@@ -382,6 +389,9 @@ struct ConversationRow: View {
                     }
                 }
                 Spacer()
+                if unread > 0 {
+                    UnreadBadge(count: unread)
+                }
                 if let lastMessage {
                     Text(lastMessage.date, style: .time)
                         .font(.caption2)
@@ -466,5 +476,18 @@ struct DetailPlaceholder: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 380)
         }
+    }
+}
+
+/// Бейдж счётчика непрочитанных сообщений (sidebar)
+struct UnreadBadge: View {
+    let count: Int
+    var body: some View {
+        Text(count > 99 ? "99+" : "\(count)")
+            .font(.caption2.bold())
+            .foregroundStyle(.white)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(Capsule().fill(Color.accentColor))
     }
 }

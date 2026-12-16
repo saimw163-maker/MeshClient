@@ -30,6 +30,9 @@ public final class MeshSession: ObservableObject {
     @Published public var selection: ChatSelection?
     /// Сообщения групповых чатов по каналам (индекс канала → сообщения)
     @Published public var channelMessages: [Int32: [ChatMessage]] = [:]
+    /// Счётчики непрочитанных: "node:N" / "chan:N" → число входящих,
+    /// полученных пока чат был закрыт. Сбрасывается при открытии чата.
+    @Published public var unreadCounts: [String: Int] = [:]
     /// Tapback-реакции: ключ "<convKey>|<targetPacketID>" → список реакций
     @Published public var reactions: [String: [Reaction]] = [:]
     @Published public var lastError: String?
@@ -87,6 +90,7 @@ public final class MeshSession: ObservableObject {
         conversations = archive.direct
         channelMessages = archive.channels
         reactions = archive.reactions
+        unreadCounts = archive.unread
 
         // Выделение в sidebar отдельно от правой панели:
         // .node → подсветить ноду; .map → сохранить подсветку ноды;
@@ -98,6 +102,11 @@ public final class MeshSession: ObservableObject {
                 switch newValue {
                 case .node(let num):
                     self.highlightedNodeNum = num
+                    // Открыли личный чат — его непрочитанные обнулены
+                    self.unreadCounts["node:\(num)"] = nil
+                case .channel(let index):
+                    // Открыли групповой чат канала
+                    self.unreadCounts["chan:\(index)"] = nil
                 case .map:
                     break // карта открыта — выделение ноды сохраняем
                 default:
@@ -839,16 +848,16 @@ public final class MeshSession: ObservableObject {
             guard let payload = evt.pkt_payload else { return }
             let payloadData = Data(bytes: payload, count: evt.pkt_payload_len)
             guard let text = String(data: payloadData, encoding: .utf8) else { return }
+            let convKey = evt.pkt_to == MESHC_BROADCAST_ADDR
+                ? "chan:\(Int32(truncatingIfNeeded: evt.pkt_channel))"
+                : "node:\(evt.pkt_from)"
             // Tapback-реакция: Data.emoji != 0 + reply_id != 0 (формат web/Android)
             if evt.pkt_emoji_flag != 0, evt.pkt_reply_id != 0 {
-                let convKey = evt.pkt_to == MESHC_BROADCAST_ADDR
-                    ? "chan:\(Int32(truncatingIfNeeded: evt.pkt_channel))"
-                    : "node:\(evt.pkt_from)"
                 addReaction(convKey: convKey, targetPacketID: evt.pkt_reply_id,
                             Reaction(emoji: text, fromNode: evt.pkt_from,
                                      packetID: evt.pkt_id, date: Date(), status: .delivered))
                 Diagnostics.log("reaction: received \(text) from \(evt.pkt_from) → target \(evt.pkt_reply_id) (\(convKey))")
-                return
+                return // реакции не считаем непрочитанными
             }
             let msg = ChatMessage(packetID: evt.pkt_id,
                                   fromNode: evt.pkt_from,
@@ -862,6 +871,11 @@ public final class MeshSession: ObservableObject {
                 appendChannelMessage(msg, channel: Int32(truncatingIfNeeded: evt.pkt_channel))
             } else {
                 appendMessage(msg, to: evt.pkt_from)
+            }
+            // Непрочитанные: считаем, если разговор не открыт в правой панели
+            if !isConversationOpen(convKey) {
+                unreadCounts[convKey, default: 0] += 1
+                Diagnostics.log("unread: \(convKey) → \(unreadCounts[convKey] ?? 0)")
             }
 
         case UInt32(MESHC_PORT_ROUTING):
@@ -1000,7 +1014,24 @@ public final class MeshSession: ObservableObject {
     }
 
     private func persist() {
-        store.save(direct: conversations, channels: channelMessages, reactions: reactions)
+        store.save(direct: conversations, channels: channelMessages, reactions: reactions,
+                   unread: unreadCounts)
+    }
+
+    // MARK: Непрочитанные
+
+    /// Число непрочитанных в разговоре (ключ "node:N" / "chan:N")
+    public func unreadCount(_ convKey: String) -> Int {
+        unreadCounts[convKey] ?? 0
+    }
+
+    /// Разговор открыт в правой панели сейчас (не считаем непрочитанными)
+    private func isConversationOpen(_ convKey: String) -> Bool {
+        switch selection {
+        case .node(let num): return convKey == "node:\(num)"
+        case .channel(let index): return convKey == "chan:\(index)"
+        case .device, .map, nil: return false
+        }
     }
 
     // MARK: Реакции (tapback)
