@@ -56,8 +56,8 @@
   позиция), редактирование каналов, история чатов в JSON,
   авто-reconnect, классификация pairing-ошибок (код 133 и др.).
 
-[0.5.0]: https://github.com/OWNER/MeshClient/commits/main
-[0.4.0]: https://github.com/OWNER/MeshClient/commits/main
-[0.3.0]: https://github.com/OWNER/MeshClient/commits/main
-[0.2.0]: https://github.com/OWNER/MeshClient/commits/main
-[0.1.0]: https://github.com/OWNER/MeshClient/commits/main
+[0.5.0]: https://github.com/saimw163-maker/MeshClient/commits/main
+[0.4.0]: https://github.com/saimw163-maker/MeshClient/commits/main
+[0.3.0]: https://github.com/saimw163-maker/MeshClient/commits/main
+[0.2.0]: https://github.com/saimw163-maker/MeshClient/commits/main
+[0.1.0]: https://github.com/saimw163-maker/MeshClient/commits/main

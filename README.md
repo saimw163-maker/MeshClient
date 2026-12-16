@@ -3,7 +3,7 @@
 English version: [README.en.md](README.en.md)
 
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
-[![CI](https://img.shields.io/badge/CI-GitHub%20Actions-lightgrey.svg)](.github/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/saimw163-maker/MeshClient/ci.yml?branch=main)](https://github.com/saimw163-maker/MeshClient/actions/workflows/ci.yml)
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B-black.svg?logo=apple)](#)
 [![Android 8+](https://img.shields.io/badge/Android-8%2B-3DDC84.svg?logo=android&logoColor=white)](#)
 
