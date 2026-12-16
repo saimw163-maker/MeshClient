@@ -134,6 +134,7 @@ struct SidebarView: View {
     }
 
     /// Узлы, отфильтрованные поиском (имя / сокращение / user ID / номер)
+    /// (+ модель железа и роль — «tbeam», «heltec», «router»…)
     private var filteredNodes: [MeshNode] {
         let all = visibleNodes
         guard !searchText.isEmpty else { return all }
@@ -144,6 +145,8 @@ struct SidebarView: View {
                 || node.userID.lowercased().contains(q)
                 || node.nodeIDString.lowercased().contains(q)
                 || String(node.num).contains(q)
+                || node.hwModelText?.lowercased().contains(q) == true
+                || node.roleText?.lowercased().contains(q) == true
         }
     }
 

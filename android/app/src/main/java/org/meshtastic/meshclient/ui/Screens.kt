@@ -81,7 +81,9 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
         EmptyPlaceholder("Узлов пока нет — подключитесь к рации (Настройки → Устройство)")
         return
     }
-    // Поиск: имя / сокращение / user ID / !hex / номер (порт .searchable sidebar macOS)
+    // Поиск: имя / сокращение / user ID / !hex / номер / модель железа / роль
+    // (порт .searchable sidebar macOS + поиск по hwModel/role — модель часто
+    // ищут: «tbeam», «heltec»…)
     var searchQuery by remember { mutableStateOf("") }
     val nodes = if (searchQuery.isBlank()) allNodes else {
         val q = searchQuery.trim().lowercase()
@@ -90,7 +92,9 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
                 node.shortName.lowercase().contains(q) ||
                 node.userID.lowercase().contains(q) ||
                 ("!" + "%08x".format(node.num.toLong())).contains(q) ||
-                node.num.toString().contains(q)
+                node.num.toString().contains(q) ||
+                node.hwModelText?.lowercase()?.contains(q) == true ||
+                node.roleText?.lowercase()?.contains(q) == true
         }
     }
     // Меню действий над нодой (долгий тап) и подтверждение удаления
