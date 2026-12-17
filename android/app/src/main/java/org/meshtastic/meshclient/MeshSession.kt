@@ -556,8 +556,12 @@ class MeshSession(
                         tracerouteTimeouts[trNode]?.invoke()
                         tracerouteTimeouts.remove(trNode)
                         val text = routingErrorText(errorReason)
-                        nodes[trNode]?.tracerouteError = text
-                        nodes[trNode]?.traceroutePending = false
+                        // Новый экземпляр (copy): Compose strong skipping
+                        // сравнивает параметр-ноду по значению — мутация
+                        // того же экземпляра не перерисует панель
+                        nodes[trNode]?.let {
+                            nodes[trNode] = it.copy(tracerouteError = text, traceroutePending = false)
+                        }
                         lastError = "Маршрут не построен: $text"
                         statusText = "Маршрут не построен"
                         Diagnostics.log("traceroute NAK для пакета $requestID: $text [MeshC]")
@@ -685,8 +689,10 @@ class MeshSession(
         }
         transport.send(encoded)
         pendingTraceroutes[packetID] = nodeNum
-        nodes[nodeNum]?.tracerouteError = null
-        nodes[nodeNum]?.traceroutePending = true
+        // Новый экземпляр (copy) — см. комментарий в обработчике NAK:
+        // иначе спиннер «Построение маршрута…» не отобразится (strong skipping)
+        val cur = nodes[nodeNum] ?: MeshNode(num = nodeNum, userID = "!%08x".format(nodeNum.toLong()))
+        nodes[nodeNum] = cur.copy(tracerouteError = null, traceroutePending = true)
         // Таймаут: ответ ноды может идти десятки секунд (mesh-маршрутизация);
         // через 30 с без ответа считаем ноду офлайн и показываем причину
         tracerouteTimeouts[nodeNum]?.invoke()
@@ -695,8 +701,12 @@ class MeshSession(
                 tracerouteTimeouts.remove(nodeNum)
                 if (pendingTraceroutes.values.none { it == nodeNum }) return@synchronized
                 pendingTraceroutes.entries.removeAll { it.value == nodeNum }
-                nodes[nodeNum]?.tracerouteError = "Ответ не получен — нода, похоже, офлайн"
-                nodes[nodeNum]?.traceroutePending = false
+                nodes[nodeNum]?.let {
+                    nodes[nodeNum] = it.copy(
+                        tracerouteError = "Ответ не получен — нода, похоже, офлайн",
+                        traceroutePending = false,
+                    )
+                }
                 statusText = "Маршрут не получен — нода, похоже, офлайн"
                 Diagnostics.log("MeshSession: traceroute timeout !%08x [MeshC]".format(nodeNum.toLong()))
             }
@@ -722,11 +732,12 @@ class MeshSession(
             addAll(route)
             add(pkt.from)
         }
-        node.tracerouteRoute = fullRoute
-        node.tracerouteError = null
-        node.traceroutePending = false
-        node.tracerouteAt = Date()
-        nodes[nodeNum] = node
+        nodes[nodeNum] = node.copy(
+            tracerouteRoute = fullRoute,
+            tracerouteError = null,
+            traceroutePending = false,
+            tracerouteAt = Date(),
+        )
         pendingTraceroutes.entries.removeAll { it.value == nodeNum }
         tracerouteTimeouts[nodeNum]?.invoke()
         tracerouteTimeouts.remove(nodeNum)
