@@ -27,6 +27,8 @@ public struct MeshNode: Identifiable, Hashable {
     public var tracerouteRoute: [UInt32]?
     /// Когда запрошен/получен маршрут
     public var tracerouteAt: Date?
+    /// Причина, по которой маршрут не построен (traceroute NAK)
+    public var tracerouteError: String?
     public var hwModelText: String?
     public var roleText: String?
     public var viaMqtt = false

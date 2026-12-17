@@ -484,6 +484,11 @@ struct NodeInfoPanel: View {
                             .foregroundStyle(.tertiary)
                     }
                 }
+                if let err = node.tracerouteError {
+                    Text("Маршрут не построен: \(err)")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
                 Button("Запросить маршрут") {
                     session.sendTraceroute(to: node.num)
                 }

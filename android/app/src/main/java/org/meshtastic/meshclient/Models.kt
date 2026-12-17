@@ -41,6 +41,8 @@ data class MeshNode(
     var tracerouteRoute: List<UInt>? = null,
     /** Когда запрошен/получен маршрут */
     var tracerouteAt: Date? = null,
+    /** Причина, по которой маршрут не построен (traceroute NAK) */
+    var tracerouteError: String? = null,
     var hwModelText: String? = null,
     var roleText: String? = null,
     var viaMqtt: Boolean = false,

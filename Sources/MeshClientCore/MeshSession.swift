@@ -85,6 +85,8 @@ public final class MeshSession: ObservableObject {
     private var configRefreshTask: Task<Void, Never>?
     /// Страховка от зависшего перезапроса базы узлов (таймаут 30 с)
     private var nodeDbRefreshTimeoutTask: Task<Void, Never>?
+    /// Идущие traceroute-запросы: packetID → номер ноды
+    private var pendingTraceroutes: [UInt32: UInt32] = [:]
     /// packetID → номер узла собеседника (для обновления статуса доставки)
     private var pendingAcks: [UInt32: UInt32] = [:]
     /// packetID → описание админ-запроса (для корреляции ACK/NAK на set_channel и пр.)
@@ -1100,6 +1102,21 @@ public final class MeshSession: ObservableObject {
                 }
                 return
             }
+
+            // Трассировка: NAK на traceroute-запрос — причина в панель ноды
+            if let trNode = pendingTraceroutes[requestID] {
+                pendingTraceroutes.removeValue(forKey: requestID)
+                if let errorReason, errorReason != 0 {
+                    let text = routingErrorText(errorReason)
+                    if var nodeObj = nodes[trNode] {
+                        nodeObj.tracerouteError = text
+                        nodes[trNode] = nodeObj
+                    }
+                    statusText = "Маршрут не построен: \(text)"
+                    Diagnostics.log("traceroute NAK для пакета \(requestID): \(text) [MeshC]")
+                }
+                return
+            }
             guard let nodeNum = pendingAcks[requestID] else { return }
             if let errorReason, errorReason != 0 {
                 let isRemote = evt.pkt_from != myNodeNum
@@ -1141,6 +1158,9 @@ public final class MeshSession: ObservableObject {
             Diagnostics.log("admin response: \(evt.pkt_payload_len) bytes [MeshC]")
 
         default:
+            if evt.pkt_portnum != UInt32(MESHC_PORT_NODEINFO) {
+                Diagnostics.log("MeshSession: необработанный portnum \(evt.pkt_portnum) (\(evt.pkt_payload_len) bytes) [MeshC]")
+            }
             break // position, nodeinfo и т.п. — позже
         }
     }
@@ -1211,6 +1231,11 @@ public final class MeshSession: ObservableObject {
             return
         }
         ble.send(Data(buf.prefix(n)))
+        pendingTraceroutes[packetID] = nodeNum
+        if var nodeObj = nodes[nodeNum] {
+            nodeObj.tracerouteError = nil
+            nodes[nodeNum] = nodeObj
+        }
         statusText = "Запрашиваю маршрут до \(String(format: "!%08x", nodeNum))…"
         Diagnostics.log(String(format: "MeshSession: traceroute-запрос до %@ [MeshC]",
                                String(format: "!%08x", nodeNum)))
@@ -1223,11 +1248,19 @@ public final class MeshSession: ObservableObject {
         let nodeNum = evt.pkt_from
         var node = nodes[nodeNum] ?? MeshNode(num: nodeNum, longName: "", shortName: "",
                                               userID: String(format: "!%08x", nodeNum), lastHeard: nil)
-        node.tracerouteRoute = Self.routeSlice(evt.route, evt.route_count)
+        // Полный маршрут: [куда шёл ответ] + хопы RouteDiscovery + [кто ответил]
+        // (семантика официального клиента meshtastic-python: to → route → from)
+        var fullRoute: [UInt32] = []
+        if evt.pkt_to != 0 { fullRoute.append(evt.pkt_to) }
+        fullRoute.append(contentsOf: Self.routeSlice(evt.route, evt.route_count))
+        fullRoute.append(evt.pkt_from)
+        node.tracerouteRoute = fullRoute
+        node.tracerouteError = nil
         node.tracerouteAt = Date()
         nodes[nodeNum] = node
+        pendingTraceroutes = pendingTraceroutes.filter { $0.value != nodeNum }
         let hops = evt.route_count
-        Diagnostics.log(String(format: "traceroute: %@ — маршрут из %u нод [MeshC]",
+        Diagnostics.log(String(format: "traceroute: %@ — маршрут из %u хопов [MeshC]",
                                String(format: "!%08x", nodeNum), hops))
     }
 

@@ -167,8 +167,8 @@ class SessionPipelineTest {
             bytes(2, rd)   // Data.payload = RouteDiscovery
         }.toByteArray()
         val pkt = WireWriter()
-        pkt.fixed32Field(1, 777u)           // from
-        pkt.fixed32Field(2, 0xFFFFFFFFu)    // to broadcast
+        pkt.fixed32Field(1, 777u)           // from (respondent)
+        pkt.fixed32Field(2, 42u)            // to (requester)
         pkt.fixed32Field(6, 31u)            // id
         pkt.bytes(4, data)                  // decoded
         session.handleFromRadioBytes(
@@ -177,7 +177,8 @@ class SessionPipelineTest {
 
         val node = session.node(777u)
         assertNotNull(node)
-        assertEquals(listOf(111u, 222u, 333u), node!!.tracerouteRoute)
+        // Full route: [to] + route + [from] (semantics of the meshtastic-python client)
+        assertEquals(listOf(42u, 111u, 222u, 333u, 777u), node!!.tracerouteRoute)
         assertNotNull(node.tracerouteAt)
     }
 

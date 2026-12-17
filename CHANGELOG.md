@@ -9,11 +9,14 @@
 - **Трассировка маршрута до ноды через mesh (macOS + Android)**: кнопка
   «Запросить маршрут» в панели информации о ноде отправляет
   TRACEROUTE_APP-запрос (portnum 70, want_response); ответ ноды приходит
-  как RouteDiscovery{route} — маршрут (имена нод через « → ») и время
-  запроса показываются в панели. MeshC: энкодер/декодер RouteDiscovery
-  (принимает обе wire-формы repeated fixed32 — packed по умолчанию
-  proto3 и unpacked от nanopb/прошивки), JSON для JNI; JNI-мост:
-  nativeEncodeTracerouteRequest. Тесты: кросс-валидация MeshC ↔
+  как RouteDiscovery{route} — полный маршрут ([куда шёл ответ] + хопы +
+  [кто ответил], семантика официального клиента meshtastic-python) с
+  именами нод и временем запроса показывается в панели; при NAK
+  показывается причина («Маршрут не построен: …»). MeshC: энкодер/декодер
+  RouteDiscovery (принимает обе wire-формы repeated fixed32 — packed по
+  умолчанию proto3 и unpacked от nanopb/прошивки), JSON для JNI;
+  JNI-мост: nativeEncodeTracerouteRequest. Необработанные portnum
+  логируются в диагностику. Тесты: кросс-валидация MeshC ↔
   SwiftProtobuf (запрос + packed-маршрут), C-голдины декодирования и
   JSON, +1 пайплайн-тест Android.
 - **Принудительное обновление базы узлов с рации по кнопке (macOS +

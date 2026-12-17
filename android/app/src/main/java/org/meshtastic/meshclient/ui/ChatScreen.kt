@@ -759,6 +759,7 @@ private fun NodeInfoPanel(
                         node.tracerouteAt?.let { InfoLine("Маршрут запрошен", formatLastHeard(it)) }
                     }
                 }
+                node.tracerouteError?.let { InfoLine("Маршрут не построен", it) }
                 if (session != null) {
                     TextButton(
                         onClick = { session.sendTraceroute(node.num) },

@@ -97,6 +97,8 @@ class MeshSession(
     private var configRefreshCancel: (() -> Unit)? = null
     /** Страховка от зависшего перезапроса базы узлов (таймаут 30 с) */
     private var nodeDbRefreshCancel: (() -> Unit)? = null
+    /** Идущие traceroute-запросы: packetID → номер ноды */
+    private val pendingTraceroutes = mutableMapOf<UInt, UInt>()
 
     private val nodes = mutableMapOf<UInt, MeshNode>()
     private val channels = mutableMapOf<Int, ChannelInfo>()
@@ -544,6 +546,19 @@ class MeshSession(
                     return
                 }
 
+                // Трассировка: NAK на traceroute-запрос — причина в панель ноды
+                pendingTraceroutes[requestID]?.let { trNode ->
+                    pendingTraceroutes.remove(requestID)
+                    if (errorReason != null && errorReason != 0) {
+                        val text = routingErrorText(errorReason)
+                        nodes[trNode]?.tracerouteError = text
+                        lastError = "Маршрут не построен: $text"
+                        statusText = "Маршрут не построен"
+                        Diagnostics.log("traceroute NAK для пакета $requestID: $text [MeshC]")
+                    }
+                    return
+                }
+
                 val nodeNum = pendingAcks[requestID] ?: return
                 if (errorReason != null && errorReason != 0) {
                     val isRemote = pkt.from != myNodeNum
@@ -584,7 +599,10 @@ class MeshSession(
                 Diagnostics.log("admin response: ${pkt.payload.size} bytes [MeshC]")
             }
 
-            else -> {} // position, nodeinfo и т.п. — позже
+            MeshEventParser.PORT_NODEINFO -> {} // nodeinfo-пакеты — база грузится через node_info-события
+            else -> {
+                Diagnostics.log("MeshSession: необработанный portnum ${pkt.portnum} (${pkt.payload.size} bytes) [MeshC]")
+            }
         }
     }
 
@@ -653,6 +671,8 @@ class MeshSession(
             return
         }
         transport.send(encoded)
+        pendingTraceroutes[packetID] = nodeNum
+        nodes[nodeNum]?.tracerouteError = null
         statusText = "Запрашиваю маршрут до !%08x…".format(nodeNum.toLong())
         notifyChanged()
     }
@@ -667,10 +687,19 @@ class MeshSession(
             num = nodeNum,
             userID = "!%08x".format(nodeNum.toLong()),
         )
-        node.tracerouteRoute = route
+        // Полный маршрут: [куда шёл ответ] + хопы RouteDiscovery + [кто ответил]
+        // (семантика официального клиента meshtastic-python: to → route → from)
+        val fullRoute = buildList {
+            if (pkt.to != 0u) add(pkt.to)
+            addAll(route)
+            add(pkt.from)
+        }
+        node.tracerouteRoute = fullRoute
+        node.tracerouteError = null
         node.tracerouteAt = Date()
         nodes[nodeNum] = node
-        Diagnostics.log("traceroute: !%08x — маршрут из %d нод [MeshC]".format(nodeNum.toLong(), route.size))
+        pendingTraceroutes.entries.removeAll { it.value == nodeNum }
+        Diagnostics.log("traceroute: !%08x — маршрут из %d хопов [MeshC]".format(nodeNum.toLong(), route.size))
     }
 
     // MARK: Отправка сообщений
