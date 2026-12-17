@@ -1115,6 +1115,7 @@ public final class MeshSession: ObservableObject {
                     let text = routingErrorText(errorReason)
                     if var nodeObj = nodes[trNode] {
                         nodeObj.tracerouteError = text
+                        nodeObj.traceroutePending = false
                         nodes[trNode] = nodeObj
                     }
                     statusText = "Маршрут не построен: \(text)"
@@ -1244,6 +1245,7 @@ public final class MeshSession: ObservableObject {
         pendingTraceroutes[packetID] = nodeNum
         if var nodeObj = nodes[nodeNum] {
             nodeObj.tracerouteError = nil
+            nodeObj.traceroutePending = true
             nodes[nodeNum] = nodeObj
         }
         // Таймаут: ответ ноды может идти десятки секунд (mesh-маршрутизация);
@@ -1259,6 +1261,7 @@ public final class MeshSession: ObservableObject {
                 self.pendingTraceroutes = self.pendingTraceroutes.filter { $0.value != nodeNum }
                 if var nodeObj = self.nodes[nodeNum] {
                     nodeObj.tracerouteError = "Ответ не получен — нода, похоже, офлайн"
+                    nodeObj.traceroutePending = false
                     self.nodes[nodeNum] = nodeObj
                 }
                 self.statusText = "Маршрут не получен — нода, похоже, офлайн"
@@ -1286,6 +1289,7 @@ public final class MeshSession: ObservableObject {
         fullRoute.append(evt.pkt_from)
         node.tracerouteRoute = fullRoute
         node.tracerouteError = nil
+        node.traceroutePending = false
         node.tracerouteAt = Date()
         nodes[nodeNum] = node
         pendingTraceroutes = pendingTraceroutes.filter { $0.value != nodeNum }

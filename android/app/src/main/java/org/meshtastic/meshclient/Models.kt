@@ -43,6 +43,8 @@ data class MeshNode(
     var tracerouteAt: Date? = null,
     /** Причина, по которой маршрут не построен (traceroute NAK) */
     var tracerouteError: String? = null,
+    /** Идёт построение маршрута (запрос отправлен, ответ ещё не пришёл) */
+    var traceroutePending: Boolean = false,
     var hwModelText: String? = null,
     var roleText: String? = null,
     var viaMqtt: Boolean = false,

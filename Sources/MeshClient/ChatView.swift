@@ -470,6 +470,14 @@ struct NodeInfoPanel: View {
 
             // Трассировка (TRACEROUTE_APP): маршрут до ноды через mesh
             VStack(alignment: .leading, spacing: 4) {
+                if node.traceroutePending {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Построение маршрута до \(node.displayName)…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 if let route = node.tracerouteRoute, !route.isEmpty {
                     HStack(spacing: 4) {
                         Text("Маршрут").foregroundStyle(.secondary)
@@ -493,7 +501,7 @@ struct NodeInfoPanel: View {
                     session.sendTraceroute(to: node.num)
                 }
                 .font(.caption)
-                .disabled(session.state != .connected)
+                .disabled(session.state != .connected || node.traceroutePending)
             }
 
             // Управление нодой — не для своей ноды

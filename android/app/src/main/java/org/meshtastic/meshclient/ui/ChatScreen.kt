@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -750,6 +752,20 @@ private fun NodeInfoPanel(
                 // последнего пакета (порт TelemetryInfoGrid.swift)
                 TelemetryInfoRows(node)
                 // Трассировка (TRACEROUTE_APP): маршрут до ноды через mesh
+                if (node.traceroutePending) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Text(
+                            "Построение маршрута…",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                }
                 node.tracerouteRoute?.let { route ->
                     if (route.isNotEmpty()) {
                         val names = route.joinToString(" → ") { num ->
@@ -763,7 +779,7 @@ private fun NodeInfoPanel(
                 if (session != null) {
                     TextButton(
                         onClick = { session.sendTraceroute(node.num) },
-                        enabled = session.connected,
+                        enabled = session.connected && !node.traceroutePending,
                     ) {
                         Text("Запросить маршрут", fontSize = 12.sp)
                     }
