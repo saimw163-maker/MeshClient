@@ -456,23 +456,17 @@ struct NodeInfoPanel: View {
                 if node.channel > 0 {
                     infoRow("Канал", "индекс \(node.channel)")
                 }
-                if let battery = node.batteryText {
-                    infoRow("Батарея", battery)
-                }
-                if let voltage = node.voltage, voltage > 0 {
-                    infoRow("Напряжение", String(format: "%.2f V", voltage))
-                }
-                if let util = node.channelUtilization, util > 0 {
-                    infoRow("Загрузка канала", String(format: "%.0f%%", util * 100))
-                }
-                if let airtime = node.airUtilTx, airtime > 0 {
-                    infoRow("Эфирное время (Tx)", String(format: "%.1f%%", airtime * 100))
-                }
                 if node.viaMqtt {
                     infoRow("MQTT", "через MQTT-шлюз")
                 }
             } // Grid
             .font(.callout)
+
+            // Телеметрия (метрики устройства, окружение, питание,
+            // время последнего TELEMETRY_APP-пакета)
+            if TelemetryInfoGrid.hasData(node) {
+                TelemetryInfoGrid(node: node)
+            }
 
             // Управление нодой — не для своей ноды
             if node.num != session.myNodeNum {

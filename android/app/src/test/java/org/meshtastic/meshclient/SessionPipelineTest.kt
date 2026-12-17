@@ -91,6 +91,44 @@ class SessionPipelineTest {
     }
 
     @Test
+    fun testTelemetryDeviceAndEnvironment() {
+        // TELEMETRY_APP DeviceMetrics: battery=87, voltage≈4.05, uptime=9370
+        val devMetrics = WireWriter().apply {
+            u32(1, 87)                                   // battery_level
+            fixed32Field(2, 4.05f.toRawBits().toUInt())  // voltage
+            fixed32Field(3, 0.123f.toRawBits().toUInt()) // channel_utilization
+            fixed32Field(4, 0.032f.toRawBits().toUInt()) // air_util_tx
+            u32(5, 9370)                                 // uptime_seconds
+        }.toByteArray()
+        val telDevice = WireWriter().apply { bytes(2, devMetrics) }.toByteArray()
+        session.handleFromRadioBytes(telemetryPacket(from = 999u, telemetry = telDevice))
+
+        val node = session.node(999u)
+        assertNotNull(node)
+        assertEquals(87u, node!!.batteryLevel)
+        assertEquals(9370u, node.uptimeSeconds)
+        assertEquals(4.05f, node.voltage!!, 1e-4f)
+        assertNotNull(node.telemetry)
+
+        // EnvironmentMetrics: temperature=21.5, humidity=48.25, iaq=75
+        val envMetrics = WireWriter().apply {
+            fixed32Field(1, 21.5f.toRawBits().toUInt())
+            fixed32Field(2, 48.25f.toRawBits().toUInt())
+            u32(7, 75)
+        }.toByteArray()
+        val telEnv = WireWriter().apply { bytes(3, envMetrics) }.toByteArray()
+        session.handleFromRadioBytes(telemetryPacket(from = 999u, telemetry = telEnv))
+
+        val tel = session.node(999u)!!.telemetry
+        assertNotNull(tel)
+        assertEquals(21.5f, tel!!.temperature!!, 1e-3f)
+        assertEquals(48.25f, tel.humidity!!, 1e-3f)
+        assertEquals(75u, tel.iaq)
+        // Метрики устройства сохраняются после env-пакета
+        assertEquals(87u, session.node(999u)!!.batteryLevel)
+    }
+
+    @Test
     fun testManualPositionLockIgnoresBroadcast() {
         // Моя нода + ручная позиция → broadcast-позиции игнорируются
         session.handleConnectionChanged(true) // myNodeNum ещё 0 — установим через my_info
@@ -526,6 +564,21 @@ class SessionPipelineTest {
         if (channel != 0u) pkt.u32(3, channel.toLong())
         pkt.fixed32Field(6, id)
         pkt.bytes(4, data)
+        return WireWriter().apply { bytes(2, pkt.toByteArray()) }.toByteArray()
+    }
+
+    /** FromRadio{packet{decoded{portnum=67, payload=Telemetry}}} */
+    private fun telemetryPacket(from: UInt, telemetry: ByteArray): ByteArray {
+        val data = WireWriter().apply {
+            u32(1, 67)             // Data.portnum = TELEMETRY_APP
+            bytes(2, telemetry)    // Data.payload
+        }.toByteArray()
+        val pkt = WireWriter()
+        pkt.fixed32Field(1, from)        // from
+        pkt.fixed32Field(2, 0xFFFFFFFFu) // to broadcast
+        pkt.u32(3, 0)                    // channel
+        pkt.fixed32Field(6, 42u)         // id
+        pkt.bytes(4, data)               // decoded
         return WireWriter().apply { bytes(2, pkt.toByteArray()) }.toByteArray()
     }
 

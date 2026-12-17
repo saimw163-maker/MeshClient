@@ -887,6 +887,7 @@ public final class MeshSession: ObservableObject {
                     node.channelUtilization = evt.channel_utilization
                 }
                 if !evt.air_util_tx.isNaN, evt.air_util_tx > 0 { node.airUtilTx = evt.air_util_tx }
+                if evt.has_uptime_seconds { node.uptimeSeconds = evt.uptime_seconds }
             }
             if evt.hw_model >= 0 { node.hwModelText = HardwareModelLabels.label(evt.hw_model) }
             if evt.role >= 0 { node.roleText = Self.roleLabel(evt.role) }
@@ -1093,12 +1094,61 @@ public final class MeshSession: ObservableObject {
                                        myNode.latitude ?? 0, myNode.longitude ?? 0))
             }
 
+        case UInt32(MESHC_PORT_TELEMETRY):
+            applyTelemetryPacket(evt)
+
         case UInt32(MESHC_PORT_ADMIN):
             Diagnostics.log("admin response: \(evt.pkt_payload_len) bytes [MeshC]")
 
         default:
             break // position, nodeinfo и т.п. — позже
         }
+    }
+
+    /// TELEMETRY_APP-пакет: слияние метрик ноды. Вариант DeviceMetrics
+    /// пишет общие поля MeshNode (батарея/напряжение/загрузка канала/
+    /// эфирное время/аптайм), EnvironmentMetrics и PowerMetrics —
+    /// в NodeTelemetry + время последнего пакета.
+    private func applyTelemetryPacket(_ evt: MeshcFromRadioEvent) {
+        guard evt.has_tel_payload else { return }
+        let nodeNum = evt.pkt_from
+        var node = nodes[nodeNum] ?? MeshNode(num: nodeNum, longName: "", shortName: "",
+                                              userID: String(format: "!%08x", nodeNum), lastHeard: nil)
+        var tel = node.telemetry ?? NodeTelemetry()
+        tel.updatedAt = Date()
+        switch evt.tel_kind {
+        case Int32(MESHC_TEL_DEVICE):
+            if evt.has_device_metrics {
+                if evt.battery_level != UInt32.max { node.batteryLevel = evt.battery_level }
+                if !evt.voltage.isNaN { node.voltage = evt.voltage }
+                if !evt.channel_utilization.isNaN, evt.channel_utilization > 0 {
+                    node.channelUtilization = evt.channel_utilization
+                }
+                if !evt.air_util_tx.isNaN, evt.air_util_tx > 0 { node.airUtilTx = evt.air_util_tx }
+            }
+            if evt.has_uptime_seconds { node.uptimeSeconds = evt.uptime_seconds }
+        case Int32(MESHC_TEL_ENVIRONMENT):
+            if evt.has_tel_temperature { tel.temperature = evt.tel_temperature }
+            if evt.has_tel_humidity { tel.humidity = evt.tel_humidity }
+            if evt.has_tel_pressure { tel.pressure = evt.tel_pressure }
+            if evt.has_tel_gas_resistance { tel.gasResistance = evt.tel_gas_resistance }
+            if evt.has_tel_env_voltage { tel.envVoltage = evt.tel_env_voltage }
+            if evt.has_tel_current { tel.current = evt.tel_current }
+            if evt.has_tel_iaq { tel.iaq = evt.tel_iaq }
+        case Int32(MESHC_TEL_POWER):
+            if !evt.tel_ch1_voltage.isNaN { tel.ch1Voltage = evt.tel_ch1_voltage }
+            if !evt.tel_ch1_current.isNaN { tel.ch1Current = evt.tel_ch1_current }
+            if !evt.tel_ch2_voltage.isNaN { tel.ch2Voltage = evt.tel_ch2_voltage }
+            if !evt.tel_ch2_current.isNaN { tel.ch2Current = evt.tel_ch2_current }
+            if !evt.tel_ch3_voltage.isNaN { tel.ch3Voltage = evt.tel_ch3_voltage }
+            if !evt.tel_ch3_current.isNaN { tel.ch3Current = evt.tel_ch3_current }
+        default:
+            break
+        }
+        node.telemetry = tel
+        nodes[nodeNum] = node
+        Diagnostics.log(String(format: "telemetry: %@ kind=%d [MeshC]",
+                               String(format: "!%08x", nodeNum), evt.tel_kind))
     }
 
     private static func pairingModeLabel(_ raw: Int32) -> String {

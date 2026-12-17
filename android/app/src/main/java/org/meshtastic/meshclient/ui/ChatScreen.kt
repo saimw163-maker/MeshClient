@@ -660,8 +660,9 @@ private fun ReplyBanner(target: ChatMessage, onCancel: () -> Unit) {
 /**
  * Раскрывающаяся панель «Информация о ноде» над лентой личного чата:
  * ID, User ID, имена, аппаратное обеспечение, роль, позиция (+ «На карте»),
- * время в сети, SNR, хопы, канал, батарея, напряжение, загрузка канала,
- * эфирное время (Tx), MQTT. Каждая строка опциональна — показывается
+ * время в сети, SNR, хопы, канал, MQTT, телеметрия (батарея, напряжение,
+ * загрузка канала, эфирное время, аптайм, окружение/питание из
+ * TELEMETRY_APP). Каждая строка опциональна — показывается
  * только при наличии данных.
  */
 @Composable
@@ -744,16 +745,10 @@ private fun NodeInfoPanel(
                 }
                 node.hopsAway?.let { InfoLine("Хопов до нас", "$it") }
                 if (node.channel > 0u) InfoLine("Канал", "${node.channel}")
-                node.batteryText?.let { InfoLine("Батарея", it) }
-                node.voltage?.let {
-                    if (it > 0f) InfoLine("Напряжение", String.format(Locale.US, "%.2f V", it))
-                }
-                node.channelUtilization?.let {
-                    if (it > 0f) InfoLine("Загрузка канала", "${(it * 100).toInt()}%")
-                }
-                node.airUtilTx?.let {
-                    if (it > 0f) InfoLine("Эфирное время (Tx)", "${(it * 100).toInt()}%")
-                }
+                // Телеметрия: батарея, напряжение, загрузка канала, эфирное
+                // время, аптайм, окружение/питание (TELEMETRY_APP), время
+                // последнего пакета (порт TelemetryInfoGrid.swift)
+                TelemetryInfoRows(node)
                 if (node.viaMqtt) InfoLine("MQTT", "через MQTT-шлюз")
                 // Управление нодой (порт NodeActionButtons macOS) — не для своей ноды
                 if (session != null && node.num != session.myNodeNum) {

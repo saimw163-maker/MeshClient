@@ -22,6 +22,15 @@ extern "C" {
 #define MESHC_PORT_POSITION_APP 3u
 #define MESHC_PORT_ROUTING 5u
 #define MESHC_PORT_ADMIN 6u
+#define MESHC_PORT_TELEMETRY 67u
+
+/* Варианты Telemetry.variant (telemetry.proto) — для pkt_portnum == 67.
+   Номера — поля oneof самого Telemetry (device_metrics=2,
+   environment_metrics=3, power_metrics=5; air_quality/local_stats/health/…
+   не декодируются). */
+#define MESHC_TEL_DEVICE 1
+#define MESHC_TEL_ENVIRONMENT 2
+#define MESHC_TEL_POWER 3
 
 /* Broadcast-адрес MeshPacket.to */
 #define MESHC_BROADCAST_ADDR 0xFFFFFFFFu
@@ -204,6 +213,8 @@ typedef struct {
     float voltage;              /* NaN = не передано */
     float channel_utilization;  /* NaN = не передано */
     float air_util_tx;          /* NaN = не передано */
+    bool has_uptime_seconds;    /* DeviceMetrics.uptime_seconds */
+    uint32_t uptime_seconds;    /* UINT32_MAX = не передано */
     int32_t hw_model;           /* -1 = не передано */
     int32_t role;               /* -1 = не передано */
 
@@ -268,6 +279,37 @@ typedef struct {
     int32_t pos_longitude_i;
     int32_t pos_altitude;
     bool has_pos_altitude;
+
+    /* TELEMETRY_APP payload (когда pkt_portnum == 67).
+       Вариант DeviceMetrics заполняет общие поля has_device_metrics/
+       battery_level/voltage/channel_utilization/air_util_tx и
+       has_uptime_seconds/uptime_seconds — как node_info. */
+    bool has_tel_payload;       /* декодирован известный вариант (device/env/power) */
+    int32_t tel_kind;           /* MESHC_TEL_*; 0 = неизвестный/отсутствует */
+    uint32_t tel_time;          /* Telemetry.time (0 = не задан) */
+    /* EnvironmentMetrics */
+    bool has_tel_temperature;
+    float tel_temperature;      /* °C, NaN = не передано */
+    bool has_tel_humidity;
+    float tel_humidity;         /* %, NaN = не передано */
+    bool has_tel_pressure;
+    float tel_pressure;         /* гПа, NaN = не передано */
+    bool has_tel_gas_resistance;
+    float tel_gas_resistance;   /* МОм, NaN = не передано */
+    bool has_tel_env_voltage;
+    float tel_env_voltage;      /* В, NaN = не передано (EnvironmentMetrics.voltage) */
+    bool has_tel_current;
+    float tel_current;          /* А, NaN = не передано (EnvironmentMetrics.current) */
+    bool has_tel_iaq;
+    uint32_t tel_iaq;           /* UINT32_MAX = не передано */
+    /* PowerMetrics (каналы 1–3; 4–8 устарели в proto) */
+    bool has_tel_power;
+    float tel_ch1_voltage;      /* NaN = не передано */
+    float tel_ch1_current;
+    float tel_ch2_voltage;
+    float tel_ch2_current;
+    float tel_ch3_voltage;
+    float tel_ch3_current;
 } MeshcFromRadioEvent;
 
 /* Разбирает FromRadio. false — ошибка разбора.

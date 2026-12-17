@@ -33,6 +33,10 @@ data class MeshNode(
     var voltage: Float? = null,
     var channelUtilization: Float? = null,
     var airUtilTx: Float? = null,
+    /** Аптайм ноды (DeviceMetrics.uptime_seconds, секунды) */
+    var uptimeSeconds: UInt? = null,
+    /** Последняя телеметрия (окружение/питание + время пакета) */
+    var telemetry: NodeTelemetry? = null,
     var hwModelText: String? = null,
     var roleText: String? = null,
     var viaMqtt: Boolean = false,
@@ -55,8 +59,43 @@ data class MeshNode(
                 b == 1001u -> "Неизвестно"
                 b <= 100u -> "$b%"
                 else -> b.toString()
-            }
         }
+    }
+}
+
+/** Телеметрия узла из TELEMETRY_APP-пакетов (порт NodeTelemetry Swift).
+    Вариант DeviceMetrics пишется в общие поля MeshNode (batteryLevel/
+    voltage/channelUtilization/airUtilTx/uptimeSeconds); здесь хранятся
+    окружение (EnvironmentMetrics) и питание (PowerMetrics) + время
+    последнего пакета. */
+data class NodeTelemetry(
+    /** Время последнего TELEMETRY_APP-пакета этой ноды */
+    var updatedAt: Date = Date(),
+    // EnvironmentMetrics
+    var temperature: Float? = null, // °C
+    var humidity: Float? = null,    // %
+    var pressure: Float? = null,    // гПа
+    var gasResistance: Float? = null, // МОм
+    var envVoltage: Float? = null,  // В (напряжение питания датчика)
+    var current: Float? = null,     // А
+    var iaq: UInt? = null,          // индекс воздуха (0–500)
+    // PowerMetrics (каналы 1–3)
+    var ch1Voltage: Float? = null,
+    var ch1Current: Float? = null,
+    var ch2Voltage: Float? = null,
+    var ch2Current: Float? = null,
+    var ch3Voltage: Float? = null,
+    var ch3Current: Float? = null,
+) {
+    /** Есть ли хотя бы одна метрика окружения */
+    val hasEnvironment: Boolean
+        get() = temperature != null || humidity != null || pressure != null ||
+            gasResistance != null || envVoltage != null || current != null || iaq != null
+
+    /** Есть ли хотя бы один канал PowerMetrics */
+    val hasPower: Boolean
+        get() = ch1Voltage != null || ch1Current != null || ch2Voltage != null ||
+            ch2Current != null || ch3Voltage != null || ch3Current != null
 }
 
 /** Сообщение чата (порт ChatMessage) */

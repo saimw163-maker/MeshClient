@@ -193,6 +193,12 @@ private fun DeviceInfoSection(
                 SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(it),
             )
         }
+        // Телеметрия своей ноды: батарея, напряжение, загрузка канала,
+        // эфирное время, аптайм, датчики (TELEMETRY_APP) — порт DeviceView.swift
+        val myNode = session.node(session.myNodeNum)
+        if (myNode != null && hasTelemetryData(myNode)) {
+            TelemetryInfoRows(myNode, labelFontSize = 13.sp)
+        }
     }
 }
 

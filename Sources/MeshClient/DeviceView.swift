@@ -94,6 +94,17 @@ struct DeviceView: View {
                 }
                 .font(.callout)
 
+                // Телеметрия своей ноды: батарея, напряжение, загрузка
+                // канала, эфирное время, аптайм, датчики (TELEMETRY_APP)
+                if session.state == .connected,
+                   let myNode = session.nodes[session.myNodeNum],
+                   TelemetryInfoGrid.hasData(myNode) {
+                    Divider()
+                    Text("Телеметрия")
+                        .font(.headline)
+                    TelemetryInfoGrid(node: myNode)
+                }
+
                 if session.state != .connected {
                     Text("Подключитесь к рации, чтобы увидеть больше информации.")
                         .font(.caption)

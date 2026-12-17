@@ -13,9 +13,12 @@ real-world firmware traffic dumps.
 ## Features
 
 - BLE discovery and connection (Meshtastic API service), auto-reconnect
-- Node database: names, positions, telemetry (battery, voltage, SNR,
-  channel/air utilization), firmware version, "heard in the last hour"
-  indicators
+- Node database: names, positions, firmware version, "heard in the last
+  hour" indicators
+- Full telemetry (TELEMETRY_APP packets): device metrics (battery,
+  voltage, channel/air utilization, uptime), environment metrics
+  (temperature, humidity, pressure, gas resistance, IAQ) and power
+  channels — shown in the device and node info panels on both platforms
 - Direct chats with per-message delivery status (sent → delivered / routing
   error), reply quoting, emoji picker (~170 emojis, sent as plain UTF-8),
   native tapback reactions (Meshtastic format, ACK/NAK tracked)
@@ -83,7 +86,7 @@ bundle is needed for the macOS Bluetooth permission prompt (TCC).
 ```bash
 cd android
 ./gradlew :app:assembleDebug          # APK (~10 MB with libmeshc_jni.so)
-./gradlew :app:testDebugUnitTest      # 12 full-pipeline scenarios
+./gradlew :app:testDebugUnitTest      # 20 full-pipeline scenarios
 ```
 
 Requires JDK 17 and Android SDK/NDK (r27c pinned via `ndkVersion`).

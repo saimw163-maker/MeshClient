@@ -37,6 +37,7 @@ sealed class MeshEvent {
         val voltage: Float?,
         val channelUtilization: Float?,
         val airUtilTx: Float?,
+        val uptimeSeconds: UInt?,
         val hwModel: Int?,
         val role: Int?,
     ) : MeshEvent()
@@ -82,6 +83,27 @@ sealed class MeshEvent {
         val posLatitudeI: Int?,
         val posLongitudeI: Int?,
         val posAltitude: Int?,
+        // TELEMETRY_APP (pkt_portnum == 67): вариант + метрики
+        val telKind: Int?,
+        val telTime: UInt?,
+        val telBatteryLevel: UInt?,
+        val telVoltage: Float?,
+        val telChannelUtilization: Float?,
+        val telAirUtilTx: Float?,
+        val telUptimeSeconds: UInt?,
+        val telTemperature: Float?,
+        val telHumidity: Float?,
+        val telPressure: Float?,
+        val telGasResistance: Float?,
+        val telEnvVoltage: Float?,
+        val telCurrent: Float?,
+        val telIaq: UInt?,
+        val telCh1Voltage: Float?,
+        val telCh1Current: Float?,
+        val telCh2Voltage: Float?,
+        val telCh2Current: Float?,
+        val telCh3Voltage: Float?,
+        val telCh3Current: Float?,
     ) : MeshEvent() {
         override fun equals(other: Any?) =
             this === other || (other is MeshPacketEvent && id == other.id &&
@@ -137,6 +159,12 @@ object MeshEventParser {
     const val PORT_POSITION_APP = 3u
     const val PORT_ROUTING = 5u
     const val PORT_ADMIN = 6u
+    const val PORT_TELEMETRY = 67u
+
+    /** Варианты Telemetry.variant (зеркало mesh_codec.h: MESHC_TEL_*) */
+    const val TEL_DEVICE = 1
+    const val TEL_ENVIRONMENT = 2
+    const val TEL_POWER = 3
 
     const val BROADCAST_ADDR = 0xFFFFFFFFu
 
@@ -172,11 +200,13 @@ object MeshEventParser {
                     longitudeI = if (o.has("longitude_i")) o.getInt("longitude_i") else null,
                     altitude = if (o.has("altitude")) o.getInt("altitude") else null,
                     hasDeviceMetrics = o.has("battery_level") || o.has("voltage") ||
-                        o.has("channel_utilization") || o.has("air_util_tx"),
+                        o.has("channel_utilization") || o.has("air_util_tx") ||
+                        o.has("uptime_seconds"),
                     batteryLevel = if (o.has("battery_level")) o.getUInt("battery_level") else null,
                     voltage = if (o.has("voltage")) o.getDouble("voltage").toFloat() else null,
                     channelUtilization = if (o.has("channel_utilization")) o.getDouble("channel_utilization").toFloat() else null,
                     airUtilTx = if (o.has("air_util_tx")) o.getDouble("air_util_tx").toFloat() else null,
+                    uptimeSeconds = if (o.has("uptime_seconds")) o.getUInt("uptime_seconds") else null,
                     hwModel = if (o.has("hw_model")) o.getInt("hw_model") else null,
                     role = if (o.has("role")) o.getInt("role") else null,
                 )
@@ -215,6 +245,26 @@ object MeshEventParser {
                     posLatitudeI = if (o.has("pos_latitude_i")) o.getInt("pos_latitude_i") else null,
                     posLongitudeI = if (o.has("pos_longitude_i")) o.getInt("pos_longitude_i") else null,
                     posAltitude = if (o.has("pos_altitude")) o.getInt("pos_altitude") else null,
+                    telKind = if (o.has("tel_kind")) o.getInt("tel_kind") else null,
+                    telTime = if (o.has("tel_time")) o.getUInt("tel_time") else null,
+                    telBatteryLevel = if (o.has("battery_level")) o.getUInt("battery_level") else null,
+                    telVoltage = if (o.has("voltage")) o.getDouble("voltage").toFloat() else null,
+                    telChannelUtilization = if (o.has("channel_utilization")) o.getDouble("channel_utilization").toFloat() else null,
+                    telAirUtilTx = if (o.has("air_util_tx")) o.getDouble("air_util_tx").toFloat() else null,
+                    telUptimeSeconds = if (o.has("uptime_seconds")) o.getUInt("uptime_seconds") else null,
+                    telTemperature = if (o.has("tel_temperature")) o.getDouble("tel_temperature").toFloat() else null,
+                    telHumidity = if (o.has("tel_humidity")) o.getDouble("tel_humidity").toFloat() else null,
+                    telPressure = if (o.has("tel_pressure")) o.getDouble("tel_pressure").toFloat() else null,
+                    telGasResistance = if (o.has("tel_gas_resistance")) o.getDouble("tel_gas_resistance").toFloat() else null,
+                    telEnvVoltage = if (o.has("tel_env_voltage")) o.getDouble("tel_env_voltage").toFloat() else null,
+                    telCurrent = if (o.has("tel_current")) o.getDouble("tel_current").toFloat() else null,
+                    telIaq = if (o.has("tel_iaq")) o.getUInt("tel_iaq") else null,
+                    telCh1Voltage = if (o.has("tel_ch1_voltage")) o.getDouble("tel_ch1_voltage").toFloat() else null,
+                    telCh1Current = if (o.has("tel_ch1_current")) o.getDouble("tel_ch1_current").toFloat() else null,
+                    telCh2Voltage = if (o.has("tel_ch2_voltage")) o.getDouble("tel_ch2_voltage").toFloat() else null,
+                    telCh2Current = if (o.has("tel_ch2_current")) o.getDouble("tel_ch2_current").toFloat() else null,
+                    telCh3Voltage = if (o.has("tel_ch3_voltage")) o.getDouble("tel_ch3_voltage").toFloat() else null,
+                    telCh3Current = if (o.has("tel_ch3_current")) o.getDouble("tel_ch3_current").toFloat() else null,
                 )
 
                 else -> MeshEvent.Unknown

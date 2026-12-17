@@ -369,6 +369,7 @@ class MeshSession(
             info.voltage?.let { node.voltage = it }
             info.channelUtilization?.let { node.channelUtilization = it }
             info.airUtilTx?.let { node.airUtilTx = it }
+            info.uptimeSeconds?.let { node.uptimeSeconds = it }
         }
         info.hwModel?.let { if (it >= 0) node.hwModelText = HardwareModelLabels.label(it) }
         info.role?.let { if (it >= 0) node.roleText = roleLabel(it) }
@@ -533,12 +534,59 @@ class MeshSession(
                 }
             }
 
+            MeshEventParser.PORT_TELEMETRY -> applyTelemetryPacket(pkt)
+
             MeshEventParser.PORT_ADMIN -> {
                 Diagnostics.log("admin response: ${pkt.payload.size} bytes [MeshC]")
             }
 
             else -> {} // position, nodeinfo и т.п. — позже
         }
+    }
+
+    /** TELEMETRY_APP-пакет: слияние метрик ноды (порт applyTelemetryPacket
+        Swift). Вариант DeviceMetrics пишет общие поля MeshNode
+        (батарея/напряжение/загрузка канала/эфирное время/аптайм),
+        EnvironmentMetrics и PowerMetrics — в NodeTelemetry + время
+        последнего пакета. */
+    private fun applyTelemetryPacket(pkt: MeshEvent.MeshPacketEvent) {
+        val kind = pkt.telKind ?: return
+        val nodeNum = pkt.from
+        val node = nodes[nodeNum] ?: MeshNode(
+            num = nodeNum,
+            userID = "!%08x".format(nodeNum.toLong()),
+        )
+        val tel = node.telemetry ?: NodeTelemetry()
+        tel.updatedAt = Date()
+        when (kind) {
+            MeshEventParser.TEL_DEVICE -> {
+                pkt.telBatteryLevel?.let { node.batteryLevel = it }
+                pkt.telVoltage?.let { node.voltage = it }
+                pkt.telChannelUtilization?.let { if (it > 0f) node.channelUtilization = it }
+                pkt.telAirUtilTx?.let { if (it > 0f) node.airUtilTx = it }
+                pkt.telUptimeSeconds?.let { node.uptimeSeconds = it }
+            }
+            MeshEventParser.TEL_ENVIRONMENT -> {
+                pkt.telTemperature?.let { tel.temperature = it }
+                pkt.telHumidity?.let { tel.humidity = it }
+                pkt.telPressure?.let { tel.pressure = it }
+                pkt.telGasResistance?.let { tel.gasResistance = it }
+                pkt.telEnvVoltage?.let { tel.envVoltage = it }
+                pkt.telCurrent?.let { tel.current = it }
+                pkt.telIaq?.let { tel.iaq = it }
+            }
+            MeshEventParser.TEL_POWER -> {
+                pkt.telCh1Voltage?.let { tel.ch1Voltage = it }
+                pkt.telCh1Current?.let { tel.ch1Current = it }
+                pkt.telCh2Voltage?.let { tel.ch2Voltage = it }
+                pkt.telCh2Current?.let { tel.ch2Current = it }
+                pkt.telCh3Voltage?.let { tel.ch3Voltage = it }
+                pkt.telCh3Current?.let { tel.ch3Current = it }
+            }
+        }
+        node.telemetry = tel
+        nodes[nodeNum] = node
+        Diagnostics.log("telemetry: !%08x kind=$kind [MeshC]".format(nodeNum.toLong()))
     }
 
     // MARK: Отправка сообщений

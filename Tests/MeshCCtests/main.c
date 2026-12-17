@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 
 static int g_checks = 0;
 static int g_failures = 0;
@@ -35,6 +36,23 @@ static int g_failures = 0;
     g_checks++; \
     if (strcmp((actual), (expected)) != 0) { g_failures++; \
         printf("  x %s: \"%s\" != \"%s\" (строка %d)\n", (actual), (expected), name, __LINE__); } \
+} while (0)
+
+/* ------------------------------------------------------------------ */
+/* Хелперы телеметрии                                                  */
+/* ------------------------------------------------------------------ */
+static uint32_t tel_f32bits(float f) {
+    uint32_t bits;
+    memcpy(&bits, &f, sizeof(bits));
+    return bits;
+}
+
+#define CHECK_F(actual, lo, hi, name) do { \
+    g_checks++; \
+    float a_ = (actual); \
+    if (!(a_ > (lo) && a_ < (hi))) { g_failures++; \
+        printf("  x %s: %f вне (%f, %f) (строка %d)\n", name, (double)a_, \
+               (double)(lo), (double)(hi), __LINE__); } \
 } while (0)
 
 /* ------------------------------------------------------------------ */
@@ -383,6 +401,175 @@ static void test_event_to_json(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* TELEMETRY_APP: варианты device/environment/power + неизвестный       */
+/* ------------------------------------------------------------------ */
+/* FromRadio{packet{decoded{portnum=67, payload=Telemetry}}} */
+static void feed_telemetry(const uint8_t *telemetry, size_t tel_len,
+                           MeshcFromRadioEvent *evt) {
+    uint8_t data[160];
+    MeshcWriter dw;
+    meshc_writer_init(&dw, data, sizeof(data));
+    meshc_writer_put_tag(&dw, 1, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&dw, 67); /* portnum TELEMETRY_APP */
+    meshc_writer_put_message(&dw, 2, telemetry, tel_len);
+
+    uint8_t pkt[224];
+    MeshcWriter pw;
+    meshc_writer_init(&pw, pkt, sizeof(pkt));
+    meshc_writer_put_tag(&pw, 1, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, 555); /* from */
+    meshc_writer_put_tag(&pw, 2, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, 0xFFFFFFFFu); /* to broadcast */
+    meshc_writer_put_tag(&pw, 3, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&pw, 0); /* channel */
+    meshc_writer_put_tag(&pw, 6, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, 31); /* id */
+    meshc_writer_put_message(&pw, 4, data, dw.len); /* decoded */
+
+    uint8_t fr[288];
+    MeshcWriter fw;
+    meshc_writer_init(&fw, fr, sizeof(fr));
+    meshc_writer_put_message(&fw, 2, pkt, pw.len);
+
+    bool ok = meshc_dec_from_radio(fr, fw.len, evt);
+    CHECK(ok, "telemetry: FromRadio декодирован");
+    EXPECT_U64(evt->pkt_portnum, 67, "telemetry: portnum");
+}
+
+static void test_telemetry_decode(void) {
+    MeshcFromRadioEvent evt;
+    uint8_t body[64], tel[96];
+    MeshcWriter mw, tw;
+    char json[1024];
+    size_t n;
+
+    /* DeviceMetrics{battery=87, voltage=4.05, channel_util=0.123,
+       air_util=0.032, uptime=9370} + Telemetry.time */
+    meshc_writer_init(&mw, body, sizeof(body));
+    meshc_writer_put_tag(&mw, 1, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&mw, 87);
+    meshc_writer_put_tag(&mw, 2, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&mw, tel_f32bits(4.05f));
+    meshc_writer_put_tag(&mw, 3, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&mw, tel_f32bits(0.123f));
+    meshc_writer_put_tag(&mw, 4, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&mw, tel_f32bits(0.032f));
+    meshc_writer_put_tag(&mw, 5, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&mw, 9370);
+
+    meshc_writer_init(&tw, tel, sizeof(tel));
+    meshc_writer_put_tag(&tw, 1, MESHC_WIRE_FIXED32); /* time */
+    meshc_writer_put_fixed32(&tw, 1734400000u);
+    meshc_writer_put_message(&tw, 2, body, mw.len); /* device_metrics */
+
+    feed_telemetry(tel, tw.len, &evt);
+    CHECK(evt.has_tel_payload, "telemetry device: has_tel_payload");
+    EXPECT_U64(evt.tel_kind, MESHC_TEL_DEVICE, "telemetry device: kind");
+    EXPECT_U64(evt.tel_time, 1734400000u, "telemetry device: time");
+    CHECK(evt.has_device_metrics, "telemetry device: has_device_metrics");
+    EXPECT_U64(evt.battery_level, 87, "telemetry device: battery");
+    CHECK_F(evt.voltage, 4.04f, 4.06f, "telemetry device: voltage");
+    CHECK_F(evt.channel_utilization, 0.122f, 0.124f, "telemetry device: channel_utilization");
+    CHECK_F(evt.air_util_tx, 0.031f, 0.033f, "telemetry device: air_util_tx");
+    CHECK(evt.has_uptime_seconds && evt.uptime_seconds == 9370,
+          "telemetry device: uptime");
+
+    n = meshc_event_to_json(&evt, json, sizeof(json));
+    CHECK(n > 0, "telemetry device: JSON сериализован");
+    CHECK(strstr(json, "\"tel_kind\":1") != NULL, "telemetry device: JSON tel_kind");
+    CHECK(strstr(json, "\"battery_level\":87") != NULL, "telemetry device: JSON battery");
+    CHECK(strstr(json, "\"uptime_seconds\":9370") != NULL, "telemetry device: JSON uptime");
+
+    /* EnvironmentMetrics{temperature=21.5, humidity=48.25, pressure=1009.3,
+       gas=120.0, voltage=3.71, current=0.045, iaq=75} */
+    meshc_writer_init(&mw, body, sizeof(body));
+    meshc_writer_put_tag(&mw, 1, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&mw, tel_f32bits(21.5f));
+    meshc_writer_put_tag(&mw, 2, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&mw, tel_f32bits(48.25f));
+    meshc_writer_put_tag(&mw, 3, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&mw, tel_f32bits(1009.3f));
+    meshc_writer_put_tag(&mw, 4, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&mw, tel_f32bits(120.0f));
+    meshc_writer_put_tag(&mw, 5, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&mw, tel_f32bits(3.71f));
+    meshc_writer_put_tag(&mw, 6, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&mw, tel_f32bits(0.045f));
+    meshc_writer_put_tag(&mw, 7, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&mw, 75);
+
+    meshc_writer_init(&tw, tel, sizeof(tel));
+    meshc_writer_put_message(&tw, 3, body, mw.len); /* environment_metrics */
+
+    feed_telemetry(tel, tw.len, &evt);
+    CHECK(evt.has_tel_payload, "telemetry env: has_tel_payload");
+    EXPECT_U64(evt.tel_kind, MESHC_TEL_ENVIRONMENT, "telemetry env: kind");
+    CHECK(evt.has_tel_temperature, "telemetry env: has temperature");
+    CHECK_F(evt.tel_temperature, 21.4f, 21.6f, "telemetry env: temperature");
+    CHECK(evt.has_tel_humidity, "telemetry env: has humidity");
+    CHECK_F(evt.tel_humidity, 48.0f, 48.5f, "telemetry env: humidity");
+    CHECK(evt.has_tel_pressure, "telemetry env: has pressure");
+    CHECK_F(evt.tel_pressure, 1009.0f, 1009.6f, "telemetry env: pressure");
+    CHECK(evt.has_tel_gas_resistance, "telemetry env: has gas_resistance");
+    CHECK_F(evt.tel_gas_resistance, 119.0f, 121.0f, "telemetry env: gas_resistance");
+    CHECK(evt.has_tel_env_voltage, "telemetry env: has voltage");
+    CHECK_F(evt.tel_env_voltage, 3.70f, 3.72f, "telemetry env: voltage");
+    CHECK(evt.has_tel_current, "telemetry env: has current");
+    CHECK_F(evt.tel_current, 0.044f, 0.046f, "telemetry env: current");
+    CHECK(evt.has_tel_iaq && evt.tel_iaq == 75, "telemetry env: iaq");
+
+    n = meshc_event_to_json(&evt, json, sizeof(json));
+    CHECK(n > 0, "telemetry env: JSON сериализован");
+    CHECK(strstr(json, "\"tel_temperature\":21.500") != NULL,
+          "telemetry env: JSON temperature");
+    CHECK(strstr(json, "\"tel_iaq\":75") != NULL, "telemetry env: JSON iaq");
+
+    /* PowerMetrics{ch1=5.12V/0.25A, ch2=3.3V/0.1A} (ch3 не передан) */
+    meshc_writer_init(&mw, body, sizeof(body));
+    meshc_writer_put_tag(&mw, 1, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&mw, tel_f32bits(5.12f));
+    meshc_writer_put_tag(&mw, 2, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&mw, tel_f32bits(0.25f));
+    meshc_writer_put_tag(&mw, 3, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&mw, tel_f32bits(3.3f));
+    meshc_writer_put_tag(&mw, 4, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&mw, tel_f32bits(0.1f));
+
+    meshc_writer_init(&tw, tel, sizeof(tel));
+    meshc_writer_put_message(&tw, 5, body, mw.len); /* power_metrics */
+
+    feed_telemetry(tel, tw.len, &evt);
+    CHECK(evt.has_tel_payload, "telemetry power: has_tel_payload");
+    EXPECT_U64(evt.tel_kind, MESHC_TEL_POWER, "telemetry power: kind");
+    CHECK_F(evt.tel_ch1_voltage, 5.11f, 5.13f, "telemetry power: ch1 voltage");
+    CHECK_F(evt.tel_ch1_current, 0.24f, 0.26f, "telemetry power: ch1 current");
+    CHECK_F(evt.tel_ch2_voltage, 3.29f, 3.31f, "telemetry power: ch2 voltage");
+    CHECK_F(evt.tel_ch2_current, 0.09f, 0.11f, "telemetry power: ch2 current");
+    CHECK(isnan(evt.tel_ch3_voltage) && isnan(evt.tel_ch3_current),
+          "telemetry power: ch3 не передан (NaN)");
+
+    n = meshc_event_to_json(&evt, json, sizeof(json));
+    CHECK(n > 0, "telemetry power: JSON сериализован");
+    CHECK(strstr(json, "\"tel_ch1_voltage\":5.120") != NULL,
+          "telemetry power: JSON ch1");
+    CHECK(strstr(json, "\"tel_ch3_voltage\"") == NULL,
+          "telemetry power: JSON ch3 пропущен");
+
+    /* Неизвестный вариант (local_stats=6) → has_tel_payload=false, без crash */
+    meshc_writer_init(&mw, body, sizeof(body));
+    meshc_writer_put_tag(&mw, 1, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&mw, 42);
+    meshc_writer_init(&tw, tel, sizeof(tel));
+    meshc_writer_put_message(&tw, 6, body, mw.len); /* local_stats */
+    feed_telemetry(tel, tw.len, &evt);
+    CHECK(!evt.has_tel_payload, "telemetry unknown: has_tel_payload=false");
+    EXPECT_U64(evt.tel_kind, 0, "telemetry unknown: kind=0");
+    n = meshc_event_to_json(&evt, json, sizeof(json));
+    CHECK(n > 0 && strstr(json, "tel_kind") == NULL,
+          "telemetry unknown: JSON без tel-полей");
+}
+
+/* ------------------------------------------------------------------ */
 /* Управление нодами: AdminMessage{uint32}-операции — структурная      */
 /* проверка ToRadio-байтов (ToRadio → MeshPacket → Data → Admin)       */
 /* ------------------------------------------------------------------ */
@@ -536,6 +723,7 @@ int main(void) {
     test_reaction_decode();
     test_routing_and_nodeinfo();
     test_event_to_json();
+    test_telemetry_decode();
     printf("\nПроверок выполнено: %d\n", g_checks);
     if (g_failures == 0) {
         printf("ВСЕ C-ТЕСТЫ ПРОЙДЕНЫ ✓\n");

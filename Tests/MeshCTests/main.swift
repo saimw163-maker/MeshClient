@@ -628,6 +628,132 @@ func testDecodePositionApp() throws {
     expectEqual(evt.pos_altitude, Int32(120), "pos altitude")
 }
 
+// ---- TELEMETRY_APP: кросс-валидация MeshC ↔ SwiftProtobuf ----
+
+func testTelemetryCrossValidation() throws {
+    func wrapTelemetry(_ tel: Telemetry, from: UInt32 = 555, id: UInt32 = 31) throws -> [UInt8] {
+        var data = DataMessage()
+        data.portnum = .telemetryApp
+        data.payload = try tel.serializedData()
+        var pkt = MeshPacket()
+        pkt.id = id
+        pkt.from = from
+        pkt.to = MESHC_BROADCAST_ADDR
+        pkt.decoded = data
+        var fr = FromRadio()
+        fr.payloadVariant = .packet(pkt)
+        return [UInt8](try fr.serializedData())
+    }
+
+    func decode(_ bytes: [UInt8], _ label: String) -> MeshcFromRadioEvent {
+        var evt = MeshcFromRadioEvent()
+        let ok = bytes.withUnsafeBufferPointer {
+            meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+        }
+        check(ok, "telemetry \(label): decode ok")
+        return evt
+    }
+
+    // DeviceMetrics{battery=87, voltage=4.05, channel_util=0.123,
+    // air_util=0.032, uptime=9370} + Telemetry.time
+    var dev = DeviceMetrics()
+    dev.batteryLevel = 87
+    dev.voltage = 4.05
+    dev.channelUtilization = 0.123
+    dev.airUtilTx = 0.032
+    dev.uptimeSeconds = 9370
+    var tel = Telemetry()
+    tel.time = 1734400000
+    tel.deviceMetrics = dev
+
+    var evt = decode(try wrapTelemetry(tel), "device")
+    check(evt.has_tel_payload, "tel device: has_tel_payload")
+    expectEqual(evt.tel_kind, Int32(MESHC_TEL_DEVICE), "tel device: kind")
+    expectEqual(evt.tel_time, UInt32(1734400000), "tel device: time")
+    check(evt.has_device_metrics, "tel device: has_device_metrics")
+    expectEqual(evt.battery_level, UInt32(87), "tel device: battery")
+    check(abs(evt.voltage - 4.05) < 1e-4, "tel device: voltage \(evt.voltage)")
+    check(abs(evt.channel_utilization - 0.123) < 1e-4, "tel device: channel_utilization")
+    check(abs(evt.air_util_tx - 0.032) < 1e-4, "tel device: air_util_tx")
+    check(evt.has_uptime_seconds, "tel device: has_uptime_seconds")
+    expectEqual(evt.uptime_seconds, UInt32(9370), "tel device: uptime")
+
+    // EnvironmentMetrics{temperature=21.5, humidity=48.25, pressure=1009.3,
+    // gas=120.0, voltage=3.71, current=0.045, iaq=75}
+    var env = EnvironmentMetrics()
+    env.temperature = 21.5
+    env.relativeHumidity = 48.25
+    env.barometricPressure = 1009.3
+    env.gasResistance = 120.0
+    env.voltage = 3.71
+    env.current = 0.045
+    env.iaq = 75
+    tel = Telemetry()
+    tel.environmentMetrics = env
+
+    evt = decode(try wrapTelemetry(tel), "env")
+    check(evt.has_tel_payload, "tel env: has_tel_payload")
+    expectEqual(evt.tel_kind, Int32(MESHC_TEL_ENVIRONMENT), "tel env: kind")
+    check(evt.has_tel_temperature && abs(evt.tel_temperature - 21.5) < 1e-3,
+          "tel env: temperature \(evt.tel_temperature)")
+    check(evt.has_tel_humidity && abs(evt.tel_humidity - 48.25) < 1e-3,
+          "tel env: humidity \(evt.tel_humidity)")
+    check(evt.has_tel_pressure && abs(evt.tel_pressure - 1009.3) < 1e-2,
+          "tel env: pressure \(evt.tel_pressure)")
+    check(evt.has_tel_gas_resistance && abs(evt.tel_gas_resistance - 120.0) < 1e-3,
+          "tel env: gas_resistance \(evt.tel_gas_resistance)")
+    check(evt.has_tel_env_voltage && abs(evt.tel_env_voltage - 3.71) < 1e-3,
+          "tel env: env voltage \(evt.tel_env_voltage)")
+    check(evt.has_tel_current && abs(evt.tel_current - 0.045) < 1e-4,
+          "tel env: current \(evt.tel_current)")
+    check(evt.has_tel_iaq && evt.tel_iaq == 75, "tel env: iaq \(evt.tel_iaq)")
+
+    // PowerMetrics{ch1=5.12V/0.25A, ch2=3.3V/0.1A} (ch3 не передан → NaN)
+    var power = PowerMetrics()
+    power.ch1Voltage = 5.12
+    power.ch1Current = 0.25
+    power.ch2Voltage = 3.3
+    power.ch2Current = 0.1
+    tel = Telemetry()
+    tel.powerMetrics = power
+
+    evt = decode(try wrapTelemetry(tel), "power")
+    check(evt.has_tel_payload, "tel power: has_tel_payload")
+    expectEqual(evt.tel_kind, Int32(MESHC_TEL_POWER), "tel power: kind")
+    check(abs(evt.tel_ch1_voltage - 5.12) < 1e-3, "tel power: ch1 V \(evt.tel_ch1_voltage)")
+    check(abs(evt.tel_ch1_current - 0.25) < 1e-3, "tel power: ch1 A \(evt.tel_ch1_current)")
+    check(abs(evt.tel_ch2_voltage - 3.3) < 1e-3, "tel power: ch2 V \(evt.tel_ch2_voltage)")
+    check(abs(evt.tel_ch2_current - 0.1) < 1e-3, "tel power: ch2 A \(evt.tel_ch2_current)")
+    check(evt.tel_ch3_voltage.isNaN && evt.tel_ch3_current.isNaN,
+          "tel power: ch3 не передан (NaN)")
+
+    // Неизвестный вариант (local_stats) → has_tel_payload=false, без ошибки
+    var ls = LocalStats()
+    ls.uptimeSeconds = 42
+    tel = Telemetry()
+    tel.localStats = ls
+
+    evt = decode(try wrapTelemetry(tel), "unknown")
+    check(!evt.has_tel_payload, "tel unknown: has_tel_payload=false")
+    expectEqual(evt.tel_kind, Int32(0), "tel unknown: kind=0")
+
+    // NodeInfo.device_metrics с uptime_seconds (путь node_info)
+    var nodeMetrics = DeviceMetrics()
+    nodeMetrics.batteryLevel = 50
+    nodeMetrics.uptimeSeconds = 123
+    var nodeInfo = NodeInfo()
+    nodeInfo.num = 777
+    nodeInfo.deviceMetrics = nodeMetrics
+    var frNode = FromRadio()
+    frNode.payloadVariant = .nodeInfo(nodeInfo)
+    let nodeBytes = [UInt8](try frNode.serializedData())
+    evt = decode(nodeBytes, "nodeinfo uptime")
+    expectEqual(evt.type, Int32(MESHC_EVT_NODE_INFO), "nodeinfo: type")
+    check(evt.has_device_metrics, "nodeinfo: has_device_metrics")
+    check(evt.has_uptime_seconds, "nodeinfo: has_uptime_seconds")
+    expectEqual(evt.uptime_seconds, UInt32(123), "nodeinfo: uptime")
+}
+
 func testDecodeReplyId() throws {
     // reply_id: Swift → MeshC
     var data = DataMessage()
@@ -966,6 +1092,7 @@ runTest("decode: extended node_info (pos/metrics/hops/role/hw)") { try testDecod
 runTest("decode: extended my_info (device_id/edition)") { try testDecodeMyInfoExtended() }
 runTest("decode: config sections (lora/position/bluetooth)") { try testDecodeConfigSections() }
 runTest("decode: POSITION_APP payload") { try testDecodePositionApp() }
+runTest("decode: TELEMETRY_APP ↔ SwiftProtobuf (device/env/power)") { try testTelemetryCrossValidation() }
 runTest("decode: reply_id Swift→MeshC") { try testDecodeReplyId() }
 runTest("codec: tapback reaction round-trip") { try testReactionCodecRoundTrip() }
 runTest("codec: admin encoders ↔ SwiftProtobuf (этап 2)") { try testAdminEncodersCrossValidation() }

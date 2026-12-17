@@ -490,7 +490,9 @@ static void parse_position_body(const uint8_t *msg, size_t len,
     }
 }
 
-/* DeviceMetrics { battery_level=1, voltage=2, channel_utilization=3, air_util_tx=4 } */
+/* DeviceMetrics { battery_level=1, voltage=2, channel_utilization=3,
+   air_util_tx=4, uptime_seconds=5 } — из NodeInfo.device_metrics и
+   TELEMETRY_APP{device_metrics}. */
 static void parse_device_metrics_body(const uint8_t *msg, size_t len,
                                       MeshcFromRadioEvent *evt) {
     MeshcReader r;
@@ -516,6 +518,145 @@ static void parse_device_metrics_body(const uint8_t *msg, size_t len,
             if (wire != MESHC_WIRE_FIXED32) return;
             evt->air_util_tx = fixed32_to_float(meshc_reader_read_fixed32(&r));
             break;
+        case 5: /* uptime_seconds */
+            if (wire != MESHC_WIRE_VARINT) return;
+            evt->has_uptime_seconds = true;
+            evt->uptime_seconds = (uint32_t)meshc_reader_read_varint(&r);
+            break;
+        default:
+            if (!meshc_reader_skip_field(&r, wire)) return;
+            break;
+        }
+        if (r.error) return;
+    }
+}
+
+/* EnvironmentMetrics { temperature=1, relative_humidity=2,
+   barometric_pressure=3, gas_resistance=4, voltage=5, current=6, iaq=7 } */
+static void parse_environment_metrics_body(const uint8_t *msg, size_t len,
+                                           MeshcFromRadioEvent *evt) {
+    MeshcReader r;
+    meshc_reader_init(&r, msg, len);
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return;
+        switch (field) {
+        case 1: /* temperature */
+            if (wire != MESHC_WIRE_FIXED32) return;
+            evt->tel_temperature = fixed32_to_float(meshc_reader_read_fixed32(&r));
+            evt->has_tel_temperature = true;
+            break;
+        case 2: /* relative_humidity */
+            if (wire != MESHC_WIRE_FIXED32) return;
+            evt->tel_humidity = fixed32_to_float(meshc_reader_read_fixed32(&r));
+            evt->has_tel_humidity = true;
+            break;
+        case 3: /* barometric_pressure */
+            if (wire != MESHC_WIRE_FIXED32) return;
+            evt->tel_pressure = fixed32_to_float(meshc_reader_read_fixed32(&r));
+            evt->has_tel_pressure = true;
+            break;
+        case 4: /* gas_resistance */
+            if (wire != MESHC_WIRE_FIXED32) return;
+            evt->tel_gas_resistance = fixed32_to_float(meshc_reader_read_fixed32(&r));
+            evt->has_tel_gas_resistance = true;
+            break;
+        case 5: /* voltage */
+            if (wire != MESHC_WIRE_FIXED32) return;
+            evt->tel_env_voltage = fixed32_to_float(meshc_reader_read_fixed32(&r));
+            evt->has_tel_env_voltage = true;
+            break;
+        case 6: /* current */
+            if (wire != MESHC_WIRE_FIXED32) return;
+            evt->tel_current = fixed32_to_float(meshc_reader_read_fixed32(&r));
+            evt->has_tel_current = true;
+            break;
+        case 7: /* iaq (varint) */
+            if (wire != MESHC_WIRE_VARINT) return;
+            evt->tel_iaq = (uint32_t)meshc_reader_read_varint(&r);
+            evt->has_tel_iaq = true;
+            break;
+        default:
+            if (!meshc_reader_skip_field(&r, wire)) return;
+            break;
+        }
+        if (r.error) return;
+    }
+}
+
+/* PowerMetrics { ch1_voltage=1, ch1_current=2, ch2_voltage=3, ch2_current=4,
+   ch3_voltage=5, ch3_current=6 } (ch4-8 устарели в proto — пропускаются) */
+static void parse_power_metrics_body(const uint8_t *msg, size_t len,
+                                     MeshcFromRadioEvent *evt) {
+    MeshcReader r;
+    meshc_reader_init(&r, msg, len);
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return;
+        float *out = NULL;
+        switch (field) {
+        case 1: out = &evt->tel_ch1_voltage; break;
+        case 2: out = &evt->tel_ch1_current; break;
+        case 3: out = &evt->tel_ch2_voltage; break;
+        case 4: out = &evt->tel_ch2_current; break;
+        case 5: out = &evt->tel_ch3_voltage; break;
+        case 6: out = &evt->tel_ch3_current; break;
+        default: out = NULL; break;
+        }
+        if (out != NULL) {
+            if (wire != MESHC_WIRE_FIXED32) return;
+            *out = fixed32_to_float(meshc_reader_read_fixed32(&r));
+        } else if (!meshc_reader_skip_field(&r, wire)) {
+            return;
+        }
+        if (r.error) return;
+    }
+}
+
+/* Telemetry { time=1(fixed32), device_metrics=2, environment_metrics=3,
+   air_quality_metrics=4, power_metrics=5, local_stats=6, health_metrics=7,
+   host_metrics=8, traffic_management_stats=9, soil_water_metrics=11 } —
+   payload TELEMETRY_APP-пакета. Неизвестные варианты пропускаются. */
+static void parse_telemetry_payload(const uint8_t *payload, size_t len,
+                                    MeshcFromRadioEvent *evt) {
+    MeshcReader r;
+    meshc_reader_init(&r, payload, len);
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return;
+        switch (field) {
+        case 1: /* time (fixed32) */
+            if (wire != MESHC_WIRE_FIXED32) return;
+            evt->tel_time = meshc_reader_read_fixed32(&r);
+            break;
+        case 2: { /* device_metrics */
+            size_t n = 0;
+            const uint8_t *p = meshc_reader_read_bytes(&r, &n);
+            if (p == NULL) return;
+            evt->has_tel_payload = true;
+            evt->tel_kind = MESHC_TEL_DEVICE;
+            parse_device_metrics_body(p, n, evt);
+            break;
+        }
+        case 3: { /* environment_metrics */
+            size_t n = 0;
+            const uint8_t *p = meshc_reader_read_bytes(&r, &n);
+            if (p == NULL) return;
+            evt->has_tel_payload = true;
+            evt->tel_kind = MESHC_TEL_ENVIRONMENT;
+            parse_environment_metrics_body(p, n, evt);
+            break;
+        }
+        case 5: { /* power_metrics */
+            size_t n = 0;
+            const uint8_t *p = meshc_reader_read_bytes(&r, &n);
+            if (p == NULL) return;
+            evt->has_tel_payload = true;
+            evt->tel_kind = MESHC_TEL_POWER;
+            evt->has_tel_power = true;
+            parse_power_metrics_body(p, n, evt);
+            break;
+        }
         default:
             if (!meshc_reader_skip_field(&r, wire)) return;
             break;
@@ -595,6 +736,9 @@ static bool parse_data_msg(const uint8_t *msg, size_t len,
     }
     if (evt->pkt_portnum == MESHC_PORT_ADMIN) {
         evt->is_admin_response = true;
+    }
+    if (evt->pkt_portnum == MESHC_PORT_TELEMETRY) {
+        parse_telemetry_payload(evt->pkt_payload, evt->pkt_payload_len, evt);
     }
     return true;
 }
@@ -979,6 +1123,7 @@ bool meshc_dec_from_radio(const uint8_t *data, size_t len, MeshcFromRadioEvent *
     evt->voltage = NAN;
     evt->channel_utilization = NAN;
     evt->air_util_tx = NAN;
+    evt->uptime_seconds = UINT32_MAX;
     evt->hw_model = -1;
     evt->role = -1;
     evt->bluetooth_fixed_pin = UINT32_MAX;
@@ -988,6 +1133,20 @@ bool meshc_dec_from_radio(const uint8_t *data, size_t len, MeshcFromRadioEvent *
     evt->position_fixed = -1;
     evt->lora_frequency_offset = NAN;
     evt->lora_override_frequency = NAN;
+    /* TELEMETRY_APP — sentinel-значения метрик */
+    evt->tel_temperature = NAN;
+    evt->tel_humidity = NAN;
+    evt->tel_pressure = NAN;
+    evt->tel_gas_resistance = NAN;
+    evt->tel_env_voltage = NAN;
+    evt->tel_current = NAN;
+    evt->tel_iaq = UINT32_MAX;
+    evt->tel_ch1_voltage = NAN;
+    evt->tel_ch1_current = NAN;
+    evt->tel_ch2_voltage = NAN;
+    evt->tel_ch2_current = NAN;
+    evt->tel_ch3_voltage = NAN;
+    evt->tel_ch3_current = NAN;
 
     MeshcReader r;
     meshc_reader_init(&r, data, len);
@@ -1167,6 +1326,9 @@ size_t meshc_event_to_json(const MeshcFromRadioEvent *evt, char *out, size_t cap
                 json_append(&j, ",\"channel_utilization\":%.3f", evt->channel_utilization);
             }
             if (!isnan(evt->air_util_tx)) json_append(&j, ",\"air_util_tx\":%.3f", evt->air_util_tx);
+            if (evt->has_uptime_seconds) {
+                json_append(&j, ",\"uptime_seconds\":%u", evt->uptime_seconds);
+            }
         }
         if (evt->hw_model >= 0) json_append(&j, ",\"hw_model\":%d", evt->hw_model);
         if (evt->role >= 0) json_append(&j, ",\"role\":%d", evt->role);
@@ -1245,6 +1407,68 @@ size_t meshc_event_to_json(const MeshcFromRadioEvent *evt, char *out, size_t cap
             json_append(&j, ",\"pos_latitude_i\":%d", evt->pos_latitude_i);
             json_append(&j, ",\"pos_longitude_i\":%d", evt->pos_longitude_i);
             if (evt->has_pos_altitude) json_append(&j, ",\"pos_altitude\":%d", evt->pos_altitude);
+        }
+        if (evt->has_tel_payload) {
+            json_append(&j, ",\"tel_kind\":%d", evt->tel_kind);
+            if (evt->tel_time > 0) json_append(&j, ",\"tel_time\":%u", evt->tel_time);
+            if (evt->tel_kind == MESHC_TEL_DEVICE && evt->has_device_metrics) {
+                if (evt->battery_level != UINT32_MAX) {
+                    json_append(&j, ",\"battery_level\":%u", evt->battery_level);
+                }
+                if (!isnan(evt->voltage)) json_append(&j, ",\"voltage\":%.3f", evt->voltage);
+                if (!isnan(evt->channel_utilization)) {
+                    json_append(&j, ",\"channel_utilization\":%.3f", evt->channel_utilization);
+                }
+                if (!isnan(evt->air_util_tx)) {
+                    json_append(&j, ",\"air_util_tx\":%.3f", evt->air_util_tx);
+                }
+            }
+            if (evt->has_uptime_seconds) {
+                json_append(&j, ",\"uptime_seconds\":%u", evt->uptime_seconds);
+            }
+            if (evt->tel_kind == MESHC_TEL_ENVIRONMENT) {
+                if (evt->has_tel_temperature) {
+                    json_append(&j, ",\"tel_temperature\":%.3f", evt->tel_temperature);
+                }
+                if (evt->has_tel_humidity) {
+                    json_append(&j, ",\"tel_humidity\":%.3f", evt->tel_humidity);
+                }
+                if (evt->has_tel_pressure) {
+                    json_append(&j, ",\"tel_pressure\":%.3f", evt->tel_pressure);
+                }
+                if (evt->has_tel_gas_resistance) {
+                    json_append(&j, ",\"tel_gas_resistance\":%.3f", evt->tel_gas_resistance);
+                }
+                if (evt->has_tel_env_voltage) {
+                    json_append(&j, ",\"tel_env_voltage\":%.3f", evt->tel_env_voltage);
+                }
+                if (evt->has_tel_current) {
+                    json_append(&j, ",\"tel_current\":%.3f", evt->tel_current);
+                }
+                if (evt->has_tel_iaq) {
+                    json_append(&j, ",\"tel_iaq\":%u", evt->tel_iaq);
+                }
+            }
+            if (evt->has_tel_power) {
+                if (!isnan(evt->tel_ch1_voltage)) {
+                    json_append(&j, ",\"tel_ch1_voltage\":%.3f", evt->tel_ch1_voltage);
+                }
+                if (!isnan(evt->tel_ch1_current)) {
+                    json_append(&j, ",\"tel_ch1_current\":%.3f", evt->tel_ch1_current);
+                }
+                if (!isnan(evt->tel_ch2_voltage)) {
+                    json_append(&j, ",\"tel_ch2_voltage\":%.3f", evt->tel_ch2_voltage);
+                }
+                if (!isnan(evt->tel_ch2_current)) {
+                    json_append(&j, ",\"tel_ch2_current\":%.3f", evt->tel_ch2_current);
+                }
+                if (!isnan(evt->tel_ch3_voltage)) {
+                    json_append(&j, ",\"tel_ch3_voltage\":%.3f", evt->tel_ch3_voltage);
+                }
+                if (!isnan(evt->tel_ch3_current)) {
+                    json_append(&j, ",\"tel_ch3_current\":%.3f", evt->tel_ch3_current);
+                }
+            }
         }
         break;
     default:

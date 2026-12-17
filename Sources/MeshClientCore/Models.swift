@@ -19,6 +19,10 @@ public struct MeshNode: Identifiable, Hashable {
     public var voltage: Float?
     public var channelUtilization: Float?
     public var airUtilTx: Float?
+    /// Аптайм ноды (DeviceMetrics.uptime_seconds, секунды)
+    public var uptimeSeconds: UInt32?
+    /// Последняя телеметрия (окружение/питание + время пакета)
+    public var telemetry: NodeTelemetry?
     public var hwModelText: String?
     public var roleText: String?
     public var viaMqtt = false
@@ -59,6 +63,47 @@ public struct MeshNode: Identifiable, Hashable {
         case 0...100: return "\(batteryLevel)%"
         default: return String(batteryLevel)
         }
+    }
+}
+
+/// Телеметрия узла из TELEMETRY_APP-пакетов (telemetry.proto).
+/// Вариант DeviceMetrics пишется в общие поля MeshNode (batteryLevel/
+/// voltage/channelUtilization/airUtilTx/uptimeSeconds); здесь хранятся
+/// окружение (EnvironmentMetrics) и питание (PowerMetrics) + время
+/// последнего пакета.
+public struct NodeTelemetry: Hashable {
+    /// Время последнего TELEMETRY_APP-пакета этой ноды
+    public var updatedAt: Date
+    // EnvironmentMetrics
+    public var temperature: Float?   // °C
+    public var humidity: Float?      // %
+    public var pressure: Float?      // гПа
+    public var gasResistance: Float? // МОм
+    public var envVoltage: Float?    // В (напряжение питания датчика)
+    public var current: Float?       // А
+    public var iaq: UInt32?          // индекс воздуха (0–500)
+    // PowerMetrics (каналы 1–3)
+    public var ch1Voltage: Float?
+    public var ch1Current: Float?
+    public var ch2Voltage: Float?
+    public var ch2Current: Float?
+    public var ch3Voltage: Float?
+    public var ch3Current: Float?
+
+    public init(updatedAt: Date = Date()) {
+        self.updatedAt = updatedAt
+    }
+
+    /// Есть ли хотя бы одна метрика окружения
+    public var hasEnvironment: Bool {
+        temperature != nil || humidity != nil || pressure != nil
+            || gasResistance != nil || envVoltage != nil || current != nil || iaq != nil
+    }
+
+    /// Есть ли хотя бы один канал PowerMetrics
+    public var hasPower: Bool {
+        ch1Voltage != nil || ch1Current != nil || ch2Voltage != nil
+            || ch2Current != nil || ch3Voltage != nil || ch3Current != nil
     }
 }
 
