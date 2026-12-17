@@ -793,7 +793,14 @@ class MeshtasticBle(private val context: Context) {
                     finishDrain()
                     return@post
                 }
-                Diagnostics.log("MeshClient: FromRadio read: ${data.size} bytes")
+                if (data.size <= 24) {
+                    // Маленькие чтения — аномальные (NONE-события/спецпакеты):
+                    // логируем hex для диагностики
+                    val hex = data.take(24).joinToString(" ") { String.format("%02x", it) }
+                    Diagnostics.log("MeshClient: FromRadio read: ${data.size} bytes: $hex")
+                } else {
+                    Diagnostics.log("MeshClient: FromRadio read: ${data.size} bytes")
+                }
                 mainHandler.post { onFromRadioData?.invoke(data) }
                 // Читаем дальше, пока не получим пустой пакет
                 drainStep()

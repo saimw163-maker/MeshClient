@@ -767,6 +767,27 @@ static void test_traceroute_decode(void) {
     uint8_t buf[64];
     size_t q = meshc_enc_traceroute_request(buf, sizeof(buf), 42, 777, 1, 0);
     CHECK(q > 0, "traceroute: запрос закодирован");
+
+    /* Пустой RouteDiscovery (LEN 0) — валидный ответ: route_count=0,
+       has_route_discovery=true («прямое соединение», семантика
+       meshtastic-python) */
+    meshc_writer_init(&dw, data, sizeof(data));
+    meshc_writer_put_tag(&dw, 1, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&dw, 70);
+    meshc_writer_put_message(&dw, 2, rd, 0);
+    meshc_writer_init(&pw, pkt, sizeof(pkt));
+    meshc_writer_put_tag(&pw, 1, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, 777);
+    meshc_writer_put_tag(&pw, 6, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, 31);
+    meshc_writer_put_message(&pw, 4, data, dw.len);
+    meshc_writer_init(&fw, fr, sizeof(fr));
+    meshc_writer_put_message(&fw, 2, pkt, pw.len);
+    MeshcFromRadioEvent evt3;
+    bool ok3 = meshc_dec_from_radio(fr, fw.len, &evt3);
+    CHECK(ok3, "traceroute empty: декодирован");
+    CHECK(evt3.has_route_discovery, "traceroute empty: has_route_discovery");
+    EXPECT_U64(evt3.route_count, 0, "traceroute empty: route_count");
 }
 
 int main(void) {

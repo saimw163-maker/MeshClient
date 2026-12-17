@@ -18,6 +18,11 @@ object Diagnostics {
         timeZone = java.util.TimeZone.getTimeZone("UTC")
     }
 
+    /** SimpleDateFormat и appendText не thread-safe: log() вызываются из
+     *  BLE-потока и main-лоопера; без блокировки строки лога рвутся и
+     *  перемешиваются (наблюдено в diagnostics.log) */
+    private val lock = Any()
+
     fun init(context: Context) {
         val dir = File(context.filesDir, "logs")
         dir.mkdirs()
@@ -33,10 +38,10 @@ object Diagnostics {
     }
 
     fun log(message: String) {
-        val line = "[${fmt.format(Date())}] $message"
+        val line = synchronized(lock) { "[${fmt.format(Date())}] $message" }
         Log.i("MeshClient", message)
         try {
-            logFile?.appendText(line + "\n")
+            synchronized(lock) { logFile?.appendText(line + "\n") }
         } catch (_: Exception) {
             // диагностика не должна ронять приложение
         }

@@ -422,7 +422,14 @@ extension MeshtasticBLE: CBPeripheralDelegate {
             return
         }
 
-        Diagnostics.log("MeshClient: FromRadio read: \(data.count) bytes")
+        if data.count <= 24 {
+            // Маленькие чтения — аномальные (NONE-события/спецпакеты):
+            // логируем hex для диагностики
+            let hex = data.prefix(24).map { String(format: "%02x", $0) }.joined(separator: " ")
+            Diagnostics.log("MeshClient: FromRadio read: \(data.count) bytes: \(hex)")
+        } else {
+            Diagnostics.log("MeshClient: FromRadio read: \(data.count) bytes")
+        }
         onFromRadioData?(data)
 
         if !isLegacy {

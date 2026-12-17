@@ -19,11 +19,18 @@ enum Diagnostics {
 
     private static let maxSize: UInt64 = 2 * 1024 * 1024
 
+    /// Последовательная очередь записи: конкурентные глобальные async-блоки
+    /// открывали файл параллельно (seekToEnd+write у нескольких потоков) —
+    /// строки лога перемешивались и рвались (наблюдено в diagnostics.log)
+    private static let writeQueue = DispatchQueue(label: "meshclient.diagnostics.write")
+
     static func log(_ message: String) {
         NSLog("MeshClient: %@", message)
-        let line = "[\(formatter.string(from: Date()))] \(message)\n"
-        guard let data = line.data(using: .utf8) else { return }
-        DispatchQueue.global(qos: .utility).async {
+        // Форматирование и запись — на одной последовательной очереди
+        // (ISO8601DateFormatter тоже не thread-safe)
+        writeQueue.async {
+            let line = "[\(formatter.string(from: Date()))] \(message)\n"
+            guard let data = line.data(using: .utf8) else { return }
             // Ротация: если файл большой — начинаем заново
             if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
                let size = attrs[.size] as? UInt64, size > maxSize {

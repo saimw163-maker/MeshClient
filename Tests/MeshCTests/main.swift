@@ -827,6 +827,28 @@ func testTracerouteCrossValidation() throws {
     expectEqual(evt.route.0, UInt32(111), "traceroute: route[0]")
     expectEqual(evt.route.1, UInt32(222), "traceroute: route[1]")
     expectEqual(evt.route.2, UInt32(333), "traceroute: route[2]")
+
+    // Пустой RouteDiscovery (пустой payload) — валидный ответ:
+    // «прямое соединение» (route_count=0), не отбрасывается
+    var rdEmpty = RouteDiscovery()
+    var dataEmpty = DataMessage()
+    dataEmpty.portnum = .tracerouteApp
+    dataEmpty.payload = try rdEmpty.serializedData()
+    var respPktEmpty = MeshPacket()
+    respPktEmpty.id = 32
+    respPktEmpty.from = 777
+    respPktEmpty.to = MESHC_BROADCAST_ADDR
+    respPktEmpty.decoded = dataEmpty
+    var frEmpty = FromRadio()
+    frEmpty.payloadVariant = .packet(respPktEmpty)
+    let bytesEmpty = [UInt8](try frEmpty.serializedData())
+    var evtEmpty = MeshcFromRadioEvent()
+    let okEmpty = bytesEmpty.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytesEmpty.count, &evtEmpty)
+    }
+    check(okEmpty, "traceroute empty response decoded")
+    check(evtEmpty.has_route_discovery, "traceroute empty: has_route_discovery")
+    expectEqual(evtEmpty.route_count, UInt8(0), "traceroute empty: route_count")
 }
 
 func testReactionCodecRoundTrip() throws {

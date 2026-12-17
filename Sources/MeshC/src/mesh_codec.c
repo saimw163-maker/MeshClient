@@ -806,7 +806,10 @@ static bool parse_data_msg(const uint8_t *msg, size_t len,
     }
     if (evt->pkt_portnum == MESHC_PORT_TRACEROUTE) {
         parse_route_discovery(evt->pkt_payload, evt->pkt_payload_len, evt);
-        evt->has_route_discovery = evt->route_count > 0;
+        /* Любой TRACEROUTE_APP-пакет — ответ RouteDiscovery; пустой route
+           валиден и значит «прямое соединение» (семантика
+           meshtastic-python), поэтому не отбрасываем его */
+        evt->has_route_discovery = true;
     }
     return true;
 }
