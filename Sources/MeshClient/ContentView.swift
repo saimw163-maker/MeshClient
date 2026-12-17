@@ -54,6 +54,20 @@ struct ContentView: View {
                 .help("Карта узлов mesh-сети (позиции из NodeInfo)")
                 .disabled(session.state != .connected && session.state != .connecting)
             }
+            ToolbarItem(placement: .primaryAction) {
+                // Принудительный перезапрос базы узлов — в тулбаре, а не в
+                // конце секции «Узлы»: список может быть на сотни нод, и
+                // кнопка у его конца недостижима без прокрутки
+                Button {
+                    session.refreshNodes()
+                } label: {
+                    Label(session.refreshingNodes ? "Обновляю…" : "Обновить ноды",
+                          systemImage: session.refreshingNodes
+                              ? "arrow.triangle.2.circlepath" : "arrow.clockwise")
+                }
+                .help("Принудительно запросить базу узлов с рации (полный дамп node_info)")
+                .disabled(session.state != .connected || session.refreshingNodes)
+            }
         }
     }
 }
@@ -185,18 +199,6 @@ struct SidebarView: View {
                     }
                 }
 
-                // Принудительный перезапрос базы узлов с рации (полный дамп
-                // node_info); виден и при пустом списке
-                Button {
-                    session.refreshNodes()
-                } label: {
-                    Label(session.refreshingNodes ? "Обновляю базу узлов…" : "Обновить список нод",
-                          systemImage: session.refreshingNodes
-                              ? "arrow.triangle.2.circlepath" : "arrow.clockwise")
-                        .font(.caption)
-                }
-                .buttonStyle(.plain)
-                .disabled(session.state != .connected || session.refreshingNodes)
             } header: {
                 Text("Узлы (\(filteredNodes.count))")
             }
