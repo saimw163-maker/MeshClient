@@ -78,8 +78,16 @@ dark)
 open build/MeshClient.app
 ```
 
-Requires a Swift 6.x toolchain (Xcode or Command Line Tools). The `.app`
-bundle is needed for the macOS Bluetooth permission prompt (TCC).
+Requires a Swift 6.x toolchain. The core (`MeshC`/`MeshClientCore`) and the
+tests build with Command Line Tools alone; the SwiftUI app target additionally
+requires Xcode — the `@State`/`@StateObject` macro plugin
+(`libSwiftUIMacros.dylib`) ships only with it. `make_app.sh` wires Xcode's
+plugin path automatically when present and fails fast with instructions
+otherwise (CI builds the UI on `macos-latest`, where Xcode is available).
+Without Xcode you can still run `swift build --target MeshClientCore`,
+`swift run MeshCTests` and `./Scripts/run_ctests.sh`.
+
+The `.app` bundle is needed for the macOS Bluetooth permission prompt (TCC).
 
 ### Android (8.0+, ARM64)
 

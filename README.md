@@ -131,12 +131,15 @@ mute / игнор / удаление), статусы доставки, tapback-
 open build/MeshClient.app
 ```
 
-Требования: Swift 6.x toolchain (CLT или Xcode), macOS 14+.
-
-Если активны только Command Line Tools, скрипт автоматически подключает
-плагин SwiftUI-макросов из `/Applications/Xcode.app/.../MacOSX.platform/.../plugins`
-(иначе `@State`/`@StateObject` не компилируются). Альтернатива — принять лицензию
-Xcode (`sudo xcodebuild -license accept`) и переключить `xcode-select` на Xcode.
+Требования: Swift 6.x toolchain, macOS 14+. Ядро (`MeshC`/`MeshClientCore`)
+и тесты собираются одними Command Line Tools; UI-таргет (SwiftUI) требует
+Xcode — плагин макросов `@State`/`@StateObject`
+(`libSwiftUIMacros.dylib`) поставляется только с ним. Если Xcode установлен,
+`make_app.sh` автоматически подключает его плагин из
+`/Applications/Xcode.app/.../MacOSX.platform/.../plugins`, а если его нет —
+сразу сообщит об этом с инструкцией (в CI UI-сборка идёт на `macos-latest`,
+где Xcode есть). Без Xcode доступны: `swift build --target MeshClientCore`,
+`swift run MeshCTests`, `./Scripts/run_ctests.sh`.
 
 `.app`-бандл нужен, чтобы macOS показала запрос разрешения на Bluetooth (TCC).
 

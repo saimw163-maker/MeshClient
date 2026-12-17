@@ -10,10 +10,33 @@ echo "==> swift build (release)"
 # Если активны Command Line Tools (без прин.acceptlicense Xcode), подключаем
 # плагин SwiftUI-макросов из платформенного каталога Xcode вручную.
 PLUG="/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib/swift/host/plugins"
+CLT_PLUGIN="/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib"
 BUILD_ARGS=()
-if [ ! -f "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ] && [ -d "$PLUG" ]; then
+if [ ! -f "$CLT_PLUGIN" ] && [ -d "$PLUG" ]; then
     BUILD_ARGS+=(-Xswiftc -plugin-path -Xswiftc "$PLUG")
 fi
+
+# UI-таргету (SwiftUI) нужен плагин макросов @State/@StateObject
+# (libSwiftUIMacros.dylib) — он поставляется только вместе с Xcode.
+# Без него ядро и тесты собираются, а таргет MeshClient падает невнятной
+# ошибкой frontend («plugin for module 'SwiftUIMacros' not found») спустя
+# минуты сборки. Проверяем сразу и говорим, что делать.
+if [ ! -f "$CLT_PLUGIN" ] && [ ! -d "$PLUG" ]; then
+    echo "==> Проверка окружения" >&2
+    echo "Ошибка: для сборки UI-таргета (SwiftUI) нужен Xcode — в одних" >&2
+    echo "Command Line Tools нет плагина макросов SwiftUI (libSwiftUIMacros.dylib)." >&2
+    echo "" >&2
+    echo "Варианты:" >&2
+    echo "  1. Установите Xcode (App Store) и выполните:" >&2
+    echo "     sudo xcodebuild -license accept" >&2
+    echo "  2. Xcode в нестандартном месте — укажите путь к его" >&2
+    echo "     host/plugins в переменной PLUG (верх этого скрипта)." >&2
+    echo "" >&2
+    echo "Без UI-таргета можно собрать и протестировать ядро:" >&2
+    echo "  swift build --target MeshClientCore && swift run MeshCTests" >&2
+    exit 1
+fi
+
 swift build -c release "${BUILD_ARGS[@]}"
 
 BIN=".build/release/MeshClient"
