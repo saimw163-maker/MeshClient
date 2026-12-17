@@ -1107,10 +1107,11 @@ public final class MeshSession: ObservableObject {
 
             // Трассировка: NAK на traceroute-запрос — причина в панель ноды
             if let trNode = pendingTraceroutes[requestID] {
-                pendingTraceroutes.removeValue(forKey: requestID)
-                tracerouteTimeoutTasks[trNode]?.cancel()
-                tracerouteTimeoutTasks[trNode] = nil
                 if let errorReason, errorReason != 0 {
+                    // NAK — маршрут не построен; pending/таймаут снимаем
+                    pendingTraceroutes.removeValue(forKey: requestID)
+                    tracerouteTimeoutTasks[trNode]?.cancel()
+                    tracerouteTimeoutTasks[trNode] = nil
                     let text = routingErrorText(errorReason)
                     if var nodeObj = nodes[trNode] {
                         nodeObj.tracerouteError = text
@@ -1118,9 +1119,14 @@ public final class MeshSession: ObservableObject {
                     }
                     statusText = "Маршрут не построен: \(text)"
                     Diagnostics.log("traceroute NAK для пакета \(requestID): \(text) [MeshC]")
+                } else {
+                    // ACK — запрос доставлен, но RouteDiscovery ещё не пришёл:
+                    // pending и таймаут НЕ снимаем (маршрут может прийти позже)
+                    Diagnostics.log("MeshSession: traceroute ACK для пакета \(requestID) (\(String(format: "!%08x", trNode))), ждём RouteDiscovery [MeshC]")
                 }
                 return
             }
+            Diagnostics.log("MeshSession: routing без трекинга: requestID=\(requestID), ошибка=\(errorReason.map(String.init) ?? "nil"), from=\(String(format: "!%08x", evt.pkt_from)) [MeshC]")
             guard let nodeNum = pendingAcks[requestID] else { return }
             if let errorReason, errorReason != 0 {
                 let isRemote = evt.pkt_from != myNodeNum
@@ -1162,7 +1168,7 @@ public final class MeshSession: ObservableObject {
             Diagnostics.log("admin response: \(evt.pkt_payload_len) bytes [MeshC]")
 
         default:
-            if evt.pkt_portnum != UInt32(MESHC_PORT_NODEINFO) {
+            if evt.pkt_portnum != 0, evt.pkt_portnum != UInt32(MESHC_PORT_NODEINFO) {
                 Diagnostics.log("MeshSession: необработанный portnum \(evt.pkt_portnum) (\(evt.pkt_payload_len) bytes) [MeshC]")
             }
             break // position, nodeinfo и т.п. — позже

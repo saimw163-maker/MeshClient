@@ -19,7 +19,7 @@ extern "C" {
 
 /* PortNum */
 #define MESHC_PORT_TEXT_MESSAGE 1u
-#define MESHC_PORT_NODEINFO 2u
+#define MESHC_PORT_NODEINFO 4u
 #define MESHC_PORT_POSITION_APP 3u
 #define MESHC_PORT_ROUTING 5u
 #define MESHC_PORT_ADMIN 6u

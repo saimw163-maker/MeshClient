@@ -550,18 +550,24 @@ class MeshSession(
 
                 // Трассировка: NAK на traceroute-запрос — причина в панель ноды
                 pendingTraceroutes[requestID]?.let { trNode ->
-                    pendingTraceroutes.remove(requestID)
-                    tracerouteTimeouts[trNode]?.invoke()
-                    tracerouteTimeouts.remove(trNode)
                     if (errorReason != null && errorReason != 0) {
+                        // NAK — маршрут не построен; pending/таймаут снимаем
+                        pendingTraceroutes.remove(requestID)
+                        tracerouteTimeouts[trNode]?.invoke()
+                        tracerouteTimeouts.remove(trNode)
                         val text = routingErrorText(errorReason)
                         nodes[trNode]?.tracerouteError = text
                         lastError = "Маршрут не построен: $text"
                         statusText = "Маршрут не построен"
                         Diagnostics.log("traceroute NAK для пакета $requestID: $text [MeshC]")
+                    } else {
+                        // ACK — запрос доставлен, но RouteDiscovery ещё не пришёл:
+                        // pending и таймаут НЕ снимаем (маршрут может прийти позже)
+                        Diagnostics.log("MeshSession: traceroute ACK для пакета $requestID (!%08x), ждём RouteDiscovery [MeshC]".format(trNode.toLong()))
                     }
                     return
                 }
+                Diagnostics.log("MeshSession: routing без трекинга: requestID=$requestID, ошибка=$errorReason, from=!%08x [MeshC]".format(pkt.from.toLong()))
 
                 val nodeNum = pendingAcks[requestID] ?: return
                 if (errorReason != null && errorReason != 0) {
@@ -605,7 +611,9 @@ class MeshSession(
 
             MeshEventParser.PORT_NODEINFO -> {} // nodeinfo-пакеты — база грузится через node_info-события
             else -> {
-                Diagnostics.log("MeshSession: необработанный portnum ${pkt.portnum} (${pkt.payload.size} bytes) [MeshC]")
+                if (pkt.portnum != 0u) {
+                    Diagnostics.log("MeshSession: необработанный portnum ${pkt.portnum} (${pkt.payload.size} bytes) [MeshC]")
+                }
             }
         }
     }

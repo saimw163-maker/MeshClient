@@ -158,7 +158,7 @@ object MeshEventParser {
 
     /** PortNum (portnums.proto) */
     const val PORT_TEXT_MESSAGE = 1u
-    const val PORT_NODEINFO = 2u
+    const val PORT_NODEINFO = 4u
     const val PORT_POSITION_APP = 3u
     const val PORT_ROUTING = 5u
     const val PORT_ADMIN = 6u
