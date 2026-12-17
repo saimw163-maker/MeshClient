@@ -14,6 +14,9 @@ val projectRoot = rootProject.projectDir.parentFile
 val hostJniLib = layout.buildDirectory.file("host-jni/libmeshc_jni.dylib")
 // Единый источник версии для macOS (Scripts/make_app.sh) и Android
 val appVersion = file("${projectRoot.absolutePath}/VERSION").readText().trim()
+// BUILD_NUMBER — единый счётчик сборок macOS (Info.plist CFBundleVersion)
+// и Android (versionCode): релиз bump'ит оба файла вместе
+val appBuildNumber = file("${projectRoot.absolutePath}/BUILD_NUMBER").readText().trim().toInt()
 
 android {
     namespace = "org.meshtastic.meshclient"
@@ -25,7 +28,7 @@ android {
         applicationId = "org.meshtastic.meshclient"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
+        versionCode = appBuildNumber
         versionName = appVersion
 
         ndk {

@@ -5,6 +5,8 @@
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-17
+
 ### Добавлено
 - **Быстрый фильтр списка нод (macOS + Android)**: чипы «Все / Избранные /
   Слышимые» над списком — жёсткие фильтры, комбинируемые с текстовым
@@ -109,6 +111,7 @@
   позиция), редактирование каналов, история чатов в JSON,
   авто-reconnect, классификация pairing-ошибок (код 133 и др.).
 
+[0.6.0]: https://github.com/saimw163-maker/MeshClient/commits/main
 [0.5.0]: https://github.com/saimw163-maker/MeshClient/commits/main
 [0.4.0]: https://github.com/saimw163-maker/MeshClient/commits/main
 [0.3.0]: https://github.com/saimw163-maker/MeshClient/commits/main
