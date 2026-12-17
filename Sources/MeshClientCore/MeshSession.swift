@@ -87,6 +87,8 @@ public final class MeshSession: ObservableObject {
     private var nodeDbRefreshTimeoutTask: Task<Void, Never>?
     /// Идущие traceroute-запросы: packetID → номер ноды
     private var pendingTraceroutes: [UInt32: UInt32] = [:]
+    /// Таймауты traceroute: нода → задача (30 с без ответа — нода офлайн)
+    private var tracerouteTimeoutTasks: [UInt32: Task<Void, Never>] = [:]
     /// packetID → номер узла собеседника (для обновления статуса доставки)
     private var pendingAcks: [UInt32: UInt32] = [:]
     /// packetID → описание админ-запроса (для корреляции ACK/NAK на set_channel и пр.)
@@ -1106,6 +1108,8 @@ public final class MeshSession: ObservableObject {
             // Трассировка: NAK на traceroute-запрос — причина в панель ноды
             if let trNode = pendingTraceroutes[requestID] {
                 pendingTraceroutes.removeValue(forKey: requestID)
+                tracerouteTimeoutTasks[trNode]?.cancel()
+                tracerouteTimeoutTasks[trNode] = nil
                 if let errorReason, errorReason != 0 {
                     let text = routingErrorText(errorReason)
                     if var nodeObj = nodes[trNode] {
@@ -1236,6 +1240,26 @@ public final class MeshSession: ObservableObject {
             nodeObj.tracerouteError = nil
             nodes[nodeNum] = nodeObj
         }
+        // Таймаут: ответ ноды может идти десятки секунд (mesh-маршрутизация);
+        // через 30 с без ответа считаем ноду офлайн и показываем причину
+        tracerouteTimeoutTasks[nodeNum]?.cancel()
+        tracerouteTimeoutTasks[nodeNum] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.tracerouteTimeoutTasks[nodeNum] = nil
+                guard self.pendingTraceroutes.contains(where: { $0.value == nodeNum }) else { return }
+                self.pendingTraceroutes = self.pendingTraceroutes.filter { $0.value != nodeNum }
+                if var nodeObj = self.nodes[nodeNum] {
+                    nodeObj.tracerouteError = "Ответ не получен — нода, похоже, офлайн"
+                    self.nodes[nodeNum] = nodeObj
+                }
+                self.statusText = "Маршрут не получен — нода, похоже, офлайн"
+                Diagnostics.log(String(format: "MeshSession: traceroute timeout %@ [MeshC]",
+                                       String(format: "!%08x", nodeNum)))
+            }
+        }
         statusText = "Запрашиваю маршрут до \(String(format: "!%08x", nodeNum))…"
         Diagnostics.log(String(format: "MeshSession: traceroute-запрос до %@ [MeshC]",
                                String(format: "!%08x", nodeNum)))
@@ -1259,6 +1283,8 @@ public final class MeshSession: ObservableObject {
         node.tracerouteAt = Date()
         nodes[nodeNum] = node
         pendingTraceroutes = pendingTraceroutes.filter { $0.value != nodeNum }
+        tracerouteTimeoutTasks[nodeNum]?.cancel()
+        tracerouteTimeoutTasks[nodeNum] = nil
         let hops = evt.route_count
         Diagnostics.log(String(format: "traceroute: %@ — маршрут из %u хопов [MeshC]",
                                String(format: "!%08x", nodeNum), hops))

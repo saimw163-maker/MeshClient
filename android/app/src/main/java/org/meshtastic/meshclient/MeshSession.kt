@@ -99,6 +99,8 @@ class MeshSession(
     private var nodeDbRefreshCancel: (() -> Unit)? = null
     /** Идущие traceroute-запросы: packetID → номер ноды */
     private val pendingTraceroutes = mutableMapOf<UInt, UInt>()
+    /** Таймауты traceroute: нода → canceller (30 с без ответа — нода офлайн) */
+    private val tracerouteTimeouts = mutableMapOf<UInt, () -> Unit>()
 
     private val nodes = mutableMapOf<UInt, MeshNode>()
     private val channels = mutableMapOf<Int, ChannelInfo>()
@@ -549,6 +551,8 @@ class MeshSession(
                 // Трассировка: NAK на traceroute-запрос — причина в панель ноды
                 pendingTraceroutes[requestID]?.let { trNode ->
                     pendingTraceroutes.remove(requestID)
+                    tracerouteTimeouts[trNode]?.invoke()
+                    tracerouteTimeouts.remove(trNode)
                     if (errorReason != null && errorReason != 0) {
                         val text = routingErrorText(errorReason)
                         nodes[trNode]?.tracerouteError = text
@@ -673,6 +677,19 @@ class MeshSession(
         transport.send(encoded)
         pendingTraceroutes[packetID] = nodeNum
         nodes[nodeNum]?.tracerouteError = null
+        // Таймаут: ответ ноды может идти десятки секунд (mesh-маршрутизация);
+        // через 30 с без ответа считаем ноду офлайн и показываем причину
+        tracerouteTimeouts[nodeNum]?.invoke()
+        tracerouteTimeouts[nodeNum] = scheduler.schedule(30_000) {
+            synchronized(this) {
+                tracerouteTimeouts.remove(nodeNum)
+                if (pendingTraceroutes.values.none { it == nodeNum }) return@synchronized
+                pendingTraceroutes.entries.removeAll { it.value == nodeNum }
+                nodes[nodeNum]?.tracerouteError = "Ответ не получен — нода, похоже, офлайн"
+                statusText = "Маршрут не получен — нода, похоже, офлайн"
+                Diagnostics.log("MeshSession: traceroute timeout !%08x [MeshC]".format(nodeNum.toLong()))
+            }
+        }
         statusText = "Запрашиваю маршрут до !%08x…".format(nodeNum.toLong())
         notifyChanged()
     }
@@ -699,6 +716,8 @@ class MeshSession(
         node.tracerouteAt = Date()
         nodes[nodeNum] = node
         pendingTraceroutes.entries.removeAll { it.value == nodeNum }
+        tracerouteTimeouts[nodeNum]?.invoke()
+        tracerouteTimeouts.remove(nodeNum)
         Diagnostics.log("traceroute: !%08x — маршрут из %d хопов [MeshC]".format(nodeNum.toLong(), route.size))
     }
 
