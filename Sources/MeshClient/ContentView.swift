@@ -3,6 +3,8 @@ import MeshClientCore
 
 struct ContentView: View {
     @EnvironmentObject var session: MeshSession
+    /// Открытие окна настроек (палитра в тулбаре)
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         // Фиксированный двухпанельный макет: список слева всегда виден и не
@@ -32,6 +34,17 @@ struct ContentView: View {
         .frame(minWidth: 760, minHeight: 480)
         .navigationTitle("MeshClient")
         .toolbar {
+            // Быстрый вход в настройки приложения (тема/внешний вид):
+            // дублирует меню «MeshClient → Настройки…» и ⌘, — шестерёнка
+            // в sidebar открывает настройки РАЦИИ, их не путать
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    openWindow(id: "app-settings")
+                } label: {
+                    Label("Настройки приложения", systemImage: "paintpalette")
+                }
+                .help("Настройки приложения (⌘,): внешний вид / тема")
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     session.selection = .map
