@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -81,22 +82,17 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
         EmptyPlaceholder("Узлов пока нет — подключитесь к рации (Настройки → Устройство)")
         return
     }
-    // Поиск: имя / сокращение / user ID / !hex / номер / модель железа / роль
-    // (порт .searchable sidebar macOS + поиск по hwModel/role — модель часто
-    // ищут: «tbeam», «heltec»…)
+    // Быстрый фильтр списка нод (порт NodeFilter macOS): все / избранное /
+    // слышимые за час; комбинируется с поиском. Логика — в чистой функции
+    // filterNodesForList (юнит-тест NodeFilterTest)
+    var nodeFilter by remember { mutableStateOf(NodeFilter.All) }
     var searchQuery by remember { mutableStateOf("") }
-    val nodes = if (searchQuery.isBlank()) allNodes else {
-        val q = searchQuery.trim().lowercase()
-        allNodes.filter { node ->
-            node.displayName.lowercase().contains(q) ||
-                node.shortName.lowercase().contains(q) ||
-                node.userID.lowercase().contains(q) ||
-                ("!" + "%08x".format(node.num.toLong())).contains(q) ||
-                node.num.toString().contains(q) ||
-                node.hwModelText?.lowercase()?.contains(q) == true ||
-                node.roleText?.lowercase()?.contains(q) == true
-        }
-    }
+    val nodes = filterNodesForList(
+        nodes = allNodes,
+        filter = nodeFilter,
+        query = searchQuery,
+        isFavorite = { session.isFavorite(it.num) },
+    )
     // Меню действий над нодой (долгий тап) и подтверждение удаления
     var actionNode by remember { mutableStateOf<MeshNode?>(null) }
     var deleteNode by remember { mutableStateOf<MeshNode?>(null) }
@@ -109,7 +105,23 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
             placeholder = { Text("Поиск нод…") },
             singleLine = true,
         )
+        // Быстрые фильтры списка нод (Material3 FilterChip; видны и для
+        // пустого списка — чтобы можно было переключить фильтр обратно)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            NodeFilter.entries.forEach { filter ->
+                FilterChip(
+                    selected = nodeFilter == filter,
+                    onClick = { nodeFilter = filter },
+                    label = { Text(filter.label, fontSize = 12.sp) },
+                )
+            }
+        }
         // Сводка «Слышу за час: X из Y» (порт сводки sidebar macOS)
+        // Y — размер всей базы (как в macOS: сводка описывает mesh-сеть,
+        // X — слышимые среди показанных)
         val recentCount = nodes.count { it.isRecentlyHeard() }
         Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)) {
             Row(
@@ -117,7 +129,7 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "📡 Слышу за час: $recentCount из ${nodes.size}",
+                    "📡 Слышу за час: $recentCount из ${allNodes.size}",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.secondary,
                 )
@@ -126,7 +138,15 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
         if (nodes.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Text(
-                    "Ничего не найдено по запросу «$searchQuery»",
+                    text = if (nodeFilter != NodeFilter.All) {
+                        val base = "По фильтру «${nodeFilter.label}» нод нет"
+                        if (searchQuery.isBlank()) base
+                        else "$base — и по запросу «$searchQuery» тоже"
+                    } else if (searchQuery.isBlank()) {
+                        "Ничего не найдено"
+                    } else {
+                        "Ничего не найдено по запросу «$searchQuery»"
+                    },
                     color = MaterialTheme.colorScheme.secondary,
                 )
             }
@@ -641,5 +661,42 @@ internal fun hexToBytes(hex: String): ByteArray {
     require(clean.length % 2 == 0) { "нечётная hex-строка" }
     return ByteArray(clean.length / 2) { i ->
         ((Character.digit(clean[2 * i], 16) shl 4) + Character.digit(clean[2 * i + 1], 16)).toByte()
+    }
+}
+
+/// Быстрый («жёсткий») фильтр списка нод (порт NodeFilter macOS) —
+/// комбинируется с поиском по строке
+internal enum class NodeFilter(val label: String) {
+    All("Все"),
+    Favorite("Избранные"),
+    Heard("Слышимые"),
+}
+
+/// Фильтрация списка нод: пресет (все / избранное / слышимые за час) +
+/// поисковая строка (имя / сокращение / user ID / !hex / номер / модель
+/// железа / роль — «tbeam», «heltec», «router»…). Чистая функция —
+/// покрыта юнит-тестами. Регрессия, от которой страхует тест: пресет
+/// обязан применяться и при пустой строке поиска.
+internal fun filterNodesForList(
+    nodes: List<MeshNode>,
+    filter: NodeFilter,
+    query: String,
+    isFavorite: (MeshNode) -> Boolean,
+): List<MeshNode> {
+    val preset = when (filter) {
+        NodeFilter.All -> nodes
+        NodeFilter.Favorite -> nodes.filter(isFavorite)
+        NodeFilter.Heard -> nodes.filter { it.isRecentlyHeard() }
+    }
+    val q = query.trim().lowercase()
+    if (q.isEmpty()) return preset
+    return preset.filter { node ->
+        node.displayName.lowercase().contains(q) ||
+            node.shortName.lowercase().contains(q) ||
+            node.userID.lowercase().contains(q) ||
+            ("!" + "%08x".format(node.num.toLong())).contains(q) ||
+            node.num.toString().contains(q) ||
+            node.hwModelText?.lowercase()?.contains(q) == true ||
+            node.roleText?.lowercase()?.contains(q) == true
     }
 }

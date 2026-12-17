@@ -14,7 +14,8 @@ real-world firmware traffic dumps.
 
 - BLE discovery and connection (Meshtastic API service), auto-reconnect
 - Node database: names, positions, firmware version, "heard in the last
-  hour" indicators
+  hour" indicators; quick list filters (all / favorites / heard in the
+  last hour) combined with text search
 - Full telemetry (TELEMETRY_APP packets): device metrics (battery,
   voltage, channel/air utilization, uptime), environment metrics
   (temperature, humidity, pressure, gas resistance, IAQ) and power

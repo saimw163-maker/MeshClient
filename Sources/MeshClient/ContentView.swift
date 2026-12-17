@@ -58,6 +58,56 @@ struct ContentView: View {
     }
 }
 
+/// Быстрый («жёсткий») фильтр списка нод — комбинируется с поиском
+enum NodeFilter: String, CaseIterable {
+    case all
+    case favorite
+    case heard
+
+    var label: String {
+        switch self {
+        case .all: return "Все"
+        case .favorite: return "Избранные"
+        case .heard: return "Слышимые"
+        }
+    }
+
+    var help: String {
+        switch self {
+        case .all: return "Без фильтров — все ноды"
+        case .favorite: return "Только избранные ноды"
+        case .heard: return "Ноды, слышанные за последний час («в эфире»)"
+        }
+    }
+}
+
+/// Капсула быстрого фильтра нод (активный — залита акцентом)
+struct NodeFilterChip: View {
+    let filter: NodeFilter
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(filter.label)
+                .font(.caption)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule().fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
+                )
+                .overlay(
+                    Capsule().strokeBorder(
+                        isSelected ? Color.accentColor : Color.secondary.opacity(0.4),
+                        lineWidth: isSelected ? 1 : 0.5)
+                )
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+        .help(filter.help)
+    }
+}
+
 // MARK: - Sidebar
 
 struct SidebarView: View {
@@ -67,6 +117,8 @@ struct SidebarView: View {
     @State private var showChannelCreator = false
     /// Строка поиска: фильтрует узлы (имя/сокращение/ID/номер) и каналы (имя)
     @State private var searchText = ""
+    /// Быстрый фильтр списка нод: все / избранное / слышимые за час
+    @State private var nodeFilter: NodeFilter = .all
 
     var body: some View {
         List(selection: $session.selection) {
@@ -100,9 +152,19 @@ struct SidebarView: View {
             }
 
             Section(isExpanded: $nodesExpanded) {
+                // Быстрые фильтры списка нод (видны и для пустого списка —
+                // чтобы можно было переключить фильтр обратно)
+                HStack(spacing: 6) {
+                    ForEach(NodeFilter.allCases, id: \.self) { filter in
+                        NodeFilterChip(filter: filter, isSelected: nodeFilter == filter) {
+                            nodeFilter = filter
+                        }
+                    }
+                    Spacer()
+                }
+
                 if filteredNodes.isEmpty {
-                    Text(searchText.isEmpty ? configStatusText
-                                            : "Ничего не найдено по запросу «\(searchText)»")
+                    Text(emptyNodesText)
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 } else {
@@ -146,13 +208,33 @@ struct SidebarView: View {
             : "Нет подключения к рации"
     }
 
-    /// Узлы, отфильтрованные поиском (имя / сокращение / user ID / номер)
-    /// (+ модель железа и роль — «tbeam», «heltec», «router»…)
+    /// Текст пустого списка нод: учитывает активный быстрый фильтр и поиск
+    private var emptyNodesText: String {
+        if nodeFilter != .all {
+            let base = "По фильтру «\(nodeFilter.label)» нод нет"
+            return searchText.isEmpty
+                ? base
+                : "\(base) — и по запросу «\(searchText)» тоже"
+        }
+        return searchText.isEmpty ? configStatusText
+                                 : "Ничего не найдено по запросу «\(searchText)»"
+    }
+
+    /// Узлы, отфильтрованные быстрым фильтром (избранное / слышимые за час)
+    /// + поиском (имя / сокращение / user ID / номер / модель железа / роль)
     private var filteredNodes: [MeshNode] {
-        let all = visibleNodes
-        guard !searchText.isEmpty else { return all }
+        let base: [MeshNode]
+        switch nodeFilter {
+        case .all:
+            base = visibleNodes
+        case .favorite:
+            base = visibleNodes.filter { session.favoriteNodes.contains($0.num) }
+        case .heard:
+            base = visibleNodes.filter { $0.isRecentlyHeard() }
+        }
+        guard !searchText.isEmpty else { return base }
         let q = searchText.lowercased()
-        return all.filter { node in
+        return base.filter { node in
             node.displayName.lowercased().contains(q)
                 || node.shortName.lowercased().contains(q)
                 || node.userID.lowercased().contains(q)
