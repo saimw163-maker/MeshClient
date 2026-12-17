@@ -47,6 +47,9 @@ class MeshSession(
     // MARK: Состояние (всё под synchronized(this))
 
     @Volatile var connected: Boolean = false
+
+    /** Идёт принудительный перезапрос базы узлов с рации (кнопка «Обновить») */
+    @Volatile var refreshingNodes: Boolean = false
         private set
     @Volatile var myNodeNum: UInt = 0u
         private set
@@ -92,6 +95,8 @@ class MeshSession(
     private var configRetryCount = 0
     private var configRetryCancel: (() -> Unit)? = null
     private var configRefreshCancel: (() -> Unit)? = null
+    /** Страховка от зависшего перезапроса базы узлов (таймаут 30 с) */
+    private var nodeDbRefreshCancel: (() -> Unit)? = null
 
     private val nodes = mutableMapOf<UInt, MeshNode>()
     private val channels = mutableMapOf<Int, ChannelInfo>()
@@ -181,6 +186,9 @@ class MeshSession(
             this.connected = connected
             if (connected) {
                 configReady = false
+                refreshingNodes = false
+                nodeDbRefreshCancel?.invoke()
+                nodeDbRefreshCancel = null
                 wantConfigID = 0u
                 configPacketsReceived = 0
                 configRetryCount = 0
@@ -196,6 +204,9 @@ class MeshSession(
                 configRetryCancel = null
                 configRefreshCancel?.invoke()
                 configRefreshCancel = null
+                nodeDbRefreshCancel?.invoke()
+                nodeDbRefreshCancel = null
+                refreshingNodes = false
                 configReady = false
                 statusText = "Отключено"
             }
@@ -244,6 +255,30 @@ class MeshSession(
                 requestConfig()
             }
         }
+    }
+
+    /** Принудительный перезапрос базы узлов с рации (кнопка «Обновить»):
+        рация пришлёт полный дамп (my_info + все node_info + каналы +
+        config_complete). Повторный запрос игнорируется, пока идёт первый;
+        страховка по таймауту — 30 секунд (порт refreshNodes Swift). */
+    fun refreshNodes() {
+        synchronized(this) {
+            if (!connected || refreshingNodes) return
+            refreshingNodes = true
+            statusText = "Обновляю базу узлов…"
+            nodeDbRefreshCancel?.invoke()
+            nodeDbRefreshCancel = scheduler.schedule(30_000) {
+                synchronized(this) {
+                    if (!refreshingNodes) return@synchronized
+                    refreshingNodes = false
+                    statusText = "База узлов: рация не ответила"
+                    Diagnostics.log("MeshSession: перезапрос базы узлов — таймаут")
+                }
+            }
+        }
+        Diagnostics.log("MeshSession: ручной перезапрос базы узлов [MeshC]")
+        notifyChanged()
+        requestConfig()
     }
 
     // MARK: Входящий поток
@@ -314,7 +349,14 @@ class MeshSession(
                 configReady = true
                 configRetryCancel?.invoke()
                 configRetryCancel = null
-                statusText = "Готов к работе"
+                nodeDbRefreshCancel?.invoke()
+                nodeDbRefreshCancel = null
+                if (refreshingNodes) {
+                    refreshingNodes = false
+                    statusText = "База узлов обновлена (${nodes.size} узлов)"
+                } else {
+                    statusText = "Готов к работе"
+                }
                 lastError = null
             }
 

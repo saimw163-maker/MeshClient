@@ -16,10 +16,15 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -133,6 +138,23 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.secondary,
                 )
+                Spacer(Modifier.weight(1f))
+                // Принудительный перезапрос базы узлов с рации (полный дамп
+                // node_info; порт кнопки «Обновить список нод» из sidebar macOS)
+                IconButton(
+                    onClick = { session.refreshNodes() },
+                    enabled = session.connected && !session.refreshingNodes,
+                ) {
+                    if (session.refreshingNodes) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "Обновить список нод",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                }
             }
         }
         if (nodes.isEmpty()) {

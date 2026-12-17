@@ -184,6 +184,19 @@ struct SidebarView: View {
                             .tag(ChatSelection.node(node.num))
                     }
                 }
+
+                // Принудительный перезапрос базы узлов с рации (полный дамп
+                // node_info); виден и при пустом списке
+                Button {
+                    session.refreshNodes()
+                } label: {
+                    Label(session.refreshingNodes ? "Обновляю базу узлов…" : "Обновить список нод",
+                          systemImage: session.refreshingNodes
+                              ? "arrow.triangle.2.circlepath" : "arrow.clockwise")
+                        .font(.caption)
+                }
+                .buttonStyle(.plain)
+                .disabled(session.state != .connected || session.refreshingNodes)
             } header: {
                 Text("Узлы (\(filteredNodes.count))")
             }

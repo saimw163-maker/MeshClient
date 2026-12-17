@@ -129,6 +129,32 @@ class SessionPipelineTest {
     }
 
     @Test
+    fun testRefreshNodesReRequestsConfig() {
+        // Подключение + my_info + config_complete → база готова
+        session.handleConnectionChanged(true)
+        sent.clear()
+        session.handleFromRadioBytes(myInfoPacket(42u))
+        // FromRadio.config_complete_id = поле 7 (varint)
+        val complete = WireWriter().apply { u32(7, 0x1234) }.toByteArray()
+        session.handleFromRadioBytes(complete)
+        assertFalse(session.refreshingNodes)
+
+        // Кнопка «Обновить» → отправлен новый want_config_id (ToRadio field 3),
+        // refreshingNodes=true; повторный вызов игнорируется
+        sent.clear()
+        session.refreshNodes()
+        assertTrue(session.refreshingNodes)
+        assertEquals(1, sent.size)
+        assertEquals(0x18.toByte(), sent[0][0])
+        session.refreshNodes()
+        assertEquals(1, sent.size)
+
+        // Второй config_complete → перезапрос завершён
+        session.handleFromRadioBytes(complete)
+        assertFalse(session.refreshingNodes)
+    }
+
+    @Test
     fun testManualPositionLockIgnoresBroadcast() {
         // Моя нода + ручная позиция → broadcast-позиции игнорируются
         session.handleConnectionChanged(true) // myNodeNum ещё 0 — установим через my_info

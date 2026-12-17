@@ -16,6 +16,8 @@ real-world firmware traffic dumps.
 - Node database: names, positions, firmware version, "heard in the last
   hour" indicators; quick list filters (all / favorites / heard in the
   last hour) combined with text search
+- On-demand node database refresh (button in the nodes list / nodes
+  screen) — full node_info re-dump from the radio without reconnecting
 - Full telemetry (TELEMETRY_APP packets): device metrics (battery,
   voltage, channel/air utilization, uptime), environment metrics
   (temperature, humidity, pressure, gas resistance, IAQ) and power

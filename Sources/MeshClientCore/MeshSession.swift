@@ -26,6 +26,8 @@ public final class MeshSession: ObservableObject {
     @Published public var channels: [Int32: ChannelInfo] = [:]
     @Published public var conversations: [UInt32: [ChatMessage]] = [:]
     @Published public var configReady = false
+    /// Идёт принудительный перезапрос базы узлов с рации (кнопка «Обновить»)
+    @Published public var refreshingNodes = false
     @Published public var statusText = "Bluetooth недоступен"
     /// Текущий выбранный чат: личный (узел) или групповой (канал)
     @Published public var selection: ChatSelection?
@@ -81,6 +83,8 @@ public final class MeshSession: ObservableObject {
     private var nodeInfoCount = 0
     private var configRetryTask: Task<Void, Never>?
     private var configRefreshTask: Task<Void, Never>?
+    /// Страховка от зависшего перезапроса базы узлов (таймаут 30 с)
+    private var nodeDbRefreshTimeoutTask: Task<Void, Never>?
     /// packetID → номер узла собеседника (для обновления статуса доставки)
     private var pendingAcks: [UInt32: UInt32] = [:]
     /// packetID → описание админ-запроса (для корреляции ACK/NAK на set_channel и пр.)
@@ -708,6 +712,8 @@ public final class MeshSession: ObservableObject {
     private func handleConnectionChanged(_ connected: Bool) {
         if connected {
             configReady = false
+            refreshingNodes = false
+            nodeDbRefreshTimeoutTask?.cancel()
             lastError = nil
             Notifier.shared.requestAuthorizationIfNeeded()
             pairingModeText = nil
@@ -727,6 +733,8 @@ public final class MeshSession: ObservableObject {
         } else {
             configRetryTask?.cancel()
             configReady = false
+            refreshingNodes = false
+            nodeDbRefreshTimeoutTask?.cancel()
             // Авто-reconnect: пробует переподключиться к последнему устройству
             scheduleReconnect()
         }
@@ -745,6 +753,29 @@ public final class MeshSession: ObservableObject {
         }
         Diagnostics.log("MeshSession: want_config_id=\(wantConfigID) [MeshC]")
         ble.send(Data(buf.prefix(n)))
+    }
+
+    /// Принудительный перезапрос базы узлов с рации (кнопка «Обновить
+    /// список»): рация пришлёт полный дамп (my_info + все node_info +
+    /// каналы + config_complete). Повторный запрос игнорируется, пока идёт
+    /// первый; страховка по таймауту — 30 секунд.
+    public func refreshNodes() {
+        guard state == .connected, !refreshingNodes else { return }
+        refreshingNodes = true
+        statusText = "Обновляю базу узлов…"
+        Diagnostics.log("MeshSession: ручной перезапрос базы узлов [MeshC]")
+        requestConfig()
+        nodeDbRefreshTimeoutTask?.cancel()
+        nodeDbRefreshTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.refreshingNodes else { return }
+                self.refreshingNodes = false
+                self.statusText = "База узлов: рация не ответила"
+                Diagnostics.log("MeshSession: перезапрос базы узлов — таймаут")
+            }
+        }
     }
 
     /// Если config_complete не пришёл за 8 секунд — повторить запрос (до 3 раз)
@@ -912,7 +943,13 @@ public final class MeshSession: ObservableObject {
             Diagnostics.log("MeshSession: config_complete_id=\(evt.config_complete_id), ожидали \(wantConfigID), узлов=\(nodes.count), nodeInfo=\(nodeInfoCount), каналов=\(channels.count) [MeshC]")
             configReady = true
             configRetryTask?.cancel()
-            statusText = "Готов к работе"
+            nodeDbRefreshTimeoutTask?.cancel()
+            if refreshingNodes {
+                refreshingNodes = false
+                statusText = "База узлов обновлена (\(nodes.count) узлов)"
+            } else {
+                statusText = "Готов к работе"
+            }
             lastError = nil
 
         case MESHC_EVT_CONFIG:
