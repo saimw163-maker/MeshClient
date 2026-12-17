@@ -18,6 +18,8 @@ real-world firmware traffic dumps.
   last hour) combined with text search
 - On-demand node database refresh (button in the nodes list / nodes
   screen) — full node_info re-dump from the radio without reconnecting
+- Traceroute: on-demand route discovery to a node across the mesh
+  (TRACEROUTE_APP → RouteDiscovery), shown in the node info panel
 - Full telemetry (TELEMETRY_APP packets): device metrics (battery,
   voltage, channel/air utilization, uptime), environment metrics
   (temperature, humidity, pressure, gas resistance, IAQ) and power

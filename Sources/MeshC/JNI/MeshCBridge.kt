@@ -40,6 +40,13 @@ object MeshCBridge {
         wantAck: Boolean, hopLimit: Int, replyId: Int, emojiFlag: Int
     ): ByteArray?
 
+    /** Traceroute-запрос (TRACEROUTE_APP, portnum 70): Data{portnum, want_response=true},
+        payload пуст. Ответ ноды — пакет TRACEROUTE_APP с RouteDiscovery{route}.
+        hopLimit=0 — пропустить поле (прошивка берёт дефолт ≤7 хопов). */
+    @JvmStatic external fun nativeEncodeTracerouteRequest(
+        packetId: Int, to: Int, channel: Int, hopLimit: Int
+    ): ByteArray?
+
     /** AdminMessage{set_channel} — установка канала. psk/name — null для defaults. */
     @JvmStatic external fun nativeEncodeAdminSetChannel(
         myNodeNum: Int, packetId: Int, index: Int, role: Int,

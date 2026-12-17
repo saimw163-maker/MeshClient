@@ -578,6 +578,8 @@ class MeshSession(
 
             MeshEventParser.PORT_TELEMETRY -> applyTelemetryPacket(pkt)
 
+            MeshEventParser.PORT_TRACEROUTE -> applyTracerouteResponse(pkt)
+
             MeshEventParser.PORT_ADMIN -> {
                 Diagnostics.log("admin response: ${pkt.payload.size} bytes [MeshC]")
             }
@@ -629,6 +631,46 @@ class MeshSession(
         node.telemetry = tel
         nodes[nodeNum] = node
         Diagnostics.log("telemetry: !%08x kind=$kind [MeshC]".format(nodeNum.toLong()))
+    }
+
+    /** Запрос маршрута до ноды через mesh (TRACEROUTE_APP) — порт
+        sendTraceroute Swift. Ответ ноды — пакет RouteDiscovery. */
+    fun sendTraceroute(nodeNum: UInt) {
+        synchronized(this) {
+            if (!connected) {
+                lastError = "Traceroute: нет подключения к рации"
+                return
+            }
+        }
+        val channel = sendChannelFor(nodeNum)
+        val packetID = randomPacketID()
+        Diagnostics.log("MeshSession: traceroute-запрос до !%08x [MeshC]".format(nodeNum.toLong()))
+        val encoded = MeshCBridge.nativeEncodeTracerouteRequest(
+            packetID.toInt(), nodeNum.toInt(), channel.toInt(), 0,
+        )
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования traceroute-запроса"
+            return
+        }
+        transport.send(encoded)
+        statusText = "Запрашиваю маршрут до !%08x…".format(nodeNum.toLong())
+        notifyChanged()
+    }
+
+    /** Ответ TRACEROUTE_APP: сохранить маршрут RouteDiscovery в ноду
+        (порт applyTracerouteResponse Swift). */
+    private fun applyTracerouteResponse(pkt: MeshEvent.MeshPacketEvent) {
+        val route = pkt.routeDiscovery ?: return
+        if (route.isEmpty()) return
+        val nodeNum = pkt.from
+        val node = nodes[nodeNum] ?: MeshNode(
+            num = nodeNum,
+            userID = "!%08x".format(nodeNum.toLong()),
+        )
+        node.tracerouteRoute = route
+        node.tracerouteAt = Date()
+        nodes[nodeNum] = node
+        Diagnostics.log("traceroute: !%08x — маршрут из %d нод [MeshC]".format(nodeNum.toLong(), route.size))
     }
 
     // MARK: Отправка сообщений

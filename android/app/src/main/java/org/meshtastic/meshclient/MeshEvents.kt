@@ -104,6 +104,8 @@ sealed class MeshEvent {
         val telCh2Current: Float?,
         val telCh3Voltage: Float?,
         val telCh3Current: Float?,
+        // TRACEROUTE_APP (pkt_portnum == 70): RouteDiscovery.route
+        val routeDiscovery: List<UInt>?,
     ) : MeshEvent() {
         override fun equals(other: Any?) =
             this === other || (other is MeshPacketEvent && id == other.id &&
@@ -160,6 +162,7 @@ object MeshEventParser {
     const val PORT_ROUTING = 5u
     const val PORT_ADMIN = 6u
     const val PORT_TELEMETRY = 67u
+    const val PORT_TRACEROUTE = 70u
 
     /** Варианты Telemetry.variant (зеркало mesh_codec.h: MESHC_TEL_*) */
     const val TEL_DEVICE = 1
@@ -265,6 +268,10 @@ object MeshEventParser {
                     telCh2Current = if (o.has("tel_ch2_current")) o.getDouble("tel_ch2_current").toFloat() else null,
                     telCh3Voltage = if (o.has("tel_ch3_voltage")) o.getDouble("tel_ch3_voltage").toFloat() else null,
                     telCh3Current = if (o.has("tel_ch3_current")) o.getDouble("tel_ch3_current").toFloat() else null,
+                    routeDiscovery = if (o.has("route_discovery")) {
+                        val arr = o.getJSONArray("route_discovery")
+                        (0 until arr.length()).map { arr.getLong(it).toUInt() }
+                    } else null,
                 )
 
                 else -> MeshEvent.Unknown

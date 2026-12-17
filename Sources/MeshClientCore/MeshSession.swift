@@ -1134,6 +1134,9 @@ public final class MeshSession: ObservableObject {
         case UInt32(MESHC_PORT_TELEMETRY):
             applyTelemetryPacket(evt)
 
+        case UInt32(MESHC_PORT_TRACEROUTE):
+            applyTracerouteResponse(evt)
+
         case UInt32(MESHC_PORT_ADMIN):
             Diagnostics.log("admin response: \(evt.pkt_payload_len) bytes [MeshC]")
 
@@ -1186,6 +1189,63 @@ public final class MeshSession: ObservableObject {
         nodes[nodeNum] = node
         Diagnostics.log(String(format: "telemetry: %@ kind=%d [MeshC]",
                                String(format: "!%08x", nodeNum), evt.tel_kind))
+    }
+
+    /// Запрос маршрута до ноды через mesh (TRACEROUTE_APP): рация/нода
+    /// ответит пакетом RouteDiscovery — маршрут сохранится в ноде и
+    /// покажется в панели информации.
+    public func sendTraceroute(to nodeNum: UInt32) {
+        guard state == .connected else {
+            lastError = "Traceroute: нет подключения к рации"
+            return
+        }
+        let channel = sendChannelFor(nodeNum: nodeNum)
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+        let n = buf.withUnsafeMutableBufferPointer {
+            Int(meshc_enc_traceroute_request($0.baseAddress!, $0.count,
+                                             packetID, nodeNum, channel, 0))
+        }
+        guard n > 0 else {
+            lastError = "MeshC: ошибка кодирования traceroute-запроса"
+            return
+        }
+        ble.send(Data(buf.prefix(n)))
+        statusText = "Запрашиваю маршрут до \(String(format: "!%08x", nodeNum))…"
+        Diagnostics.log(String(format: "MeshSession: traceroute-запрос до %@ [MeshC]",
+                               String(format: "!%08x", nodeNum)))
+    }
+
+    /// Ответ TRACEROUTE_APP: сохранить маршрут RouteDiscovery в ноду.
+    /// Ответ приходит от ноды-получателя (pkt_from == запрошенная нода).
+    private func applyTracerouteResponse(_ evt: MeshcFromRadioEvent) {
+        guard evt.has_route_discovery else { return }
+        let nodeNum = evt.pkt_from
+        var node = nodes[nodeNum] ?? MeshNode(num: nodeNum, longName: "", shortName: "",
+                                              userID: String(format: "!%08x", nodeNum), lastHeard: nil)
+        node.tracerouteRoute = Self.routeSlice(evt.route, evt.route_count)
+        node.tracerouteAt = Date()
+        nodes[nodeNum] = node
+        let hops = evt.route_count
+        Diagnostics.log(String(format: "traceroute: %@ — маршрут из %u нод [MeshC]",
+                               String(format: "!%08x", nodeNum), hops))
+    }
+
+    /// C-массив RouteDiscovery.route (кортеж в Swift) → первые count элементов
+    private static func routeSlice(_ route: (UInt32, UInt32, UInt32, UInt32,
+                                             UInt32, UInt32, UInt32, UInt32),
+                                   _ count: UInt8) -> [UInt32] {
+        var result: [UInt32] = []
+        result.reserveCapacity(Int(count))
+        if count > 0 { result.append(route.0) }
+        if count > 1 { result.append(route.1) }
+        if count > 2 { result.append(route.2) }
+        if count > 3 { result.append(route.3) }
+        if count > 4 { result.append(route.4) }
+        if count > 5 { result.append(route.5) }
+        if count > 6 { result.append(route.6) }
+        if count > 7 { result.append(route.7) }
+        return result
     }
 
     private static func pairingModeLabel(_ raw: Int32) -> String {

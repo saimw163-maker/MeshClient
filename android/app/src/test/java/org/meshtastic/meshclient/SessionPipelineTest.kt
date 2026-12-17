@@ -155,6 +155,33 @@ class SessionPipelineTest {
     }
 
     @Test
+    fun testTracerouteResponseStored() {
+        // TRACEROUTE_APP-пакет с RouteDiscovery{route=[111,222,333]}
+        val rd = WireWriter().apply {
+            fixed32Field(1, 111u)
+            fixed32Field(1, 222u)
+            fixed32Field(1, 333u)
+        }.toByteArray()
+        val data = WireWriter().apply {
+            u32(1, 70)     // Data.portnum = TRACEROUTE_APP
+            bytes(2, rd)   // Data.payload = RouteDiscovery
+        }.toByteArray()
+        val pkt = WireWriter()
+        pkt.fixed32Field(1, 777u)           // from
+        pkt.fixed32Field(2, 0xFFFFFFFFu)    // to broadcast
+        pkt.fixed32Field(6, 31u)            // id
+        pkt.bytes(4, data)                  // decoded
+        session.handleFromRadioBytes(
+            WireWriter().apply { bytes(2, pkt.toByteArray()) }.toByteArray(),
+        )
+
+        val node = session.node(777u)
+        assertNotNull(node)
+        assertEquals(listOf(111u, 222u, 333u), node!!.tracerouteRoute)
+        assertNotNull(node.tracerouteAt)
+    }
+
+    @Test
     fun testManualPositionLockIgnoresBroadcast() {
         // Моя нода + ручная позиция → broadcast-позиции игнорируются
         session.handleConnectionChanged(true) // myNodeNum ещё 0 — установим через my_info

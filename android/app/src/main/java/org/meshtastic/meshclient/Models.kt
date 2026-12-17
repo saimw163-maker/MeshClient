@@ -37,6 +37,10 @@ data class MeshNode(
     var uptimeSeconds: UInt? = null,
     /** Последняя телеметрия (окружение/питание + время пакета) */
     var telemetry: NodeTelemetry? = null,
+    /** Маршрут до ноды через mesh (TRACEROUTE_APP RouteDiscovery.route) */
+    var tracerouteRoute: List<UInt>? = null,
+    /** Когда запрошен/получен маршрут */
+    var tracerouteAt: Date? = null,
     var hwModelText: String? = null,
     var roleText: String? = null,
     var viaMqtt: Boolean = false,

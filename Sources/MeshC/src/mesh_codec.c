@@ -123,6 +123,30 @@ size_t meshc_enc_text_message(uint8_t *buf, size_t cap, const MeshcTextMessage *
     return enc_to_radio_packet(buf, cap, pkt_buf, pkt_len);
 }
 
+size_t meshc_enc_traceroute_request(uint8_t *buf, size_t cap,
+                                    uint32_t packet_id, uint32_t to,
+                                    uint32_t channel, uint32_t hop_limit) {
+    /* Data { portnum=TRACEROUTE_APP, want_response=true }, payload пуст
+       (пустой RouteDiscovery). Ответ ноды придёт пакетом TRACEROUTE_APP
+       с RouteDiscovery — want_ack здесь не нужен. */
+    uint8_t data_buf[64];
+    size_t data_len = enc_data(data_buf, sizeof(data_buf),
+                               MESHC_PORT_TRACEROUTE,
+                               NULL, 0,
+                               true, 0, false,
+                               0, false, 0);
+    if (data_len == 0) return 0;
+
+    uint8_t pkt_buf[MESHC_MAX_MSG_LEN];
+    size_t pkt_len = enc_mesh_packet(pkt_buf, sizeof(pkt_buf),
+                                     to, channel, packet_id,
+                                     data_buf, data_len,
+                                     false, hop_limit);
+    if (pkt_len == 0) return 0;
+
+    return enc_to_radio_packet(buf, cap, pkt_buf, pkt_len);
+}
+
 size_t meshc_enc_admin_set_channel(uint8_t *buf, size_t cap,
                                    uint32_t my_node_num,
                                    const MeshcAdminChannel *ch) {
@@ -681,6 +705,46 @@ static void parse_routing_payload(const uint8_t *payload, size_t len,
     }
 }
 
+/* RouteDiscovery { route=1 (repeated fixed32) } из payload TRACEROUTE_APP.
+   Принимает обе wire-формы repeated fixed32: unpacked (по значению на tag —
+   nanopb/прошивка) и packed (длина + конкатенация — дефолт proto3,
+   SwiftProtobuf). snr_towards/snr_back пропускаем: соглашение о кодировании
+   SNR (int32 vs sint32 zigzag) в протоколах описано неоднозначно. */
+static void parse_route_discovery(const uint8_t *payload, size_t len,
+                                  MeshcFromRadioEvent *evt) {
+    MeshcReader r;
+    meshc_reader_init(&r, payload, len);
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return;
+        if (field == 1) { /* route */
+            if (wire == MESHC_WIRE_FIXED32) {
+                uint32_t node = meshc_reader_read_fixed32(&r);
+                if (evt->route_count < MESHC_MAX_ROUTE) {
+                    evt->route[evt->route_count] = node;
+                    evt->route_count++;
+                }
+            } else if (wire == MESHC_WIRE_LEN) {
+                size_t n = 0;
+                const uint8_t *p = meshc_reader_read_bytes(&r, &n);
+                if (p == NULL) return;
+                for (size_t i = 0; i + 4 <= n; i += 4) {
+                    uint32_t node;
+                    memcpy(&node, p + i, sizeof(node)); /* fixed32 — LE */
+                    if (evt->route_count < MESHC_MAX_ROUTE) {
+                        evt->route[evt->route_count] = node;
+                        evt->route_count++;
+                    }
+                }
+            } else {
+                return;
+            }
+            continue;
+        }
+        if (!meshc_reader_skip_field(&r, wire)) return;
+    }
+}
+
 /* MeshPacket.decoded (Data) */
 static bool parse_data_msg(const uint8_t *msg, size_t len,
                            MeshcFromRadioEvent *evt) {
@@ -739,6 +803,10 @@ static bool parse_data_msg(const uint8_t *msg, size_t len,
     }
     if (evt->pkt_portnum == MESHC_PORT_TELEMETRY) {
         parse_telemetry_payload(evt->pkt_payload, evt->pkt_payload_len, evt);
+    }
+    if (evt->pkt_portnum == MESHC_PORT_TRACEROUTE) {
+        parse_route_discovery(evt->pkt_payload, evt->pkt_payload_len, evt);
+        evt->has_route_discovery = evt->route_count > 0;
     }
     return true;
 }
@@ -1469,6 +1537,14 @@ size_t meshc_event_to_json(const MeshcFromRadioEvent *evt, char *out, size_t cap
                     json_append(&j, ",\"tel_ch3_current\":%.3f", evt->tel_ch3_current);
                 }
             }
+        }
+        if (evt->has_route_discovery) {
+            json_append(&j, ",\"route_discovery\":[");
+            for (uint8_t i = 0; i < evt->route_count && !j.overflow; i++) {
+                if (i > 0) json_append(&j, ",");
+                json_append(&j, "%u", evt->route[i]);
+            }
+            json_append(&j, "]");
         }
         break;
     default:

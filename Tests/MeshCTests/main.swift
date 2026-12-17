@@ -777,6 +777,58 @@ func testDecodeReplyId() throws {
     expectEqual(evt.pkt_id, UInt32(21), "pkt_id")
 }
 
+// ---- TRACEROUTE_APP: кросс-валидация MeshC ↔ SwiftProtobuf ----
+
+func testTracerouteCrossValidation() throws {
+    // Запрос: MeshC-кодирование → разбор SwiftProtobuf
+    var buf = [UInt8](repeating: 0, count: 128)
+    let n = buf.withUnsafeMutableBufferPointer {
+        meshc_enc_traceroute_request($0.baseAddress!, $0.count, 42, 777, 1, 0)
+    }
+    check(n > 0, "traceroute request encoded")
+    let toRadio = try ToRadio(serializedBytes: Array(buf.prefix(Int(n))))
+    guard case .some(.packet(let pkt))? = toRadio.payloadVariant else {
+        failures.append("traceroute: ожидали packet")
+        return
+    }
+    expectEqual(pkt.to, UInt32(777), "traceroute: to")
+    expectEqual(pkt.id, UInt32(42), "traceroute: id")
+    expectEqual(pkt.channel, UInt32(1), "traceroute: channel")
+    guard case .some(.decoded(let data))? = pkt.payloadVariant else {
+        failures.append("traceroute: ожидали decoded")
+        return
+    }
+    expectEqual(data.portnum, PortNum.tracerouteApp, "traceroute: portnum")
+    check(data.wantResponse, "traceroute: want_response")
+    check(!pkt.wantAck, "traceroute: no want_ack")
+
+    // Ответ: SwiftProtobuf RouteDiscovery → разбор MeshC
+    var rd = RouteDiscovery()
+    rd.route = [111, 222, 333]
+    var respData = DataMessage()
+    respData.portnum = .tracerouteApp
+    respData.payload = try rd.serializedData()
+    var respPkt = MeshPacket()
+    respPkt.id = 31
+    respPkt.from = 777
+    respPkt.to = MESHC_BROADCAST_ADDR
+    respPkt.decoded = respData
+    var fr = FromRadio()
+    fr.payloadVariant = .packet(respPkt)
+    let bytes = [UInt8](try fr.serializedData())
+    var evt = MeshcFromRadioEvent()
+    let ok = bytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+    }
+    check(ok, "traceroute response decoded")
+    check(evt.has_route_discovery, "traceroute: has_route_discovery")
+    expectEqual(evt.route_count, UInt8(3), "traceroute: route_count")
+    // C-массив route — кортеж в Swift: доступ через .0/.1/.2
+    expectEqual(evt.route.0, UInt32(111), "traceroute: route[0]")
+    expectEqual(evt.route.1, UInt32(222), "traceroute: route[1]")
+    expectEqual(evt.route.2, UInt32(333), "traceroute: route[2]")
+}
+
 func testReactionCodecRoundTrip() throws {
     // Кодируем: MeshC → SwiftProtobuf
     let emoji = "❤️"
@@ -1093,6 +1145,7 @@ runTest("decode: extended my_info (device_id/edition)") { try testDecodeMyInfoEx
 runTest("decode: config sections (lora/position/bluetooth)") { try testDecodeConfigSections() }
 runTest("decode: POSITION_APP payload") { try testDecodePositionApp() }
 runTest("decode: TELEMETRY_APP ↔ SwiftProtobuf (device/env/power)") { try testTelemetryCrossValidation() }
+runTest("decode: TRACEROUTE_APP ↔ SwiftProtobuf (запрос/маршрут)") { try testTracerouteCrossValidation() }
 runTest("decode: reply_id Swift→MeshC") { try testDecodeReplyId() }
 runTest("codec: tapback reaction round-trip") { try testReactionCodecRoundTrip() }
 runTest("codec: admin encoders ↔ SwiftProtobuf (этап 2)") { try testAdminEncodersCrossValidation() }

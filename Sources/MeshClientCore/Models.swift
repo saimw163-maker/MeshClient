@@ -23,6 +23,10 @@ public struct MeshNode: Identifiable, Hashable {
     public var uptimeSeconds: UInt32?
     /// Последняя телеметрия (окружение/питание + время пакета)
     public var telemetry: NodeTelemetry?
+    /// Маршрут до ноды через mesh (TRACEROUTE_APP RouteDiscovery.route)
+    public var tracerouteRoute: [UInt32]?
+    /// Когда запрошен/получен маршрут
+    public var tracerouteAt: Date?
     public var hwModelText: String?
     public var roleText: String?
     public var viaMqtt = false

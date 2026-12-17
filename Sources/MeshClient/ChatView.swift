@@ -468,6 +468,29 @@ struct NodeInfoPanel: View {
                 TelemetryInfoGrid(node: node)
             }
 
+            // Трассировка (TRACEROUTE_APP): маршрут до ноды через mesh
+            VStack(alignment: .leading, spacing: 4) {
+                if let route = node.tracerouteRoute, !route.isEmpty {
+                    HStack(spacing: 4) {
+                        Text("Маршрут").foregroundStyle(.secondary)
+                        Text(route.map { num in
+                            session.nodes[num]?.displayName ?? String(format: "!%08x", num)
+                        }.joined(separator: " → "))
+                    }
+                    .font(.callout)
+                    if let at = node.tracerouteAt {
+                        Text("запрошено \(at.formatted(.relative(presentation: .named)))")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                Button("Запросить маршрут") {
+                    session.sendTraceroute(to: node.num)
+                }
+                .font(.caption)
+                .disabled(session.state != .connected)
+            }
+
             // Управление нодой — не для своей ноды
             if node.num != session.myNodeNum {
                 Divider()

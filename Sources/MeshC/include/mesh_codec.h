@@ -23,6 +23,10 @@ extern "C" {
 #define MESHC_PORT_ROUTING 5u
 #define MESHC_PORT_ADMIN 6u
 #define MESHC_PORT_TELEMETRY 67u
+#define MESHC_PORT_TRACEROUTE 70u
+
+/* Максимум нод в RouteDiscovery.route (hop limit mesh ≤ 7 + респондент) */
+#define MESHC_MAX_ROUTE 8
 
 /* Варианты Telemetry.variant (telemetry.proto) — для pkt_portnum == 67.
    Номера — поля oneof самого Telemetry (device_metrics=2,
@@ -167,6 +171,15 @@ size_t meshc_enc_admin_toggle_muted_node(uint8_t *buf, size_t cap,
                                          uint32_t packet_id, uint32_t my_node_num,
                                          uint32_t node_num);
 
+/* ---- Traceroute (TRACEROUTE_APP, portnum 70) ----
+   Запрос: Data{portnum=TRACEROUTE_APP, want_response=true}, payload пуст
+   (пустой RouteDiscovery). Ответ — TRACEROUTE_APP-пакет с payload
+   RouteDiscovery{route: repeated fixed32} от ноды-получателя.
+   hop_limit=0 — пропустить поле (прошивка берёт дефолт, ≤7 хопов). */
+size_t meshc_enc_traceroute_request(uint8_t *buf, size_t cap,
+                                    uint32_t packet_id, uint32_t to,
+                                    uint32_t channel, uint32_t hop_limit);
+
 /* ---- Декодирование FromRadio ---- */
 
 /* Типы событий FromRadio. Именно #define, а не C-enum: Swift-импортёр
@@ -279,6 +292,12 @@ typedef struct {
     int32_t pos_longitude_i;
     int32_t pos_altitude;
     bool has_pos_altitude;
+
+    /* TRACEROUTE_APP payload (когда pkt_portnum == 70):
+       RouteDiscovery{route} — маршрут пакета через mesh */
+    bool has_route_discovery;
+    uint32_t route[MESHC_MAX_ROUTE];
+    uint8_t route_count;
 
     /* TELEMETRY_APP payload (когда pkt_portnum == 67).
        Вариант DeviceMetrics заполняет общие поля has_device_metrics/

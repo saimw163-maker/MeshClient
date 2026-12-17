@@ -711,6 +711,64 @@ static void test_node_admin_encoders(void) {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Traceroute: запрос (кодирование) + RouteDiscovery-декодирование    */
+/* ------------------------------------------------------------------ */
+static void test_traceroute_decode(void) {
+    /* RouteDiscovery{route=[111,222,333]} — repeated fixed32 (tag 0x0D) */
+    uint8_t rd[32];
+    MeshcWriter rw;
+    meshc_writer_init(&rw, rd, sizeof(rd));
+    uint32_t nodes[] = {111, 222, 333};
+    for (int i = 0; i < 3; i++) {
+        meshc_writer_put_tag(&rw, 1, MESHC_WIRE_FIXED32);
+        meshc_writer_put_fixed32(&rw, nodes[i]);
+    }
+
+    uint8_t data[64];
+    MeshcWriter dw;
+    meshc_writer_init(&dw, data, sizeof(data));
+    meshc_writer_put_tag(&dw, 1, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&dw, 70); /* portnum TRACEROUTE_APP */
+    meshc_writer_put_message(&dw, 2, rd, rw.len);
+
+    uint8_t pkt[96];
+    MeshcWriter pw;
+    meshc_writer_init(&pw, pkt, sizeof(pkt));
+    meshc_writer_put_tag(&pw, 1, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, 777); /* from */
+    meshc_writer_put_tag(&pw, 6, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, 31); /* id */
+    meshc_writer_put_message(&pw, 4, data, dw.len);
+
+    uint8_t fr[160];
+    MeshcWriter fw;
+    meshc_writer_init(&fw, fr, sizeof(fr));
+    meshc_writer_put_message(&fw, 2, pkt, pw.len);
+
+    MeshcFromRadioEvent evt;
+    bool ok = meshc_dec_from_radio(fr, fw.len, &evt);
+    CHECK(ok, "traceroute: декодирован");
+    CHECK(evt.has_route_discovery, "traceroute: has_route_discovery");
+    EXPECT_U64(evt.route_count, 3, "traceroute: route_count");
+    EXPECT_U64(evt.route[0], 111, "traceroute: route[0]");
+    EXPECT_U64(evt.route[1], 222, "traceroute: route[1]");
+    EXPECT_U64(evt.route[2], 333, "traceroute: route[2]");
+
+    char json[512];
+    size_t n = meshc_event_to_json(&evt, json, sizeof(json));
+    CHECK(n > 0, "traceroute: JSON сериализован");
+    CHECK(strstr(json, "\"route_discovery\":[111,222,333]") != NULL,
+          "traceroute: JSON route");
+
+    /* Запрос кодируется (структура ToRadio{packet} проверяется
+       SwiftProtobuf-тестом MeshCTests: ToRadio.packet — поле 1, а
+       meshc_dec_from_radio разбирает layout FromRadio) */
+    uint8_t buf[64];
+    size_t q = meshc_enc_traceroute_request(buf, sizeof(buf), 42, 777, 1, 0);
+    CHECK(q > 0, "traceroute: запрос закодирован");
+}
+
 int main(void) {
     printf("MeshCCtests: pure-C прогон ядра MeshC (host/Android)\n");
     test_varint_golden();
@@ -724,6 +782,7 @@ int main(void) {
     test_routing_and_nodeinfo();
     test_event_to_json();
     test_telemetry_decode();
+    test_traceroute_decode();
     printf("\nПроверок выполнено: %d\n", g_checks);
     if (g_failures == 0) {
         printf("ВСЕ C-ТЕСТЫ ПРОЙДЕНЫ ✓\n");

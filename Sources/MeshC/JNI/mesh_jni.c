@@ -65,6 +65,18 @@ Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeTextMessage(JNIEnv *env, jclas
 }
 
 JNIEXPORT jbyteArray JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeTracerouteRequest(JNIEnv *env, jclass cls,
+                                                                    jint packetId, jint to,
+                                                                    jint channel, jint hopLimit) {
+    (void)cls;
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    size_t n = meshc_enc_traceroute_request(buf, sizeof(buf),
+                                            (uint32_t)packetId, (uint32_t)to,
+                                            (uint32_t)channel, (uint32_t)hopLimit);
+    return n > 0 ? to_jbytes(env, buf, n) : NULL;
+}
+
+JNIEXPORT jbyteArray JNICALL
 Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminSetChannel(JNIEnv *env, jclass cls,
                                                                   jint myNodeNum, jint packetId,
                                                                   jint index, jint role,

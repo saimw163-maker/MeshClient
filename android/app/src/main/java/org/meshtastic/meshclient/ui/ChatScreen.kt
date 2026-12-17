@@ -749,6 +749,24 @@ private fun NodeInfoPanel(
                 // время, аптайм, окружение/питание (TELEMETRY_APP), время
                 // последнего пакета (порт TelemetryInfoGrid.swift)
                 TelemetryInfoRows(node)
+                // Трассировка (TRACEROUTE_APP): маршрут до ноды через mesh
+                node.tracerouteRoute?.let { route ->
+                    if (route.isNotEmpty()) {
+                        val names = route.joinToString(" → ") { num ->
+                            session?.node(num)?.displayName ?: "!%08x".format(num.toLong())
+                        }
+                        InfoLine("Маршрут", names)
+                        node.tracerouteAt?.let { InfoLine("Маршрут запрошен", formatLastHeard(it)) }
+                    }
+                }
+                if (session != null) {
+                    TextButton(
+                        onClick = { session.sendTraceroute(node.num) },
+                        enabled = session.connected,
+                    ) {
+                        Text("Запросить маршрут", fontSize = 12.sp)
+                    }
+                }
                 if (node.viaMqtt) InfoLine("MQTT", "через MQTT-шлюз")
                 // Управление нодой (порт NodeActionButtons macOS) — не для своей ноды
                 if (session != null && node.num != session.myNodeNum) {
