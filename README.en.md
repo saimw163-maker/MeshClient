@@ -34,6 +34,38 @@ Channel encryption is performed by the radio firmware: the app passes
 `decoded.payload` in clear and the firmware encrypts/decrypts under the
 channel PSK — no local crypto needed. PSKs are never written to disk.
 
+## Screenshots (Android)
+
+**Node list** — search, "on air" indicators, unread badges,
+favorite/ignored markers
+![Node list](docs/screenshots/android-nodes.png)
+
+**Chat with a node** — info panel with management buttons (favorite /
+mute / ignore / remove), delivery statuses, tapback reactions
+![Chat](docs/screenshots/android-chat.png)
+
+**Node search** — by name, short name, ID, number, hardware model
+![Search](docs/screenshots/android-search.png)
+
+**Node actions** — long-press menu: favorite, mute, ignore, remove
+![Node menu](docs/screenshots/android-node-menu.png)
+
+**Message actions** — react, reply, copy, forward, system share
+![Message menu](docs/screenshots/android-message-menu.png)
+
+**Forwarding** — destination picker (node/channel) and editable text
+![Forward](docs/screenshots/android-forward.png)
+
+**Channels** — list with last-message previews and search
+![Channels](docs/screenshots/android-channels.png)
+
+**Node map** — 113 nodes with positions (osmdroid / OSM)
+![Map](docs/screenshots/android-map.png)
+
+**Settings** — radio connection and appearance (theme: system / light /
+dark)
+![Settings](docs/screenshots/android-settings.png)
+
 ## Build
 
 ### macOS (14+)
