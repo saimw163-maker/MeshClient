@@ -23,3 +23,10 @@ third_party/
 
 # Прочее
 *.o
+
+# Ключи подписи релизных APK — НИКОГДА в репозиторий (репо публичный).
+# Хранение мейнтейнеров: ~/.meshclient (см. CONTRIBUTING.md)
+*.jks
+*.p12
+*.keystore
+signing/

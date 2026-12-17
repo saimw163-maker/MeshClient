@@ -5,6 +5,7 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -28,17 +29,36 @@ jobs:
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
           "$SDKMANAGER" "ndk;27.0.12077973"
-      - name: Сборка APK
-        run: ./gradlew --no-daemon :app:assembleDebug
+      - name: Подготовка ключа подписи релиза
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::warning::Секреты подписи (ANDROID_KEYSTORE_BASE64 и др.) не заданы — release соберётся с debug-подписью"
+            exit 0
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/meshclient-release.p12"
+          {
+            echo "MESHTASTIC_KEYSTORE=$RUNNER_TEMP/meshclient-release.p12"
+            echo "MESHTASTIC_STORE_PASSWORD=$STORE_PASSWORD"
+            echo "MESHTASTIC_KEY_ALIAS=$KEY_ALIAS"
+            echo "MESHTASTIC_KEY_PASSWORD=$KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+      - name: Сборка APK (release, стабильная подпись проекта)
+        run: ./gradlew --no-daemon :app:assembleRelease
         working-directory: android
       - name: Загрузка в релиз
+        if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          cp android/app/build/outputs/apk/debug/app-debug.apk MeshClient-debug.apk
+          cp android/app/build/outputs/apk/release/app-release.apk MeshClient.apk
           gh release create "$TAG" --title "MeshClient $TAG" --notes "См. CHANGELOG.md" 2>/dev/null || true
-          gh release upload "$TAG" MeshClient-debug.apk --clobber
+          gh release upload "$TAG" MeshClient.apk --clobber
 
   macos:
     name: macOS .app

@@ -18,6 +18,18 @@ val appVersion = file("${projectRoot.absolutePath}/VERSION").readText().trim()
 // и Android (versionCode): релиз bump'ит оба файла вместе
 val appBuildNumber = file("${projectRoot.absolutePath}/BUILD_NUMBER").readText().trim().toInt()
 
+// Стабильная подпись релизных APK: ключ проекта (НЕ в репозитории — он
+// публичный). Источники: env MESHTASTIC_KEYSTORE (путь к .p12/.jks) +
+// MESHTASTIC_STORE_PASSWORD / MESHTASTIC_KEY_ALIAS / MESHTASTIC_KEY_PASSWORD
+// (CI берёт их из секретов репозитория). Без ключа release-сборка
+// подписывается debug-ключом — локальные dev-сборки не ломаются.
+val releaseKeystorePath = System.getenv("MESHTASTIC_KEYSTORE")
+val releaseStorePassword = System.getenv("MESHTASTIC_STORE_PASSWORD")
+val releaseKeyAlias = System.getenv("MESHTASTIC_KEY_ALIAS")
+val releaseKeyPassword = System.getenv("MESHTASTIC_KEY_PASSWORD")
+val hasReleaseKeystore = releaseKeystorePath != null && releaseStorePassword != null
+        && releaseKeyAlias != null && releaseKeyPassword != null
+
 android {
     namespace = "org.meshtastic.meshclient"
     compileSdk = 35
@@ -52,9 +64,27 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseKeystore) {
+            create("projectRelease") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Релизный APK подписывается стабильным ключом проекта —
+            // обновления новых релизов ставятся поверх без удаления
+            // (без ключа в окружении — fallback на debug-подпись)
+            signingConfig = if (hasReleaseKeystore) {
+                signingConfigs.getByName("projectRelease")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

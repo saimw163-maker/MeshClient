@@ -95,7 +95,9 @@ The `.app` bundle is needed for the macOS Bluetooth permission prompt (TCC).
 ```bash
 cd android
 ./gradlew :app:assembleDebug          # APK (~10 MB with libmeshc_jni.so)
-./gradlew :app:testDebugUnitTest      # 20 full-pipeline scenarios
+./gradlew :app:testDebugUnitTest      # 26 unit-test scenarios
+./gradlew :app:assembleRelease        # release APK, stable project key
+                                      # (CI secrets; see CONTRIBUTING)
 ```
 
 Requires JDK 17 and Android SDK/NDK (r27c pinned via `ndkVersion`).
