@@ -674,20 +674,24 @@ class MeshSession(
         }
         val packetID = randomPacketID()
         Diagnostics.log("sendText(chan=$channelIndex, ${trimmed.length} chars, reply=$replyToID) [MeshC]")
+        // Broadcast без ACK: подтверждения от всех нод затопили бы сеть
+        // (паритет с macOS sendText(toChannel) — там want_ack=false)
         val encoded = MeshCBridge.nativeEncodeTextMessage(
             packetID.toInt(), MeshEventParser.BROADCAST_ADDR.toInt(), channelIndex,
             trimmed.toByteArray(Charsets.UTF_8),
-            true, 3, replyToID?.toInt() ?: 0, 0,
+            false, 3, replyToID?.toInt() ?: 0, 0,
         )
         if (encoded == null) {
             lastError = "MeshC: ошибка кодирования сообщения"
             return
         }
         transport.send(encoded)
+        // Broadcast-сообщение не получает ACK — статус сразу «доставлено»
+        // (как на macOS; иначе «⏳ отправляется» висел бы навсегда)
         appendChannelMessage(
             ChatMessage(
                 packetID = packetID, fromNode = myNodeNum, text = trimmed,
-                isIncoming = false, status = MessageStatus.Sending,
+                isIncoming = false, status = MessageStatus.Delivered,
                 channelIndex = channelIndex, replyID = replyToID,
             ),
             channelIndex,
