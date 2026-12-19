@@ -56,8 +56,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          # notes = секция текущей версии из CHANGELOG.md (до следующего «## [»)
+          awk -v ver="$VERSION" 'index($0, "## [" ver "]") == 1 {found=1; next} found && /^## \[/ {exit} found {print}' CHANGELOG.md > release_notes.md
+          [ -s release_notes.md ] || echo "См. CHANGELOG.md" > release_notes.md
           cp android/app/build/outputs/apk/release/app-release.apk MeshClient.apk
-          gh release create "$TAG" --title "MeshClient $TAG" --notes "См. CHANGELOG.md" 2>/dev/null || true
+          gh release create "$TAG" --title "MeshClient $TAG" --notes-file release_notes.md 2>/dev/null || true
           gh release upload "$TAG" MeshClient.apk --clobber
 
   macos:
@@ -74,5 +78,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          gh release create "$TAG" --title "MeshClient $TAG" --notes "См. CHANGELOG.md" 2>/dev/null || true
+          VERSION="${TAG#v}"
+          # notes = секция текущей версии из CHANGELOG.md (до следующего «## [»)
+          awk -v ver="$VERSION" 'index($0, "## [" ver "]") == 1 {found=1; next} found && /^## \[/ {exit} found {print}' CHANGELOG.md > release_notes.md
+          [ -s release_notes.md ] || echo "См. CHANGELOG.md" > release_notes.md
+          gh release create "$TAG" --title "MeshClient $TAG" --notes-file release_notes.md 2>/dev/null || true
           gh release upload "$TAG" build/MeshClient-macOS.zip --clobber
