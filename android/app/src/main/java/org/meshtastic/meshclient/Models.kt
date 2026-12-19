@@ -51,10 +51,38 @@ data class MeshNode(
 ) {
     val displayName: String get() = longName.ifEmpty { userID.ifEmpty { "!%08x".format(num) } }
 
+    /** Есть ли реальная геопозиция: координаты заданы и это не (0,0) —
+        «null island» = GPS без фикса / позиция не задана (единая проверка
+        для списка, карточки ноды, карты и расстояний; паритет с macOS
+        MapView: «нулевая позиция = не задана») */
+    val hasValidPosition: Boolean
+        get() = latitude != null && longitude != null &&
+            !(latitude == 0.0 && longitude == 0.0)
+
     /** Нода «в эфире»: nodeinfo слышен за окно (по умолчанию час) */
     fun isRecentlyHeard(windowSeconds: Long = 3600, now: Date = Date()): Boolean {
         val lastHeard = lastHeard ?: return false
         return lastHeard.time > now.time - windowSeconds * 1000
+    }
+
+    /** Нода «застарела»: не слышали дольше окна или lastHeard неизвестен
+        (порт isStaleHeard macOS; подсказка свежести цели трассировки) */
+    fun isStaleHeard(windowSeconds: Long = 3600, now: Date = Date()): Boolean {
+        val lastHeard = lastHeard ?: return true
+        return lastHeard.time <= now.time - windowSeconds * 1000
+    }
+
+    /** Возраст lastHeard по-человечески («26 мин», «1 ч 20 мин», «2 д 3 ч»);
+        null — lastHeard неизвестен (порт lastHeardAgeText macOS) */
+    fun lastHeardAgeText(now: Date = Date()): String? {
+        val lastHeard = lastHeard ?: return null
+        val seconds = maxOf(0L, (now.time - lastHeard.time) / 1000)
+        return when {
+            seconds < 60 -> "только что"
+            seconds < 3600 -> "${seconds / 60} мин"
+            seconds < 86400 -> "${seconds / 3600} ч ${seconds % 3600 / 60} мин"
+            else -> "${seconds / 86400} д ${seconds % 86400 / 3600} ч"
+        }
     }
 
     /** Батарея: 101 = «Питание USB», 1001 = «Неизвестно», 0–100 = проценты

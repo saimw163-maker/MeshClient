@@ -403,6 +403,8 @@ struct MessageBubble: View {
 struct NodeInfoPanel: View {
     @EnvironmentObject var session: MeshSession
     let node: MeshNode
+    /// Черновик заметки ноды (сохраняется по Enter / «Заметка» → setNodeNote)
+    @State private var noteDraft = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -416,7 +418,10 @@ struct NodeInfoPanel: View {
                 if let hw = node.hwModelText { infoRow("Аппаратное обеспечение", hw) }
                 if let role = node.roleText { infoRow("Роль", role) }
 
-                if let lat = node.latitude, let lon = node.longitude {
+                // (0,0) = GPS без фикса / позиция не задана: не показываем
+                // как реальную (паритет с картой, списком и расчётом расстояний;
+                // единая проверка MeshNode.hasValidPosition)
+                if node.hasValidPosition, let lat = node.latitude, let lon = node.longitude {
                     GridRow {
                         Text("Позиция").foregroundStyle(.secondary)
                         HStack(spacing: 8) {
@@ -447,6 +452,12 @@ struct NodeInfoPanel: View {
                     }
                 }
 
+                // Расстояние и пеленг до ноды (haversine; есть координаты
+                // у ноды и у нас — manual-позиция имеет приоритет)
+                if let dist = session.distanceText(to: node.num) {
+                    infoRow("Расстояние", dist)
+                }
+
                 if let snr = node.snr {
                     infoRow("SNR", String(format: "%.1f dB", snr))
                 }
@@ -461,6 +472,18 @@ struct NodeInfoPanel: View {
                 }
             } // Grid
             .font(.callout)
+
+            // Локальная заметка ноды: метка «чья это нода» в сети на сотни
+            // нод (персистится в ChatStore, показывается в списке нод)
+            HStack(spacing: 8) {
+                Text("Заметка").foregroundStyle(.secondary)
+                TextField("локальная метка ноды", text: $noteDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { session.setNodeNote(noteDraft, for: node.num) }
+            }
+            .font(.callout)
+            .onAppear { noteDraft = session.nodeNotes[node.num] ?? "" }
+            .onChange(of: node.num) { _, _ in noteDraft = session.nodeNotes[node.num] ?? "" }
 
             // Телеметрия (метрики устройства, окружение, питание,
             // время последнего TELEMETRY_APP-пакета)
@@ -494,6 +517,13 @@ struct NodeInfoPanel: View {
                 }
                 if let err = node.tracerouteError {
                     Text("Маршрут не построен: \(err)")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                // Подсказка свежести цели: нода давно не слышна — маршрут
+                // может не построиться (видна до и во время запроса)
+                if let warn = session.tracerouteStaleWarning(for: node.num) {
+                    Text("⚠ \(warn)")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }

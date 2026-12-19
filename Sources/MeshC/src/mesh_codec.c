@@ -126,9 +126,13 @@ size_t meshc_enc_text_message(uint8_t *buf, size_t cap, const MeshcTextMessage *
 size_t meshc_enc_traceroute_request(uint8_t *buf, size_t cap,
                                     uint32_t packet_id, uint32_t to,
                                     uint32_t channel, uint32_t hop_limit) {
-    /* Data { portnum=TRACEROUTE_APP, want_response=true }, payload пуст
-       (пустой RouteDiscovery). Ответ ноды придёт пакетом TRACEROUTE_APP
-       с RouteDiscovery — want_ack здесь не нужен. */
+    /* Data { portnum=TRACEROUTE_APP, want_response=true }, payload пуст.
+       want_ack=true — ОБЯЗАТЕЛЬНО (семантика прошивки: TraceRouteModule
+       ставит его в своих запросах — «use reliable delivery for traceroute
+       requests»): MeshModule::setReplyTo копирует want_ack запроса в ответ
+       RouteDiscovery, т.е. ответ становится надёжным (ретрансляции до
+       доставки). Без want_ack ответ уходит однократно и теряется в
+       загруженной сети — маршрут никогда не приходит (таймаут). */
     uint8_t data_buf[64];
     size_t data_len = enc_data(data_buf, sizeof(data_buf),
                                MESHC_PORT_TRACEROUTE,
@@ -141,7 +145,7 @@ size_t meshc_enc_traceroute_request(uint8_t *buf, size_t cap,
     size_t pkt_len = enc_mesh_packet(pkt_buf, sizeof(pkt_buf),
                                      to, channel, packet_id,
                                      data_buf, data_len,
-                                     false, hop_limit);
+                                     true, hop_limit); /* want_ack — см. выше */
     if (pkt_len == 0) return 0;
 
     return enc_to_radio_packet(buf, cap, pkt_buf, pkt_len);

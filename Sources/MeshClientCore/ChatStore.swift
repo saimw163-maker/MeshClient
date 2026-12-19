@@ -14,36 +14,63 @@ struct ChatArchive: Codable {
     var nodeFavorites: [String]? = nil
     var nodeIgnored: [String]? = nil
     var nodeMuted: [String]? = nil
+    /// Локальные заметки нод (номер узла строкой → текст). Опционально:
+    /// в старых файлах формата поле отсутствует.
+    var nodeNotes: [String: String]? = nil
+    /// Ручная (фиксированная) позиция своей ноды: персистится, чтобы
+    /// координаты из настроек переживали перезапуск приложения (опционально:
+    /// в старых файлах формата поле отсутствует).
+    var manualPosition: ManualPosition? = nil
 }
 
 /// Пользовательские настройки нод (локальные + зеркалируются на рацию
 /// admin-операциями favorite/ignored/muted)
-struct NodePrefs {
-    var favorites: Set<UInt32> = []
-    var ignored: Set<UInt32> = []
-    var muted: Set<UInt32> = []
+public struct NodePrefs {
+    public var favorites: Set<UInt32> = []
+    public var ignored: Set<UInt32> = []
+    public var muted: Set<UInt32> = []
+    /// Локальные заметки нод (номер → текст): метки «чья это нода»
+    public var notes: [UInt32: String] = [:]
+
+    public init(favorites: Set<UInt32> = [], ignored: Set<UInt32> = [],
+                muted: Set<UInt32> = [], notes: [UInt32: String] = [:]) {
+        self.favorites = favorites
+        self.ignored = ignored
+        self.muted = muted
+        self.notes = notes
+    }
 }
 
 /// Результат загрузки архива (типизированный, без громоздких кортежей)
-struct LoadedArchive {
-    var direct: [UInt32: [ChatMessage]] = [:]
-    var channels: [Int32: [ChatMessage]] = [:]
-    var reactions: [String: [Reaction]] = [:]
-    var unread: [String: Int] = [:]
+public struct LoadedArchive {
+    public var direct: [UInt32: [ChatMessage]] = [:]
+    public var channels: [Int32: [ChatMessage]] = [:]
+    public var reactions: [String: [Reaction]] = [:]
+    public var unread: [String: Int] = [:]
     var nodePrefs = NodePrefs()
+    /// Восстановленная ручная позиция (nil — не задавалась/сброшена)
+    public var manualPosition: ManualPosition? = nil
 }
 
 /// Простое хранилище истории чатов в JSON (Application Support/MeshClient)
-final class ChatStore {
+public final class ChatStore {
     private let fileURL: URL
     private let queue = DispatchQueue(label: "meshclient.store", qos: .utility)
 
-    init() {
+    /// fileURL — переопределение пути (юнит-тесты: временный файл вместо
+    /// Application Support); nil — стандартный путь приложения
+    public init(fileURL: URL? = nil) {
+        if let fileURL {
+            self.fileURL = fileURL
+            try? FileManager.default.createDirectory(
+                at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            return
+        }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
         let dir = base.appendingPathComponent("MeshClient", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        fileURL = dir.appendingPathComponent("chats.json")
+        self.fileURL = dir.appendingPathComponent("chats.json")
     }
 
     private static func nodeSet(_ arr: [String]?) -> Set<UInt32> {
@@ -52,7 +79,7 @@ final class ChatStore {
     }
 
     /// Загружает архив; старый формат (плоский [nodeNum: messages]) читается как direct
-    func load() -> LoadedArchive {
+    public func load() -> LoadedArchive {
         queue.sync {
             guard let data = try? Data(contentsOf: fileURL) else { return LoadedArchive() }
 
@@ -74,6 +101,13 @@ final class ChatStore {
                 loaded.nodePrefs.favorites = Self.nodeSet(archive.nodeFavorites)
                 loaded.nodePrefs.ignored = Self.nodeSet(archive.nodeIgnored)
                 loaded.nodePrefs.muted = Self.nodeSet(archive.nodeMuted)
+                // Ключи заметок — строки (номера нод): конвертируем обратно
+                if let notes = archive.nodeNotes {
+                    for (key, value) in notes {
+                        if let num = UInt32(key) { loaded.nodePrefs.notes[num] = value }
+                    }
+                }
+                loaded.manualPosition = archive.manualPosition
                 return loaded
             }
 
@@ -92,9 +126,9 @@ final class ChatStore {
         }
     }
 
-    func save(direct: [UInt32: [ChatMessage]], channels: [Int32: [ChatMessage]],
-              reactions: [String: [Reaction]], unread: [String: Int],
-              prefs: NodePrefs) {
+    public func save(direct: [UInt32: [ChatMessage]], channels: [Int32: [ChatMessage]],
+                     reactions: [String: [Reaction]], unread: [String: Int],
+                     prefs: NodePrefs, manualPosition: ManualPosition? = nil) {
         queue.async { [fileURL] in
             var archive = ChatArchive()
             archive.direct = Dictionary(uniqueKeysWithValues: direct.map { (String($0.key), $0.value) })
@@ -104,6 +138,9 @@ final class ChatStore {
             archive.nodeFavorites = prefs.favorites.isEmpty ? nil : prefs.favorites.map(String.init).sorted()
             archive.nodeIgnored = prefs.ignored.isEmpty ? nil : prefs.ignored.map(String.init).sorted()
             archive.nodeMuted = prefs.muted.isEmpty ? nil : prefs.muted.map(String.init).sorted()
+            archive.nodeNotes = prefs.notes.isEmpty ? nil
+                : Dictionary(uniqueKeysWithValues: prefs.notes.map { (String($0.key), $0.value) })
+            archive.manualPosition = manualPosition
             guard let data = try? JSONEncoder.isoDate.encode(archive) else { return }
             try? data.write(to: fileURL, options: .atomic)
         }

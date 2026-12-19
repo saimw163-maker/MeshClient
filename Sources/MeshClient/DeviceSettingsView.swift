@@ -93,6 +93,14 @@ struct DeviceSettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.green)
                 }
+                if session.manualPosition == nil, session.state != .connected {
+                    // Раньше «Сохранить координаты» без подключения молча
+                    // проигрывало (ошибка жила в панели устройства) — явно
+                    // предупреждаем здесь
+                    Text("Нет подключения к рации — координаты можно сохранить только после подключения")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 TextField("Широта (напр. 53.195718)", text: $latText)
                 TextField("Долгота (напр. 50.100193)", text: $lonText)
                 TextField("Высота, м (необязательно)", text: $altText)

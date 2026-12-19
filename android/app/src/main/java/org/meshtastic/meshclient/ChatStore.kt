@@ -8,7 +8,7 @@ import java.util.Date
 /**
  * Персистентность истории (порт ChatStore.swift):
  * JSON-файл {direct, channels, reactions, unread, nodeFavorites,
- * nodeIgnored, nodeMuted} в filesDir.
+ * nodeIgnored, nodeMuted, nodeNotes} в filesDir.
  * org.json — встроен в Android; в JVM-тестах — артефакт org.json:json.
  */
 class ChatStore(private val file: File) {
@@ -23,6 +23,15 @@ class ChatStore(private val file: File) {
         val favorites = mutableSetOf<UInt>()
         val ignored = mutableSetOf<UInt>()
         val muted = mutableSetOf<UInt>()
+        /** Локальные заметки нод (номер → текст): метки «чья это нода» */
+        val notes = mutableMapOf<UInt, String>()
+        /** Ручная (фиксированная) позиция своей ноды: персистится, чтобы
+            координаты из настроек переживали перезапуск приложения и
+            переподключение (иначе «жёсткая фиксация» терялась) */
+        var manualPosition: ManualPosition? = null
+        /** Настройка «GPS телефона для своей ноды» (Настройки → Координаты):
+            переживает перезапуск, сервис автостартит локатор при включении */
+        var phoneGpsEnabled: Boolean = false
     }
 
     fun load(): Archive {
@@ -68,6 +77,22 @@ class ChatStore(private val file: File) {
                     arr.optLong(i).toString().toUIntOrNull()?.let { archive.muted.add(it) }
                 }
             }
+            root.optJSONObject("nodeNotes")?.let { notesObj ->
+                for (key in notesObj.keys()) {
+                    val num = key.toUIntOrNull() ?: continue
+                    val text = notesObj.optString(key, "")
+                    if (text.isNotEmpty()) archive.notes[num] = text
+                }
+            }
+            root.optJSONObject("manualPosition")?.let { mp ->
+                val lat = mp.optDouble("lat", Double.NaN)
+                val lon = mp.optDouble("lon", Double.NaN)
+                if (!lat.isNaN() && !lon.isNaN()) {
+                    val alt = if (mp.has("alt")) mp.optInt("alt") else null
+                    archive.manualPosition = ManualPosition(lat, lon, alt)
+                }
+            }
+            archive.phoneGpsEnabled = root.optBoolean("phoneGpsEnabled", false)
         } catch (e: Exception) {
             Diagnostics.log("ChatStore: load error: ${e.message}")
         }
@@ -102,6 +127,21 @@ class ChatStore(private val file: File) {
             root.put("nodeFavorites", JSONArray(archive.favorites.map { it.toLong() }))
             root.put("nodeIgnored", JSONArray(archive.ignored.map { it.toLong() }))
             root.put("nodeMuted", JSONArray(archive.muted.map { it.toLong() }))
+            if (archive.notes.isNotEmpty()) {
+                val notesObj = JSONObject()
+                for ((num, text) in archive.notes) {
+                    notesObj.put(num.toString(), text)
+                }
+                root.put("nodeNotes", notesObj)
+            }
+            archive.manualPosition?.let { mp ->
+                val mpObj = JSONObject()
+                mpObj.put("lat", mp.latitude)
+                mpObj.put("lon", mp.longitude)
+                mp.altitude?.let { mpObj.put("alt", it) }
+                root.put("manualPosition", mpObj)
+            }
+            if (archive.phoneGpsEnabled) root.put("phoneGpsEnabled", true)
             file.parentFile?.mkdirs()
             file.writeText(root.toString())
         } catch (e: Exception) {

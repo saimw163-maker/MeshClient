@@ -133,6 +133,9 @@ struct SidebarView: View {
     @State private var searchText = ""
     /// Быстрый фильтр списка нод: все / избранное / слышимые за час
     @State private var nodeFilter: NodeFilter = .all
+    /// Сортировка списка нод по расстоянию от нашей позиции (переключается
+    /// кнопкой в строке фильтров)
+    @State private var sortNearby = false
 
     var body: some View {
         List(selection: $session.selection) {
@@ -175,6 +178,16 @@ struct SidebarView: View {
                         }
                     }
                     Spacer()
+                    Button {
+                        sortNearby.toggle()
+                    } label: {
+                        Label(sortNearby ? "По расстоянию ✓" : "По расстоянию",
+                              systemImage: "arrow.up.arrow.down")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(sortNearby ? Color.accentColor : Color.secondary)
+                    .help("Сортировать ноды по расстоянию от нашей позиции")
                 }
 
                 if filteredNodes.isEmpty {
@@ -191,7 +204,7 @@ struct SidebarView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                    ForEach(filteredNodes, id: \.num) { node in
+                    ForEach(sortedNodes, id: \.num) { node in
                         ConversationRow(nodeNum: node.num,
                                         node: node,
                                         lastMessage: session.conversations[node.num]?.last)
@@ -238,14 +251,26 @@ struct SidebarView: View {
     /// Узлы, отфильтрованные быстрым фильтром (избранное / слышимые за час)
     /// + поиском (имя / сокращение / user ID / номер / модель железа / роль)
     private var filteredNodes: [MeshNode] {
+        // Своя нода с валидной позицией (GPS-фикс или координаты из настроек
+        // «Координаты») — первой в списке: клик открывает карточку ноды с
+        // кнопкой «На карте». Без этого при отсутствии данных о спутнике
+        // заданные в настройках координаты в списке не были видны вообще
+        // (своя нода раньше исключалась из visibleNodes)
+        let ownPool: [MeshNode]
+        if session.myNodeNum != 0, let my = session.nodes[session.myNodeNum],
+           my.hasValidPosition {
+            ownPool = [my]
+        } else {
+            ownPool = []
+        }
         let base: [MeshNode]
         switch nodeFilter {
         case .all:
-            base = visibleNodes
+            base = ownPool + visibleNodes
         case .favorite:
-            base = visibleNodes.filter { session.favoriteNodes.contains($0.num) }
+            base = (ownPool + visibleNodes).filter { session.favoriteNodes.contains($0.num) }
         case .heard:
-            base = visibleNodes.filter { $0.isRecentlyHeard() }
+            base = (ownPool + visibleNodes).filter { $0.isRecentlyHeard() }
         }
         guard !searchText.isEmpty else { return base }
         let q = searchText.lowercased()
@@ -257,6 +282,22 @@ struct SidebarView: View {
                 || String(node.num).contains(q)
                 || node.hwModelText?.lowercased().contains(q) == true
                 || node.roleText?.lowercased().contains(q) == true
+        }
+    }
+
+    /// Порядок списка: обычный (избранные → слышимые → имя) или по
+    /// расстоянию от нашей позиции (ноды без координат — в конце)
+    private var sortedNodes: [MeshNode] {
+        guard sortNearby else { return filteredNodes }
+        return filteredNodes.sorted { lhs, rhs in
+            let l = session.distanceKm(to: lhs.num)
+            let r = session.distanceKm(to: rhs.num)
+            switch (l, r) {
+            case let (l?, r?): return l < r
+            case (.some, .none): return true
+            case (.none, .some): return false
+            case (.none, .none): return false
+            }
         }
     }
 
@@ -310,9 +351,11 @@ struct SidebarView: View {
     }
 
     /// Ноды, чей nodeinfo слышен за последний час («в эфире»):
-    /// lastHeard свежее, чем час назад
+    /// lastHeard свежее, чем час назад. Своя нода не считается (она не
+    /// «слышимая нода mesh-сети», а наша рация — иначе счётчик X мог
+    /// превышать общее Y при показе своей ноды в списке)
     private var recentlyHeardCount: Int {
-        filteredNodes.filter { $0.isRecentlyHeard() }.count
+        filteredNodes.filter { $0.num != session.myNodeNum && $0.isRecentlyHeard() }.count
     }
 
     /// Каналы из конфигурации (без отключённых) + каналы, в которых уже есть история
@@ -524,6 +567,14 @@ struct ConversationRow: View {
                         .font(.body)
                         .fontWeight(isSelected || unread > 0 ? .semibold : .regular)
                         .lineLimit(1)
+                    // Локальная заметка ноды («чья это нода» в большой сети)
+                    if let note = session.nodeNotes[nodeNum], !note.isEmpty {
+                        Text("«\(note)»")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .help(note)
+                    }
                     if let hops = node?.hopsAway {
                         Text("\(hops) хоп.")
                             .font(.caption2)
@@ -540,6 +591,14 @@ struct ConversationRow: View {
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .help(String(format: "Геопозиция: %.4f, %.4f — показывается на карте", lat, lon))
+                    }
+                    // Географическое расстояние до ноды (haversine; полный
+                    // текст с пеленгом — в тултипе и в панели ноды)
+                    if let dist = session.distanceShortText(to: nodeNum) {
+                        Text(dist)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .help(session.distanceText(to: nodeNum) ?? dist)
                     }
                     if isFavorite {
                         Image(systemName: "star.fill")

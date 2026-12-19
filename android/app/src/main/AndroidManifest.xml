@@ -14,10 +14,10 @@
         android:name="android.permission.BLUETOOTH_SCAN"
         android:usesPermissionFlags="neverForLocation" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-    <!-- API ≤ 30: скан BLE требует_FINE_LOCATION -->
-    <uses-permission
-        android:name="android.permission.ACCESS_FINE_LOCATION"
-        android:maxSdkVersion="30" />
+    <!-- Геолокация: BLE-скан (API ≤ 30) + GPS телефона для своей ноды
+         (Настройки → Координаты) — на всех версиях API -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <!-- Foreground-сервис (этап 5): фоновый BLE + уведомления -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

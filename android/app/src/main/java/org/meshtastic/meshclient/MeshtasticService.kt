@@ -49,7 +49,10 @@ class MeshtasticService : Service() {
 
         const val CHANNEL_SERVICE = "meshtastic_service"
         const val CHANNEL_MESSAGES = "meshtastic_messages"
+        /** Канал уведомлений о завершении трассировки маршрута */
+        const val CHANNEL_ROUTES = "meshtastic_routes"
         const val NOTIF_ID_SERVICE = 1
+        const val NOTIF_ID_TRACEROUTE = 2
 
         private const val PREFS = "meshtastic"
         private const val KEY_LAST_ADDRESS = "last_device_address"
@@ -59,6 +62,11 @@ class MeshtasticService : Service() {
         private set
     lateinit var session: MeshSession
         private set
+
+    /** Локатор GPS телефона («GPS телефона для своей ноды», Настройки →
+        Координаты); null — GPS выключен. Запускается/останавливается через
+        [setPhoneGpsEnabled] */
+    private var phoneGpsLocator: PhoneGpsLocator? = null
 
     /** Список найденных раций: обновляется на каждом результате скана —
      *  Compose-экраны подписываются через collectAsState (мгновенно,
@@ -105,6 +113,7 @@ class MeshtasticService : Service() {
 
         // Уведомления о входящих сообщениях
         session.onIncomingMessage = { message, _ -> onIncomingMessage(message) }
+        session.onTracerouteFinished = { name, body -> onTracerouteFinished(name, body) }
 
         // Мост UI: любое изменение сессии → bump версии для Compose +
         // обновление уведомления подключения (заряд рации приходит через
@@ -146,6 +155,14 @@ class MeshtasticService : Service() {
             Diagnostics.log("service: авто-подключение к $lastAddress")
             ble.connectByAddress(lastAddress)
         }
+        // GPS телефона для своей ноды: автостарт, если настройка включена
+        // и разрешение на геолокацию выдано (иначе — выключаем)
+        if (session.phoneGpsEnabled) {
+            val hasPerm = checkSelfPermission(
+                android.Manifest.permission.ACCESS_FINE_LOCATION
+            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+            if (hasPerm) startPhoneGpsLocator() else session.setPhoneGpsEnabled(false)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -159,6 +176,7 @@ class MeshtasticService : Service() {
         super.onDestroy()
         Diagnostics.log("service: onDestroy")
         mainHandler.removeCallbacks(pollRunnable)
+        stopPhoneGpsLocator()
         ble.dispose()
         instance = null
     }
@@ -167,6 +185,35 @@ class MeshtasticService : Service() {
     fun connectTo(address: String) {
         prefs.edit().putString(KEY_LAST_ADDRESS, address).apply()
         ble.connectByAddress(address)
+    }
+
+    // MARK: GPS телефона для своей ноды
+
+    /** Включить/выключить GPS телефона для позиции своей ноды: запустить/
+        остановить локатор. Разрешение на геолокацию проверяет UI до вызова. */
+    fun setPhoneGpsEnabled(enabled: Boolean) {
+        session.setPhoneGpsEnabled(enabled)
+        if (enabled) startPhoneGpsLocator() else stopPhoneGpsLocator()
+    }
+
+    private fun startPhoneGpsLocator() {
+        if (phoneGpsLocator != null) return
+        val locator = PhoneGpsLocator(this)
+        phoneGpsLocator = locator
+        locator.start(
+            onFix = { lat, lon, acc -> session.updatePhoneGpsFix(lat, lon, acc) },
+            onError = { msg ->
+                Diagnostics.log("service: PhoneGps error: $msg")
+                session.setPhoneGpsEnabled(false) // выключить (сбросит ошибку)
+                session.setPhoneGpsError(msg)     // затем показать причину
+                stopPhoneGpsLocator()
+            },
+        )
+    }
+
+    private fun stopPhoneGpsLocator() {
+        phoneGpsLocator?.stop()
+        phoneGpsLocator = null
     }
 
     // MARK: Уведомления
@@ -185,6 +232,13 @@ class MeshtasticService : Service() {
                 NotificationChannel(
                     CHANNEL_MESSAGES,
                     "Сообщения",
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                )
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ROUTES,
+                    "Маршруты",
                     NotificationManager.IMPORTANCE_DEFAULT,
                 )
             )
@@ -286,6 +340,28 @@ class MeshtasticService : Service() {
             Diagnostics.log("service: notification for message from $senderName")
         } catch (e: Exception) {
             Diagnostics.log("service: notification error: ${e.message}")
+        }
+    }
+
+    /** Уведомление о завершении трассировки (маршрут построен /
+        финальный таймаут / NAK): порт Notifier.notifyTraceroute macOS */
+    private fun onTracerouteFinished(nodeName: String, body: String) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !nm.areNotificationsEnabled()) {
+                return // разрешения на уведомления нет — молча пропускаем
+            }
+            val notification = Notification.Builder(this, CHANNEL_ROUTES)
+                .setContentTitle("Meshtastic · $nodeName")
+                .setContentText(body.take(120))
+                .setAutoCancel(true)
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentIntent(mainActivityPendingIntent())
+                .build()
+            nm.notify(NOTIF_ID_TRACEROUTE, notification)
+            Diagnostics.log("service: traceroute notification for $nodeName")
+        } catch (e: Exception) {
+            Diagnostics.log("service: traceroute notification error: ${e.message}")
         }
     }
 }

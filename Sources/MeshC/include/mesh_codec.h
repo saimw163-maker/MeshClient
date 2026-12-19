@@ -174,9 +174,12 @@ size_t meshc_enc_admin_toggle_muted_node(uint8_t *buf, size_t cap,
 
 /* ---- Traceroute (TRACEROUTE_APP, portnum 70) ----
    Запрос: Data{portnum=TRACEROUTE_APP, want_response=true}, payload пуст
-   (пустой RouteDiscovery). Ответ — TRACEROUTE_APP-пакет с payload
-   RouteDiscovery{route: repeated fixed32} от ноды-получателя.
-   hop_limit=0 — пропустить поле (прошивка берёт дефолт, ≤7 хопов). */
+   (пустой RouteDiscovery); MeshPacket.want_ack=true — прошивка копирует
+   его в ответ RouteDiscovery (setReplyTo), поэтому ответ идёт с
+   ретрансляциями и доходит в загруженной сети. Ответ — TRACEROUTE_APP-
+   пакет с payload RouteDiscovery{route: repeated fixed32} от ноды-
+   получателя. hop_limit=0 — пропустить поле (прошивка берёт дефолт,
+   ≤7 хопов). */
 size_t meshc_enc_traceroute_request(uint8_t *buf, size_t cap,
                                     uint32_t packet_id, uint32_t to,
                                     uint32_t channel, uint32_t hop_limit);

@@ -29,6 +29,33 @@ object Diagnostics {
         logFile = File(dir, "diagnostics.log")
     }
 
+    /** Путь к файлу журнала (null — до init) */
+    fun logFile(): File? = logFile
+
+    /** Хвост журнала для UI: последние maxLines строк. Читается хвост
+     *  ≤512 КБ (файл может расти без ротации), первая (возможно обрезанная)
+     *  строка отбрасывается. Порт чтения хвоста DiagnosticsLogView.swift */
+    fun tailLines(maxLines: Int = 800): String {
+        val f = logFile ?: return "(журнал не инициализирован)"
+        return try {
+            val raf = java.io.RandomAccessFile(f, "r")
+            val len = raf.length()
+            val chunk = minOf(len, 512 * 1024L).toInt()
+            raf.seek(len - chunk)
+            val bytes = ByteArray(chunk)
+            raf.readFully(bytes)
+            raf.close()
+            var text = String(bytes, Charsets.UTF_8)
+            if (chunk < len) {
+                val nl = text.indexOf('\n')
+                if (nl >= 0) text = text.substring(nl + 1)
+            }
+            text.split('\n').takeLast(maxLines).joinToString("\n")
+        } catch (_: Exception) {
+            "(журнал недоступен: ${f.absolutePath})"
+        }
+    }
+
     fun addListener(listener: (String) -> Unit) {
         synchronized(listeners) { listeners.add(listener) }
     }

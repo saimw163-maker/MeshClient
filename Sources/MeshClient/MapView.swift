@@ -34,8 +34,31 @@ struct MapView: View {
         }
     }
 
+    /// Координаты линии-трассы: своя нода → выбранная (фокусная) нода.
+    /// nil — линию не рисуем (нет фокуса / фокус == своя / нет позиции).
+    private var routeLineCoordinates: [CLLocationCoordinate2D]? {
+        guard let focus = session.mapFocusNodeNum,
+              focus != session.myNodeNum,
+              let own = session.nodes[session.myNodeNum],
+              let ownLat = own.latitude, let ownLon = own.longitude,
+              !(ownLat == 0 && ownLon == 0),
+              let focusNode = session.nodes[focus],
+              let fLat = focusNode.latitude, let fLon = focusNode.longitude,
+              !(fLat == 0 && fLon == 0) else { return nil }
+        return [
+            CLLocationCoordinate2D(latitude: ownLat, longitude: ownLon),
+            CLLocationCoordinate2D(latitude: fLat, longitude: fLon),
+        ]
+    }
+
     var body: some View {
         Map(position: $cameraPosition) {
+            // Трасса между своей нодой и выбранной (фокусной) — паритет
+            // с Polyline на Android
+            if let route = routeLineCoordinates {
+                MapPolyline(coordinates: route)
+                    .stroke(.orange, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            }
             ForEach(positionedNodes) { node in
                 Annotation(node.name, coordinate: node.coordinate) {
                     annotationView(node)

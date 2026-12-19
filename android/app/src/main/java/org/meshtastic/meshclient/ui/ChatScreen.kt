@@ -712,7 +712,9 @@ private fun NodeInfoPanel(
                 if (node.shortName.isNotEmpty()) InfoLine("Сокр. имя", node.shortName)
                 node.hwModelText?.let { InfoLine("Аппаратное обеспечение", it) }
                 node.roleText?.let { InfoLine("Роль", it) }
-                if (node.latitude != null && node.longitude != null) {
+                // (0,0) = GPS без фикса / позиция не задана: не показываем
+                // как реальную (паритет с картой, списком и расстояниями macOS)
+                if (node.hasValidPosition) {
                     val posText = String.format(
                         Locale.US, "%.5f, %.5f", node.latitude!!, node.longitude!!,
                     ) + (node.altitude?.let { " · выс. $it м" } ?: "")
@@ -742,6 +744,29 @@ private fun NodeInfoPanel(
                     }
                 }
                 node.lastHeard?.let { InfoLine("В сети", formatLastHeard(it)) }
+                // Расстояние и пеленг до ноды (порт NodeInfoPanel macOS)
+                session?.distanceText(node.num)?.let { InfoLine("Расстояние", it) }
+                // Локальная заметка ноды: метка «чья это нода» в сети на
+                // сотни нод (персистится в ChatStore, показывается в списке)
+                var noteDraft by remember(node.num) {
+                    mutableStateOf(session?.nodeNote(node.num) ?: "")
+                }
+                Row(
+                    Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = noteDraft,
+                        onValueChange = { noteDraft = it },
+                        label = { Text("Заметка", fontSize = 12.sp) },
+                        placeholder = { Text("локальная метка ноды", fontSize = 12.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = { session?.setNodeNote(noteDraft, node.num) }) {
+                        Text("Сохранить", fontSize = 12.sp)
+                    }
+                }
                 node.snr?.let {
                     InfoLine("SNR", String.format(Locale.US, "%.1f dB", it))
                 }
@@ -776,6 +801,16 @@ private fun NodeInfoPanel(
                     }
                 }
                 node.tracerouteError?.let { InfoLine("Маршрут не построен", it) }
+                // Подсказка свежести цели (порт NodeInfoPanel macOS): нода
+                // давно не слышна — маршрут может не построиться (видна до
+                // и во время запроса)
+                session?.tracerouteStaleWarning(node.num)?.let { warn ->
+                    Text(
+                        "⚠ $warn",
+                        fontSize = 11.sp,
+                        color = Color(0xFFE65100),
+                    )
+                }
                 if (session != null) {
                     TextButton(
                         onClick = { session.sendTraceroute(node.num) },

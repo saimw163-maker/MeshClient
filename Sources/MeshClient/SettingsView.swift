@@ -33,6 +33,7 @@ enum AppTheme: String, CaseIterable, Identifiable {
 /// DeviceSettingsView, доступном из панели устройства).
 struct SettingsView: View {
     @AppStorage("appTheme") private var appTheme: AppTheme = .system
+    @State private var showDiagnostics = false
 
     var body: some View {
         Form {
@@ -51,9 +52,23 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            Section("Диагностика") {
+                Button("Открыть журнал диагностики…") {
+                    showDiagnostics = true
+                }
+                Text("Журнал работы приложения: подключения, трассировка, ошибки. "
+                   + "Копируйте или сохраняйте копию для отчёта о проблеме.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .formStyle(.grouped)
         .frame(width: 440)
         .padding()
+        .sheet(isPresented: $showDiagnostics) {
+            DiagnosticsLogView()
+        }
     }
 }

@@ -181,6 +181,10 @@ fun MeshClientApp() {
                     chatStack = chatStack + ChatScreen.Group(channelIndex)
                 }
                 Tab.Map -> MapScreen(version, mapFocusNodeNum) { nodeNum ->
+                    // Тап по маркеру: подсветить ноду красным + открыть чат
+                    // (паритет с macOS: тап по аннотации → mapFocusNodeNum
+                    // + selection .node)
+                    mapFocusNodeNum = nodeNum
                     chatStack = chatStack + ChatScreen.Personal(nodeNum)
                 }
                 Tab.Settings -> SettingsScreen(version)

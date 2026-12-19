@@ -204,6 +204,167 @@ class SessionPipelineTest {
     }
 
     @Test
+    fun testManualPositionPersistedAndRestored() {
+        // «Нет данных о спутнике», координаты заданы в настройках →
+        // они переживают перезапуск приложения (персист в ChatStore) и
+        // применяются к своей ноде сразу после my_info: список, карта,
+        // расстояния и карточка работают без ожидания broadcast рации
+        val storeFile = File.createTempFile("meshclient-manualpos-test", ".json")
+        storeFile.deleteOnExit()
+        val store = ChatStore(storeFile)
+        val session1 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        session1.handleConnectionChanged(true)
+        session1.handleFromRadioBytes(myInfoPacket(42u))
+        session1.setFixedPosition(latitude = 55.7558, longitude = 37.6173, altitude = 200)
+        assertEquals(55.7558, session1.manualPosition!!.latitude, 1e-9)
+
+        // «Рестарт»: новая сессия на том же файле — позиция восстановлена
+        val session2 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        assertNotNull(session2.manualPosition)
+        assertEquals(55.7558, session2.manualPosition!!.latitude, 1e-9)
+        assertEquals(37.6173, session2.manualPosition!!.longitude, 1e-9)
+        assertEquals(200, session2.manualPosition!!.altitude)
+
+        // Позиция применяется к своей ноде при my_info (до nodeinfo рации)
+        session2.handleFromRadioBytes(myInfoPacket(42u))
+        val my = session2.node(42u)
+        assertNotNull(my)
+        assertEquals(55.7558, my!!.latitude!!, 1e-9)
+        assertEquals(37.6173, my.longitude!!, 1e-9)
+        assertEquals(200, my.altitude)
+        assertTrue(my.hasValidPosition)
+
+        // Расстояние считается от восстановленной ручной позиции
+        session2.handleFromRadioBytes(nodeInfoPacket(num = 999u, latI = 557600000, lonI = 376200000))
+        assertNotNull(session2.distanceKm(999u))
+        assertNotNull(session2.distanceText(999u))
+    }
+
+    @Test
+    fun testRemoveFixedPositionClearsPersistence() {
+        // Сброс координат тоже персистится: после рестарта фиксации нет
+        val storeFile = File.createTempFile("meshclient-manualpos-clear-test", ".json")
+        storeFile.deleteOnExit()
+        val store = ChatStore(storeFile)
+        val s1 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        s1.handleConnectionChanged(true)
+        s1.handleFromRadioBytes(myInfoPacket(42u))
+        s1.setFixedPosition(latitude = 55.0, longitude = 37.0, altitude = null)
+        assertNotNull(s1.manualPosition)
+        s1.removeFixedPosition()
+        assertNull(s1.manualPosition)
+
+        val s2 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        assertNull(s2.manualPosition)
+    }
+
+    @Test
+    fun testPhoneGpsPositionPriority() {
+        // GPS телефона имеет приоритет над ручной позицией и позицией рации:
+        // при включённом «использовать GPS телефона» своя нода = фикс телефона
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(42u))
+        // Ручная позиция активна (GPS ещё выключен)
+        session.setFixedPosition(latitude = 55.0, longitude = 37.0, altitude = null)
+        assertEquals(55.0, session.effectivePosition()!!.first, 1e-9)
+        // Включаем GPS телефона — теперь он приоритетнее
+        session.setPhoneGpsEnabled(true)
+        session.updatePhoneGpsFix(latitude = 56.5, longitude = 38.5, accuracy = 10f)
+        val pos = session.effectivePosition()
+        assertNotNull(pos)
+        assertEquals(56.5, pos!!.first, 1e-9)
+        assertEquals(38.5, pos.second, 1e-9)
+        // Своя нода получила координаты GPS телефона (карта/список/карточка
+        // читают nodes[myNodeNum])
+        assertEquals(56.5, session.node(42u)!!.latitude!!, 1e-9)
+        assertEquals(38.5, session.node(42u)!!.longitude!!, 1e-9)
+    }
+
+    @Test
+    fun testPhoneGpsLocksRadioPosition() {
+        // При включённом GPS телефона позиция своей ноды от рации не
+        // перезатирается (block в applyNodeInfo/POSITION_APP)
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(42u))
+        session.setPhoneGpsEnabled(true)
+        session.updatePhoneGpsFix(latitude = 56.5, longitude = 38.5, accuracy = 10f)
+        assertEquals(56.5, session.node(42u)!!.latitude!!, 1e-9)
+        // nodeinfo с другой своей позицией → игнор (блокировка)
+        session.handleFromRadioBytes(nodeInfoPacket(num = 42u, latI = 532000000, lonI = 501000000))
+        assertEquals(56.5, session.node(42u)!!.latitude!!, 1e-9) // всё ещё GPS телефона
+    }
+
+    @Test
+    fun testPhoneGpsDisableRestoresManual() {
+        // При выключении GPS телефона ручная позиция возвращается своей ноде
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(42u))
+        session.setFixedPosition(latitude = 55.0, longitude = 37.0, altitude = null)
+        session.setPhoneGpsEnabled(true)
+        session.updatePhoneGpsFix(latitude = 56.5, longitude = 38.5, accuracy = 10f)
+        assertEquals(56.5, session.node(42u)!!.latitude!!, 1e-9)
+        session.setPhoneGpsEnabled(false)
+        assertNull(session.phoneGpsFix)
+        assertEquals(55.0, session.node(42u)!!.latitude!!, 1e-9) // ручная восстановлена
+        assertEquals(55.0, session.effectivePosition()!!.first, 1e-9)
+    }
+
+    @Test
+    fun testZeroPositionIsNotValid() {
+        // (0,0) = GPS без фикса / позиция не задана — не валидная позиция
+        // (список/карта/расстояния/«На карте» её игнорируют)
+        session.handleFromRadioBytes(myInfoPacket(42u))
+        session.handleFromRadioBytes(nodeInfoPacket(num = 999u, latI = 0, lonI = 0))
+        val node = session.node(999u)
+        assertNotNull(node)
+        assertFalse(node!!.hasValidPosition)
+    }
+
+    @Test
+    fun testSelfMessageMarkedDelivered() {
+        // Личное сообщение себе (карточка своей ноды из списка): рация не
+        // подтверждает его эхом — статус сразу «доставлено», без ожидания ACK
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        sent.clear()
+        session.sendText(7u, "note to self")
+        assertEquals(1, sent.size)
+        decodeSentPacket() // пакет кодируется и декодируется (want_ack=false)
+        val msgs = session.conversation(7u)
+        assertEquals(1, msgs.size)
+        assertEquals("note to self", msgs[0].text)
+        assertEquals(MessageStatus.Delivered, msgs[0].status)
+    }
+
+    /** NodeInfo-пакет (FromRadio.node_info) для произвольной сессии */
+    private fun nodeInfoPacket(num: UInt, latI: Int, lonI: Int): ByteArray {
+        val ni = WireWriter()
+        ni.u32(1, num.toLong()) // NodeInfo.num
+        val pos = WireWriter()
+        pos.fixed32Field(1, latI.toUInt()) // latitude_i (sfixed32)
+        pos.fixed32Field(2, lonI.toUInt()) // longitude_i (sfixed32)
+        ni.bytes(3, pos.toByteArray()) // NodeInfo.position
+        ni.fixed32Field(5, (System.currentTimeMillis() / 1000).toUInt()) // last_heard
+        return WireWriter().apply { bytes(4, ni.toByteArray()) }.toByteArray()
+    }
+
+    @Test
     fun testChannelAndConfigComplete() {
         // Channel: index=2, role=1 (primary), name="Main", psk=0x01
         val psk = byteArrayOf(0x01)

@@ -56,6 +56,24 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    /// Уведомление о завершении построения маршрута (построен/не построен):
+    /// traceroute с авто-повтором может идти минуты — пользователь мог
+    /// переключиться из окна приложения. Тап → панель запрошенной ноды.
+    func notifyTraceroute(nodeName: String, body: String, nodeNum: UInt32) {
+        let content = UNMutableNotificationContent()
+        content.title = nodeName
+        content.body = String(body.prefix(120))
+        content.sound = .default
+        content.userInfo = ["kind": "traceroute", "selection": selectionKey(.node(nodeNum))]
+        let request = UNNotificationRequest(identifier: UUID().uuidString,
+                                            content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error {
+                Diagnostics.log("notifications: ошибка доставки traceroute: \(error.localizedDescription)")
+            }
+        }
+    }
+
     // MARK: - UNUserNotificationCenterDelegate
 
     /// Приложение на переднем плане: показывать баннер сами (решение
@@ -71,8 +89,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                                 didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
-        if info["kind"] as? String == "message",
-           let selection = Self.decodeSelection(info["selection"] as? String) {
+        // Сообщение или трассировка: selection зашифрован в userInfo —
+        // decodeSelection вернёт nil для уведомлений без выбора
+        if let selection = Self.decodeSelection(info["selection"] as? String) {
             DispatchQueue.main.async {
                 NSApp.activate(ignoringOtherApps: true)
                 Notifier.shared.onOpenConversation?(selection)

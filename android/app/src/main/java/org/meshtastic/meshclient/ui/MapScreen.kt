@@ -5,6 +5,7 @@ import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
@@ -36,7 +37,9 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import org.meshtastic.meshclient.Diagnostics
 import org.meshtastic.meshclient.MeshNode
+import org.meshtastic.meshclient.MeshSession
 import org.meshtastic.meshclient.MeshtasticService
 import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
@@ -44,13 +47,18 @@ import org.osmdroid.util.BoundingBox
 import org.osmdroid.util.GeoPoint
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
+import org.osmdroid.views.overlay.Polyline
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Карта узлов (osmdroid, OSM-тайлы — без API-ключа).
- * Маркеры — ноды с известной позицией; своя нода — зелёная точка;
- * тап по маркеру открывает личный чат ноды; «Показать все» вписывает
- * все позиции в вид (порт MapView.swift: центр на свою ноду один раз,
- * фокус-нода из панели информации, цвет своего маркера).
+ * Маркеры — ноды с известной позицией, у каждой имя в капсуле (паритет с
+ * macOS MapView: выбранная (фокус) — красная и крупнее, своя — зелёная,
+ * остальные — синие); тап по маркеру подсвечивает ноду и открывает личный
+ * чат; масштаб камеры: свой узел (открытие карты) и фокус-нода (переход
+ * из карточки «На карте») — в центре при zoom=16 (запрос пользователя),
+ * bounding box ×1.4 для «Показать все».
  */
 @Composable
 fun MapScreen(version: Int, focusNodeNum: UInt?, onOpenChat: (UInt) -> Unit) {
@@ -63,9 +71,11 @@ fun MapScreen(version: Int, focusNodeNum: UInt?, onOpenChat: (UInt) -> Unit) {
     val context = LocalContext.current
     val ownNode = session.node(session.myNodeNum)
     // Своя нода тоже на карте (зелёный маркер — порт macOS); nodesSnapshot
-    // её исключает, поэтому добавляем явно
+    // её исключает, поэтому добавляем явно. (0,0) = GPS без фикса / позиция
+    // не задана — не маркер (паритет с MapView macOS: «нулевая позиция =
+    // не задана»)
     val nodesWithGeo = (session.nodesSnapshot() + listOfNotNull(ownNode))
-        .filter { it.latitude != null && it.longitude != null }
+        .filter { it.hasValidPosition }
         .distinctBy { it.num }
 
     val mapView = remember {
@@ -95,38 +105,53 @@ fun MapScreen(version: Int, focusNodeNum: UInt?, onOpenChat: (UInt) -> Unit) {
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
+        // Новый MapView создаётся уже после ON_RESUME activity — observer
+        // не перепроигрывает пропущенные события: инициализируем сразу
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            mapView.onResume()
+        }
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             mapView.onPause()
         }
     }
 
-    // Флаг «центрили один раз» (ручной пан/зум не сбрасываем)
-    var hasCentered by remember { mutableStateOf(false) }
+    // Флаг «показали всю сеть» (ручной пан/зум не сбрасываем)
+    var hasFitAll by remember { mutableStateOf(false) }
+    // Позиция своей ноды, на которую центрировали карту: существенная
+    // смена (＞~1 км — пользователь задал новые координаты в настройках)
+    // переносит центр обратно на свою ноду — она всегда в центре
+    var lastOwnCenter by remember { mutableStateOf<Pair<Double, Double>?>(null) }
 
-    // Маркеры + однократное центрирование: обновления данных только
-    // обновляют маркеры, ручной пан/зум пользователя не сбрасывается
-    // focusNodeNum в ключе: смена фокуса перекрашивает маркер (красный + имя)
-    LaunchedEffect(nodesWithGeo, session.myNodeNum, focusNodeNum) {
+    // Маркеры: обновления данных только обновляют маркеры, ручной пан/зум
+    // пользователя не сбрасывается. focusNodeNum в ключе: смена фокуса
+    // перекрашивает маркер (красный + bold-имя).
+    // Ключ — ЗНАЧЕНИЯ координат: MeshNode — мутабельный data class, и
+    // обновления (setFixedPosition, nodeinfo) мутируют экземпляры на месте —
+    // список ссылок «равен» сам себе по значению, и LaunchedEffect с
+    // ссылками не перезапустился бы при смене позиции ноды
+    val markersKey = nodesWithGeo.map { Triple(it.num, it.latitude, it.longitude) }
+    LaunchedEffect(markersKey, session.myNodeNum, focusNodeNum) {
         mapView.overlays.clear()
+        // Трасса между своей нодой и выбранной (фокусной) — под маркерами
+        addRouteLine(mapView, session, context, focusNodeNum)
         nodesWithGeo.forEach { node ->
             val isOwn = session.myNodeNum != 0u && node.num == session.myNodeNum
             val isFocus = focusNodeNum != null && node.num == focusNodeNum
-            val marker = Marker(mapView)
-            when {
-                // фокусная нода (вышли через «На карте») — красная и крупнее,
-                // с именем в капсуле (порт аннотации macOS: selected — red)
-                isFocus -> {
-                    val (icon, anchorV) = makeFocusIcon(context, node.displayName)
-                    marker.setIcon(icon)
-                    marker.setAnchor(0.5f, anchorV)
-                }
-                isOwn -> {
-                    // своя нода — зелёная точка (порт цвета аннотации macOS)
-                    marker.setIcon(makeDotIcon(context.resources, 0xFF4CAF50.toInt()))
-                    marker.setAnchor(0.5f, 0.5f)
-                }
+            // Цвет маркера (паритет с macOS MapView.dotColor): выбранная —
+            // красная, своя — зелёная, остальные — акцентный синий
+            val color = when {
+                isFocus -> COLOR_MARKER_FOCUS
+                isOwn -> COLOR_MARKER_OWN
+                else -> COLOR_MARKER_OTHER
             }
+            val marker = Marker(mapView)
+            // У каждой ноды — точка с именем в капсуле (паритет с macOS
+            // Annotation: подпись видна всегда, а не только у фокуса)
+            val (icon, anchorV) =
+                makeNodeIcon(context.resources, node.displayName, color, isFocus)
+            marker.setIcon(icon)
+            marker.setAnchor(0.5f, anchorV)
             marker.position = GeoPoint(node.latitude!!, node.longitude!!)
             marker.title = node.displayName
             marker.snippet = buildString {
@@ -136,35 +161,57 @@ fun MapScreen(version: Int, focusNodeNum: UInt?, onOpenChat: (UInt) -> Unit) {
                     append("$it м")
                 }
             }
-            // Тап по маркеру → открыть личный чат ноды (порт macOS MapView)
+            // Тап по маркеру → подсветить ноду + открыть личный чат
+            // (паритет с macOS: тап по аннотации → mapFocusNodeNum + selection)
             marker.setOnMarkerClickListener { _, _ ->
                 onOpenChat(node.num)
                 true
             }
             mapView.overlays.add(marker)
         }
-        if (!hasCentered) {
-            val center = if (ownNode?.latitude != null && ownNode.longitude != null) {
-                GeoPoint(ownNode.latitude!!, ownNode.longitude!!)
-            } else {
-                nodesWithGeo.firstOrNull()?.let { GeoPoint(it.latitude!!, it.longitude!!) }
-            }
-            center?.let {
-                mapView.controller.setCenter(it)
-                hasCentered = true
-            }
-        }
         mapView.invalidate()
     }
 
-    // «На карте» из панели информации о ноде: центрирование на фокус-ноде
-    LaunchedEffect(focusNodeNum) {
-        val num = focusNodeNum ?: return@LaunchedEffect
-        val node = session.node(num)
-        if (node?.latitude != null && node.longitude != null) {
-            mapView.controller.setCenter(GeoPoint(node.latitude!!, node.longitude!!))
-            if (mapView.zoomLevel < 12f) mapView.controller.setZoom(14.0)
-            mapView.invalidate()
+    // Ключ позиции своей ноды (ячейка ~550 м): эффект центрирования
+    // перезапускается при существенных изменениях позиции; дрейф GPS
+    // внутри ячейки эффект не будит
+    val ownPosGrid = ownNode?.takeIf { it.hasValidPosition }?.let { n ->
+        (n.latitude!! * 200).roundToInt() to (n.longitude!! * 200).roundToInt()
+    }
+
+    // Центр карты: 1) фокус-нода — переход из карточки ноды («На карте»,
+    // тап по маркеру): нода в центре карты при zoom=16 по её координатам
+    // (запрос пользователя); 2) своя нода — в центре при zoom=16;
+    // повторное центрирование при смене её позиции ＞~1 км (задал новые
+    // координаты в настройках — карта следует за своей нодой); 3) ни
+    // фокуса, ни своей позиции нет — «Показать все» при первом появлении
+    // нод (вся mesh-сеть, как centerOnAll macOS)
+    LaunchedEffect(focusNodeNum, ownPosGrid, nodesWithGeo.isEmpty()) {
+        val focus = focusNodeNum?.let { session.node(it) }
+        if (focus != null && focus.hasValidPosition) {
+            // Диагностика: кто такой focus и что читает эффект
+            Diagnostics.log("map: effect focus — num=${focusNodeNum} lat=${focus.latitude} lon=${focus.longitude} manual=${session.manualPosition}")
+            centerOnZoom(mapView, focus.latitude!!, focus.longitude!!, NODE_ZOOM, mode = "focus")
+            return@LaunchedEffect
+        }
+        val own = session.node(session.myNodeNum)
+        if (own != null && own.hasValidPosition) {
+            val lat = own.latitude!!
+            val lon = own.longitude!!
+            val last = lastOwnCenter
+            // Диагностика: что читает эффект про свою ноду
+            Diagnostics.log("map: effect own — myNode=${session.myNodeNum} num=${own.num} lat=$lat lon=$lon manual=${session.manualPosition} last=$last")
+            // Существенная смена позиции своей ноды (＞~1 км): центр
+            // обратно на свою ноду. Дрейф GPS ＜1 км пан/зум не сбрасывает
+            if (last == null || abs(last.first - lat) > 0.01 || abs(last.second - lon) > 0.01) {
+                lastOwnCenter = lat to lon
+                centerOnZoom(mapView, lat, lon, NODE_ZOOM, mode = "own")
+            }
+            return@LaunchedEffect
+        }
+        if (!hasFitAll && nodesWithGeo.isNotEmpty()) {
+            hasFitAll = true
+            fitAllNodes(mapView, nodesWithGeo)
         }
     }
 
@@ -180,7 +227,7 @@ fun MapScreen(version: Int, focusNodeNum: UInt?, onOpenChat: (UInt) -> Unit) {
                         "Моя нода: ${ownNode?.displayName ?: "—"}",
                         fontSize = 13.sp,
                     )
-                    if (ownNode?.latitude != null && ownNode.longitude != null) {
+                    if (ownNode != null && ownNode.hasValidPosition) {
                         Text(
                             String.format(
                                 java.util.Locale.US,
@@ -214,10 +261,106 @@ fun MapScreen(version: Int, focusNodeNum: UInt?, onOpenChat: (UInt) -> Unit) {
     }
 }
 
-/** «Показать все» — вписать все ноды с позициями в вид
-    (порт macOS MapView.centerOnAll: bounding box с запасом) */
+// Цвета маркеров (паритет с macOS MapView.dotColor: выбранная — красная,
+// своя — зелёная, остальные — акцентный цвет)
+private val COLOR_MARKER_FOCUS = 0xFFE53935.toInt()
+private val COLOR_MARKER_OWN = 0xFF4CAF50.toInt()
+private val COLOR_MARKER_OTHER = 0xFF2196F3.toInt()
+
+/** Цвет линии-трассы между своей нодой и выбранной (пунктир) */
+private val COLOR_ROUTE_LINE = 0xFFFF6D00.toInt()
+
+/**
+ * Зум вида «нода в центре» — своя нода при открытии карты и фокус-нода
+ * при переходе из карточки («На карте»): по запросу пользователя zoom=16
+ * (≈1.5×4.5 км на экране). «Показать все» — bounding box ×1.4.
+ */
+private const val NODE_ZOOM = 16.0
+
+/**
+ * Центрирование на точку с фиксированным зумом (виды «нода в центре»:
+ * своя нода при открытии карты и фокус-нода из карточки — zoom=16 по
+ * запросу пользователя). setCenter+setZoom не зависят от размера view
+ * (в отличие от zoomToBoundingBox, вычисляющего зум из размеров
+ * вьюпорта) — надёжны через post даже до первого layout; setCenter
+ * центрирует проекцию ровно на координатах точки — нода точно в центре
+ * экрана.
+ */
+private fun centerOnZoom(mapView: MapView, lat: Double, lon: Double,
+                         zoom: Double, mode: String) {
+    mapView.post {
+        val zoomBefore = mapView.zoomLevelDouble
+        mapView.controller.setCenter(GeoPoint(lat, lon))
+        mapView.controller.setZoom(zoom)
+        mapView.invalidate()
+        Diagnostics.log("map: $mode — center=%.5f,%.5f zoom %.1f→%.1f"
+            .format(lat, lon, zoomBefore, zoom))
+    }
+}
+
+/**
+ * Центрирование на точку + зум (паритет с macOS centerOnFocus: по
+ * умолчанию регион 0.05° × 0.05° — тот же географический масштаб, что и
+ * на Mac, независимо от размера экрана).
+ */
+private fun centerOnPoint(mapView: MapView, lat: Double, lon: Double,
+                          spanDeg: Double = 0.05, mode: String = "focus") {
+    // ВАЖНО: порядок аргументов osmdroid BoundingBox — (north, east, south,
+    // west), не (south, west, north, east)! Перепутанный порядок переворачивал
+    // box (юг северее севера) — safeBox «чинил» его в полосу 0.01°, и карта
+    // центрировалась в ~5 км севернее цели: своя нода никогда не была в центре
+    zoomToFitBox(
+        mapView,
+        BoundingBox(
+            lat + spanDeg / 2, lon + spanDeg / 2, // north, east
+            lat - spanDeg / 2, lon - spanDeg / 2, // south, west
+        ),
+        mode = mode,
+    )
+}
+
+/**
+ * Трасса между своей нодой и выбранной (фокусной) — пунктирная линия
+ * (паритет с MapPolyline на macOS). Рисуется под маркерами. Нет линии —
+ * без фокуса / фокус == своя / у кого-то нет позиции.
+ */
+private fun addRouteLine(
+    mapView: MapView,
+    session: MeshSession,
+    context: Context,
+    focusNodeNum: UInt?,
+) {
+    val ownNum = session.myNodeNum
+    if (focusNodeNum == null || focusNodeNum == ownNum || ownNum == 0u) return
+    val own = session.node(ownNum) ?: return
+    val focus = session.node(focusNodeNum) ?: return
+    if (!own.hasValidPosition || !focus.hasValidPosition) return
+    val d = context.resources.displayMetrics.density
+    val line = Polyline(mapView)
+    line.setPoints(
+        listOf(
+            GeoPoint(own.latitude!!, own.longitude!!),
+            GeoPoint(focus.latitude!!, focus.longitude!!),
+        )
+    )
+    line.outlinePaint.color = COLOR_ROUTE_LINE
+    line.outlinePaint.strokeWidth = 2.5f * d
+    line.outlinePaint.pathEffect = DashPathEffect(floatArrayOf(8f * d, 5f * d), 0f)
+    mapView.overlays.add(line)
+}
+
+/**
+ * «Показать все» — вписать все ноды с позициями в вид (паритет с macOS
+ * MapView.centerOnAll): нет нод — ничего не меняем; одна нода — регион
+ * 0.05° × 0.05°; несколько — центр bounding box, запас 1.4× (минимум
+ * 0.02°) — ~20% полей с каждой стороны.
+ */
 private fun fitAllNodes(mapView: MapView, nodes: List<MeshNode>) {
     if (nodes.isEmpty()) return
+    if (nodes.size == 1) {
+        centerOnPoint(mapView, nodes[0].latitude!!, nodes[0].longitude!!)
+        return
+    }
     var minLat = Double.MAX_VALUE
     var maxLat = -Double.MAX_VALUE
     var minLon = Double.MAX_VALUE
@@ -230,77 +373,164 @@ private fun fitAllNodes(mapView: MapView, nodes: List<MeshNode>) {
         minLon = minOf(minLon, lon)
         maxLon = maxOf(maxLon, lon)
     }
-    // запас ~15%, минимум 0.01° (одиночная нода не «прилипает» к краю)
-    val padLat = maxOf((maxLat - minLat) * 0.15, 0.01)
-    val padLon = maxOf((maxLon - minLon) * 0.15, 0.01)
-    mapView.zoomToBoundingBox(
+    val centerLat = (minLat + maxLat) / 2
+    val centerLon = (minLon + maxLon) / 2
+    val spanLat = maxOf((maxLat - minLat) * 1.4, 0.02)
+    val spanLon = maxOf((maxLon - minLon) * 1.4, 0.02)
+    // ВАЖНО: порядок аргументов osmdroid BoundingBox — (north, east, south,
+    // west), не (south, west, north, east) (см. комментарий в centerOnPoint)
+    zoomToFitBox(
+        mapView,
         BoundingBox(
-            minLat - padLat, minLon - padLon, // south, west
-            maxLat + padLat, maxLon + padLon, // north, east
+            centerLat + spanLat / 2, centerLon + spanLon / 2, // north, east
+            centerLat - spanLat / 2, centerLon - spanLon / 2, // south, west
         ),
-        true,
+        mode = "fitAll(${nodes.size})",
     )
 }
 
-/** Цветная точка для маркера своей ноды (macOS: своя нода — зелёная) */
-private fun makeDotIcon(resources: Resources, color: Int): BitmapDrawable {
-    val size = 34
-    val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(bmp)
-    val r = size / 2f
-    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = color }
-    canvas.drawCircle(r, r, r - 2f, paint)
-    paint.style = Paint.Style.STROKE
-    paint.strokeWidth = 3f
-    paint.color = Color.WHITE
-    canvas.drawCircle(r, r, r - 3.5f, paint)
-    return BitmapDrawable(resources, bmp)
+/**
+ * Вписывание bounding box в вид — с ожиданием реального размера MapView.
+ *
+ * Гонка: LaunchedEffect может вызвать центрирование до первого layout —
+ * MapView.width/height = 0, и osmdroid zoomToBoundingBox при нулевом
+ * размере считает невалидный зум: карта оставалась на дефолтном центре
+ * osmdroid (0,0 — открытый океан), своя нода и маркеры не показывались.
+ * Поэтому: post + повтор (каждые 50 мс, до ~2 с), пока view не получит
+ * размер; результат — в журнал диагностики (проверка по logcat).
+ */
+private fun zoomToFitBox(mapView: MapView, box: BoundingBox, mode: String, attempt: Int = 0) {
+    mapView.post {
+        val w = mapView.width
+        val h = mapView.height
+        if (w <= 0 || h <= 0) {
+            if (attempt < 40) {
+                mapView.postDelayed({ zoomToFitBox(mapView, box, mode, attempt + 1) }, 50)
+            } else {
+                Diagnostics.log("map: $mode — MapView без размера, центрирование пропущено")
+            }
+            return@post
+        }
+        val zoomBefore = mapView.zoomLevelDouble
+        val safe = safeBox(box)
+        mapView.zoomToBoundingBox(safe, true)
+        mapView.invalidate()
+        // zoomLevelDouble (double), а не zoomLevel (Int): %f с Integer
+        // ронял приложение (IllegalFormatConversionException)
+        Diagnostics.log("map: $mode — center=%.5f,%.5f size=%dx%d zoom %.1f→%.1f"
+            .format((safe.latSouth + safe.latNorth) / 2,
+                    (safe.lonWest + safe.lonEast) / 2,
+                    w, h, zoomBefore, mapView.zoomLevelDouble))
+        // Финальное состояние после анимации osmdroid (первый лог пишется
+        // до её старта): фактический зум и центр карты
+        mapView.postDelayed({
+            val c = mapView.mapCenter
+            Diagnostics.log("map: $mode — final zoom=%.1f center=%.4f,%.4f"
+                .format(mapView.zoomLevelDouble, c.latitude, c.longitude))
+        }, 1500)
+    }
 }
 
 /**
- * Маркер фокусной ноды: красная точка крупнее обычных + имя ноды в тёмной
- * капсуле под ней (порт macOS MapView: выбранная аннотация — красная,
- * крупнее 16px, подпись имени bold в capsule). Возвращает иконку и
- * вертикальный якорь (центр точки должен совпасть с гео-позицией).
+ * Ограничение bounding box для osmdroid.
+ *
+ * Широта дальше ±85° (особенность проекции Меркатора — вблизи полюсов
+ * координаты уходят в бесконечность) и долготный span больше 360° ломают
+ * zoomToBoundingBox: центр карты уезжал на антиподмеридиан (наблюдался
+ * final center=-175 при запрошенном +5). MapKit на macOS ограничивает
+ * регион автоматически, здесь — явно.
  */
-private fun makeFocusIcon(context: Context, name: String): Pair<BitmapDrawable, Float> {
-    val dotSize = 44f            // крупнее обычной точки (34px)
-    val gap = 6f
-    val textSizePx = 30f
-    val textPadH = 14f
-    val textPadV = 8f
-    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.DEFAULT_BOLD
-        textSize = textSizePx
+private fun safeBox(box: BoundingBox): BoundingBox {
+    var south = box.latSouth.coerceIn(-85.0, 85.0)
+    var north = box.latNorth.coerceIn(-85.0, 85.0)
+    if (north <= south) north = minOf(south + 0.01, 85.0)
+    val west0 = box.lonWest
+    var west = west0
+    var east = box.lonEast
+    if (east - west >= 360.0) {
+        west = -180.0
+        east = 180.0
+    } else {
+        // Завернуть западную границу в [-180, 180), сохранив span
+        west = ((west + 180.0) % 360.0 + 360.0) % 360.0 - 180.0
+        east = west + (box.lonEast - west0)
     }
+    // ВАЖНО: порядок аргументов osmdroid BoundingBox — (north, east, south,
+    // west); безопасная копия пересоздаётся в том же порядке (иначе box
+    // снова переворачивался и zoomToBoundingBox центрировал ерунду)
+    return BoundingBox(north, east, south, west)
+}
+
+/**
+ * Маркер ноды (паритет с macOS MapView.annotationView): цветная точка с
+ * белой обводкой и лёгкой тенью + имя ноды в капсуле под ней. Выбранная
+ * (фокус) — красная и крупнее (16 против 12 dp), своя — зелёная, остальные
+ * — синие. Размеры в dp × density: osmdroid рисует маркеры 1:1 в пикселях.
+ * Возвращает иконку и вертикальный якорь (центр точки должен совпасть с
+ * гео-позицией).
+ */
+private fun makeNodeIcon(
+    resources: Resources,
+    name: String,
+    color: Int,
+    isSelected: Boolean,
+): Pair<BitmapDrawable, Float> {
+    val density = resources.displayMetrics.density
+    // macOS: точка 12pt (выбранная — 16pt), белая обводка 1.5/2pt
+    val dotSize = (if (isSelected) 16f else 12f) * density
+    val strokeW = (if (isSelected) 2f else 1.5f) * density
+    // Имя: caption2 ≈ 11pt (medium; выбранная — bold); капсула: поля 5×2,
+    // отступ от точки 2 (macOS VStack(spacing: 2))
+    val textSize = 11f * density
+    val capPadH = 5f * density
+    val capPadV = 2f * density
+    val gap = 2f * density
+    // Запас под тень точки (macOS .shadow(radius: 1))
+    val shadowPad = (3f * density).toInt()
+
+    val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = if (isSelected) Typeface.DEFAULT_BOLD
+        else Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        this.textSize = textSize
+    }
+    val fm = textPaint.fontMetrics
     val textWidth = textPaint.measureText(name)
-    val textHeight = textSizePx * 1.3f
-    val bmpWidth = maxOf(dotSize, textWidth + textPadH * 2).toInt()
-    val bmpHeight = (dotSize + gap + textHeight + textPadV * 2).toInt()
+    val textHeight = fm.bottom - fm.top
+    val capWidth = textWidth + capPadH * 2
+    val capHeight = textHeight + capPadV * 2
+
+    val bmpWidth = maxOf(dotSize, capWidth).toInt() + shadowPad * 2
+    val bmpHeight = (dotSize + gap + capHeight).toInt() + shadowPad * 2
     val bmp = Bitmap.createBitmap(bmpWidth, bmpHeight, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
     val cx = bmpWidth / 2f
-    // Красная точка с белой обводкой
-    val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFFE53935.toInt() }
-    canvas.drawCircle(cx, dotSize / 2f, dotSize / 2f - 2f, dotPaint)
+    val dotTop = shadowPad.toFloat()
+    val r = dotSize / 2f
+    // Точка: закрашенный круг с тенью + белая обводка
+    // (macOS overlay Circle().strokeBorder(.white))
+    val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.color = color
+        setShadowLayer(2f * density, 0f, 1f * density, 0x55000000)
+    }
+    canvas.drawCircle(cx, dotTop + r, r - strokeW, dotPaint)
+    dotPaint.setShadowLayer(0f, 0f, 0f, 0)
     dotPaint.style = Paint.Style.STROKE
-    dotPaint.strokeWidth = 3f
+    dotPaint.strokeWidth = strokeW
     dotPaint.color = Color.WHITE
-    canvas.drawCircle(cx, dotSize / 2f, dotSize / 2f - 3.5f, dotPaint)
-    // Капсула с именем (macOS: capsule, bold)
-    val capWidth = textWidth + textPadH * 2
-    val capHeight = textHeight + textPadV * 2
+    canvas.drawCircle(cx, dotTop + r, r - strokeW / 2f, dotPaint)
+    // Капсула с именем (macOS: имя в capsule под точкой)
     val capLeft = cx - capWidth / 2f
-    val capTop = dotSize + gap
-    val capPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xCC263238.toInt() }
+    val capTop = dotTop + dotSize + gap
+    // this.color — свойство Paint (параметр функции `color` его затеняет)
+    val capPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = 0xCC263238.toInt() }
     canvas.drawRoundRect(
         capLeft, capTop, capLeft + capWidth, capTop + capHeight,
         capHeight / 2f, capHeight / 2f, capPaint,
     )
     textPaint.color = Color.WHITE
-    val baseline = capTop + capHeight / 2f - (textPaint.descent() + textPaint.ascent()) / 2f
+    val baseline = capTop + capHeight / 2f - (fm.descent + fm.ascent) / 2f
     canvas.drawText(name, cx - textWidth / 2f, baseline, textPaint)
-    // Якорь: центр точки (dotSize/2) на гео-позиции
-    val anchorV = (dotSize / 2f) / bmpHeight
-    return BitmapDrawable(context.resources, bmp) to anchorV
+    // Якорь: центр точки на гео-позиции
+    val anchorV = (dotTop + r) / bmpHeight
+    return BitmapDrawable(resources, bmp) to anchorV
 }

@@ -1,5 +1,10 @@
 package org.meshtastic.meshclient.ui
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,21 +24,29 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
 import org.meshtastic.meshclient.Diagnostics
 import org.meshtastic.meshclient.MeshtasticService
 import java.text.SimpleDateFormat
@@ -97,7 +110,99 @@ fun SettingsScreen(version: Int) {
         BluetoothSection(session, version)
         LoraSection(session, version)
         PositionSection(session, version)
+        PhoneGpsSection(session, version)
+        DiagnosticsSection()
         Spacer(Modifier.height(24.dp))
+    }
+}
+
+// ---- Секция: диагностика ----
+
+@Composable
+private fun DiagnosticsSection() {
+    var showLog by remember { mutableStateOf(false) }
+    Card {
+        Column(
+            Modifier.fillMaxWidth().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text("Диагностика", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text(
+                "Журнал работы приложения: подключения, трассировка маршрутов, " +
+                    "ошибки. Копируйте или отправляйте копию для отчёта о проблеме.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.secondary,
+            )
+            OutlinedButton(onClick = { showLog = true }) {
+                Text("Открыть журнал", fontSize = 13.sp)
+            }
+        }
+    }
+    if (showLog) {
+        DiagnosticsLogOverlay(onClose = { showLog = false })
+    }
+}
+
+/** Полноэкранный журнал: хвост файла, автообновление каждые 3 с, копирование
+    в буфер и отправка (порт DiagnosticsLogView.swift macOS) */
+@Composable
+private fun DiagnosticsLogOverlay(onClose: () -> Unit) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var text by remember { mutableStateOf(Diagnostics.tailLines()) }
+    var note by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            text = Diagnostics.tailLines()
+            kotlinx.coroutines.delay(3000)
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
+        ) {
+            Column(
+                Modifier.fillMaxSize().padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    TextButton(onClick = onClose) { Text("← Назад", fontSize = 13.sp) }
+                    Text("Журнал диагностики", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = {
+                        clipboard.setText(AnnotatedString(text))
+                        note = "Скопировано (~${text.length / 1024} КБ)"
+                    }) { Text("Копировать", fontSize = 13.sp) }
+                    TextButton(onClick = {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "MeshClient: журнал диагностики")
+                            putExtra(Intent.EXTRA_TEXT, text)
+                        }
+                        context.startActivity(Intent.createChooser(intent, "Отправить журнал"))
+                    }) { Text("Отправить", fontSize = 13.sp) }
+                }
+                note?.let {
+                    Text(it, fontSize = 11.sp, color = MaterialTheme.colorScheme.secondary)
+                }
+                Text(
+                    text,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
+                )
+            }
+        }
     }
 }
 
@@ -452,9 +557,18 @@ private fun PositionSection(
                     modifier = Modifier.padding(8.dp),
                 )
             }
+        } else if (!session.connected) {
+            // Раньше «Задать» без подключения молча проигрывало (ошибка
+            // жила в другой секции) — явно предупреждаем здесь
+            Text(
+                "Нет подключения к рации — координаты можно задать только " +
+                    "после подключения (раздел «Устройство и подключение»)",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.outline,
+            )
         }
         myNode?.let { node ->
-            if (node.latitude != null && node.longitude != null) {
+            if (node.hasValidPosition) {
                 InfoRow(
                     "Текущая позиция",
                     String.format(java.util.Locale.US, "%.5f, %.5f", node.latitude!!, node.longitude!!) +
@@ -509,6 +623,101 @@ private fun PositionSection(
             ) {
                 Text("Сбросить")
             }
+        }
+    }
+}
+
+// ---- Секция: GPS телефона для своей ноды ----
+
+/**
+ * «GPS телефона для своей ноды»: позиция своей ноды берётся с GPS телефона
+ * (карта, центрирование, расстояния) — когда у рации нет GPS-фикса. При
+ * включении запрашивается разрешение геолокации; статус — фикс / ожидание /
+ * ошибка (нет разрешения / геолокация выключена).
+ */
+@Composable
+private fun PhoneGpsSection(
+    session: org.meshtastic.meshclient.MeshSession,
+    version: Int,
+) {
+    MeshtasticService.uiTick.value // подписка секции на тик (см. NodesScreen)
+    val enabled = session.phoneGpsEnabled
+    val fix = session.phoneGpsFix
+    val error = session.phoneGpsError
+    val context = LocalContext.current
+
+    // Запрос разрешения геолокации при включении тумблера
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            MeshtasticService.instance?.setPhoneGpsEnabled(true)
+        } else {
+            session.setPhoneGpsError("Нет разрешения на геолокацию — включите в настройках Android")
+        }
+    }
+
+    SectionCard("GPS телефона для своей ноды") {
+        Text(
+            "Позиция своей ноды берётся с GPS телефона (карта, центрирование, " +
+                "расстояния) — когда у рации нет GPS-фикса. Позиция от рации " +
+                "при этом игнорируется.",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.secondary,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                "Использовать GPS телефона",
+                fontSize = 14.sp,
+                modifier = Modifier.weight(1f),
+            )
+            Switch(
+                checked = enabled,
+                onCheckedChange = { on ->
+                    if (on) {
+                        val hasPerm = ContextCompat.checkSelfPermission(
+                            context, Manifest.permission.ACCESS_FINE_LOCATION
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (hasPerm) {
+                            MeshtasticService.instance?.setPhoneGpsEnabled(true)
+                        } else {
+                            permissionLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+                        }
+                    } else {
+                        MeshtasticService.instance?.setPhoneGpsEnabled(false)
+                    }
+                },
+            )
+        }
+        // Статус GPS (ошибка — выше всего: даже при выключенном тумблере
+        // показываем причину, по которой GPS не заработал)
+        Spacer(Modifier.height(4.dp))
+        when {
+            error != null -> Text(
+                "⚠ $error",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.error,
+            )
+            !enabled -> Text(
+                "Выключено — позиция своей ноды берётся с рации.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.outline,
+            )
+            fix != null -> Text(
+                "📍 Фикс: " + String.format(Locale.US, "%.5f, %.5f", fix.latitude, fix.longitude) +
+                    String.format(Locale.US, " (±%.0f м)", fix.accuracy),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.primary,
+            )
+            else -> Text(
+                "Ожидание фикса GPS…",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.secondary,
+            )
         }
     }
 }

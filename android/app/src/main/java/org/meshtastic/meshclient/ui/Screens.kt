@@ -92,12 +92,40 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
     // filterNodesForList (юнит-тест NodeFilterTest)
     var nodeFilter by remember { mutableStateOf(NodeFilter.All) }
     var searchQuery by remember { mutableStateOf("") }
+    /// Сортировка списка по расстоянию от нашей позиции (переключается
+    /// чипом в строке фильтров; порт sortNearby macOS)
+    var sortNearby by remember { mutableStateOf(false) }
+    // Своя нода с валидной позицией (GPS-фикс или координаты из настроек
+    // «Фиксированные координаты») — первой в списке: тап открывает карточку
+    // ноды с кнопкой «На карте». Без этого при отсутствии данных о спутнике
+    // заданные в настройках координаты в списке не были видны вообще
+    // (своя нода раньше исключалась из nodesSnapshot)
+    val ownNode = session.node(session.myNodeNum)
+    val ownInList = ownNode?.takeIf {
+        session.myNodeNum != 0u && it.hasValidPosition
+    }
     val nodes = filterNodesForList(
-        nodes = allNodes,
+        nodes = listOfNotNull(ownInList) + allNodes,
         filter = nodeFilter,
         query = searchQuery,
         isFavorite = { session.isFavorite(it.num) },
     )
+    // Порядок: обычный (избранные → слышимые → имя) или по расстоянию
+    // (ноды без координат — в конце)
+    val sortedNodes = if (sortNearby) {
+        nodes.sortedWith { a, b ->
+            val da = session.distanceKm(a.num)
+            val db = session.distanceKm(b.num)
+            when {
+                da != null && db != null -> da.compareTo(db)
+                da != null -> -1
+                db != null -> 1
+                else -> 0
+            }
+        }
+    } else {
+        nodes
+    }
     // Меню действий над нодой (долгий тап) и подтверждение удаления
     var actionNode by remember { mutableStateOf<MeshNode?>(null) }
     var deleteNode by remember { mutableStateOf<MeshNode?>(null) }
@@ -123,11 +151,20 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
                     label = { Text(filter.label, fontSize = 12.sp) },
                 )
             }
+            FilterChip(
+                selected = sortNearby,
+                onClick = { sortNearby = sortNearby.not() },
+                // Компактное имя + maxLines=1: раньше «По расстоянию»
+                // переносилось на две строки, и чип становился выше соседних
+                // фильтров («Все» / «Избранные» / «Слышимые»)
+                label = { Text("По км", fontSize = 12.sp, maxLines = 1) },
+            )
         }
         // Сводка «Слышу за час: X из Y» (порт сводки sidebar macOS)
         // Y — размер всей базы (как в macOS: сводка описывает mesh-сеть,
-        // X — слышимые среди показанных)
-        val recentCount = nodes.count { it.isRecentlyHeard() }
+        // X — слышимые среди показанных). Своя нода не считается (она не
+        // «слышимая нода mesh-сети», а наша рация — иначе X мог превышать Y)
+        val recentCount = nodes.count { it.num != session.myNodeNum && it.isRecentlyHeard() }
         Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -174,7 +211,7 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
             }
         } else {
             LazyColumn(Modifier.weight(1f)) {
-                items(nodes, key = { it.num.toLong() }) { node ->
+                items(sortedNodes, key = { it.num.toLong() }) { node ->
                     NodeRow(
                         node = node,
                         lastMessage = session.conversation(node.num).lastOrNull(),
@@ -182,6 +219,10 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
                         isFavorite = session.isFavorite(node.num),
                         isMuted = session.isMuted(node.num),
                         isIgnored = session.isIgnored(node.num),
+                        note = session.nodeNote(node.num),
+                        // Своей ноде расстояние не показываем (0 км до себя)
+                        distance = if (node.num == session.myNodeNum) null
+                            else session.distanceShortText(node.num),
                         onClick = { onOpenChat(node.num) },
                         onLongClick = { actionNode = node },
                     )
@@ -271,6 +312,8 @@ private fun NodeRow(
     isFavorite: Boolean,
     isMuted: Boolean,
     isIgnored: Boolean,
+    note: String? = null,
+    distance: String? = null,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -299,6 +342,18 @@ private fun NodeRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
                 )
+                // Локальная заметка ноды («чья это нода» в большой сети;
+                // порт ConversationRow macOS)
+                if (!note.isNullOrEmpty()) {
+                    Text(
+                        "«$note»",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.secondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
                 // Маркеры: избранное / mute / игнор (порт ConversationRow macOS)
                 if (isFavorite) Text("⭐", fontSize = 11.sp)
                 if (isMuted) Text("🔕", fontSize = 11.sp)
@@ -310,8 +365,14 @@ private fun NodeRow(
                         color = MaterialTheme.colorScheme.outline,
                     )
                 }
-                if (node.latitude != null) {
+                // 📍 только при реальной геопозиции ((0,0) = GPS без фикса)
+                if (node.hasValidPosition) {
                     Text("  📍", fontSize = 11.sp)
+                }
+                // Географическое расстояние до ноды (haversine; порт
+                // ConversationRow macOS)
+                if (distance != null) {
+                    Text(" $distance", fontSize = 11.sp, color = MaterialTheme.colorScheme.outline)
                 }
             }
             if (lastMessage != null) {

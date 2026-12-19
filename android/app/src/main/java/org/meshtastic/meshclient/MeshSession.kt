@@ -66,15 +66,45 @@ class MeshSession(
     @Volatile var loraInfo: RadioLoraInfo? = null
         private set
     @Volatile var positionFixed: Boolean? = null
+
+    /** Диагностика: модель железа своей ноды уже залогирована (однократно) */
+    private var ownHwLogged = false
         private set
     @Volatile var manualPosition: ManualPosition? = null
+        private set
+    /** GPS телефона для своей ноды: настройка пользователя (Настройки →
+        Координаты). Когда включена, фикс GPS телефона становится позицией
+        своей ноды (карта, список, карточка, расстояния) с приоритетом над
+        рацией и ручной позицией; позиция своей ноды от рации блокируется,
+        чтобы её не перезатирало. */
+    @Volatile var phoneGpsEnabled: Boolean = false
+        private set
+    /** Последний фикс GPS телефона (null — нет фикса / GPS выключен). */
+    @Volatile var phoneGpsFix: PhoneGpsFix? = null
+        private set
+    /** Ошибка GPS телефона (нет разрешения / геолокация выключена) — для UI;
+        null — ошибки нет. */
+    @Volatile var phoneGpsError: String? = null
         private set
     @Volatile var deviceInfo: DeviceInfo = DeviceInfo()
         private set
 
+    /** Фикс GPS телефона (координаты + точность, м + время). */
+    data class PhoneGpsFix(
+        val latitude: Double,
+        val longitude: Double,
+        val accuracy: Float,
+        val time: Date = Date(),
+    )
+
     /** Колбэк входящего сообщения (уведомления foreground-сервиса);
-        convKey: "node:<peer>" или "chan:<index>" */
+         convKey: "node:<peer>" или "chan:<index>" */
     var onIncomingMessage: ((message: ChatMessage, convKey: String) -> Unit)? = null
+
+    /** Колбэк завершения трассировки (имя ноды, текст результата):
+        уведомление через MeshtasticService — при построении маршрута,
+        финальном таймауте (все попытки исчерпаны) и NAK */
+    var onTracerouteFinished: ((nodeName: String, body: String) -> Unit)? = null
 
     /** Разговор, открытый в UI сейчас (null — не открыт): входящие в него
          не считаются непрочитанными. Ставится/снимается экранами чата. */
@@ -99,7 +129,13 @@ class MeshSession(
     private var nodeDbRefreshCancel: (() -> Unit)? = null
     /** Идущие traceroute-запросы: packetID → номер ноды */
     private val pendingTraceroutes = mutableMapOf<UInt, UInt>()
-    /** Таймауты traceroute: нода → canceller (30 с без ответа — нода офлайн) */
+    /** Попытки отправки traceroute на ноду (авто-повтор при таймауте):
+        в загруженной mesh-сети однократная доставка ненадёжна — implicit
+        ACK рации останавливает её ретрансляции после первого ретранслированного
+        узла, а ответ цели ретранслируется лишь ограниченное число раз */
+    private val tracerouteAttempts = mutableMapOf<UInt, Int>()
+    /** Таймауты traceroute: нода → canceller (масштабированный таймаут —
+        нода офлайн, см. tracerouteTimeoutMs) */
     private val tracerouteTimeouts = mutableMapOf<UInt, () -> Unit>()
 
     private val nodes = mutableMapOf<UInt, MeshNode>()
@@ -113,6 +149,9 @@ class MeshSession(
     private val favoriteNodes = mutableSetOf<UInt>()
     private val ignoredNodes = mutableSetOf<UInt>()
     private val mutedNodes = mutableSetOf<UInt>()
+    /** Локальные заметки нод (номер → текст): метки «чья это нода» в сети
+        на сотни нод; персистятся в ChatStore (порт nodeNotes macOS) */
+    private val nodeNotes = mutableMapOf<UInt, String>()
 
     // Корреляция доставки
     private val pendingAcks = mutableMapOf<UInt, UInt>()          // packetID → nodeNum
@@ -134,6 +173,16 @@ class MeshSession(
                 favoriteNodes.addAll(archive.favorites)
                 ignoredNodes.addAll(archive.ignored)
                 mutedNodes.addAll(archive.muted)
+                nodeNotes.putAll(archive.notes)
+                // Ручная позиция переживает перезапуск приложения/сервиса:
+                // координаты из настроек остаются в силе (жёсткая фиксация
+                // и позиции для списка/карты/расстояний — без ожидания
+                // broadcast-пакетов рации); к своей ноде применяется при
+                // получении my_info (см. applyEvent)
+                manualPosition = archive.manualPosition
+                // Настройка «GPS телефона для своей ноды» переживает
+                // перезапуск (сервис автостартит локатор при включении)
+                phoneGpsEnabled = archive.phoneGpsEnabled
             }
         }
     }
@@ -201,6 +250,7 @@ class MeshSession(
                 bluetoothInfo = null
                 loraInfo = null
                 positionFixed = null
+                ownHwLogged = false
                 requestConfig()
                 scheduleConfigRetry()
             } else {
@@ -325,6 +375,33 @@ class MeshSession(
                         userID = "!%08x".format(myNodeNum.toLong()),
                     )
                 }
+                // Ручная позиция (настройки → «Фиксированные координаты»)
+                // применяется к своей ноде при каждом подключении: если у
+                // рации нет GPS-фикса, координаты берутся только отсюда —
+                // список нод, карта, расстояния и карточка работают сразу
+                // после переподключения
+                // Эффективная позиция своей ноды: GPS телефона (если включён
+                // и есть фикс) имеет приоритет над ручной позицией
+                if (phoneGpsEnabled) {
+                    phoneGpsFix?.let { fix ->
+                        nodes[myNodeNum]?.let { myNode ->
+                            myNode.latitude = fix.latitude
+                            myNode.longitude = fix.longitude
+                            Diagnostics.log("MeshSession: my_info applied phoneGps → ${fix.latitude}, ${fix.longitude} [MeshC]")
+                        }
+                    }
+                } else {
+                    manualPosition?.let { mp ->
+                        nodes[myNodeNum]?.let { myNode ->
+                            myNode.latitude = mp.latitude
+                            myNode.longitude = mp.longitude
+                            mp.altitude?.let { myNode.altitude = it }
+                            // Диагностика: применение ручной позиции своей ноде
+                            // (единственный писатель позиции без отдельного лога)
+                            Diagnostics.log("MeshSession: my_info applied manualPosition → ${mp.latitude}, ${mp.longitude} [MeshC]")
+                        }
+                    }
+                }
             }
 
             is MeshEvent.NodeInfo -> applyNodeInfo(event)
@@ -392,19 +469,30 @@ class MeshSession(
         if (info.lastHeard > 0u) node.lastHeard = Date(info.lastHeard.toLong() * 1000)
         if (info.channel > 0u) node.channel = info.channel
 
-        // Жёсткая блокировка ручной позиции своей ноды
-        val ownLocked = info.nodeNum == myNodeNum && manualPosition != null
-        if (info.latitudeI != null || info.longitudeI != null) {
-            if (!ownLocked) {
-                info.latitudeI?.let { node.latitude = it / 1e7 }
-                info.longitudeI?.let { node.longitude = it / 1e7 }
-                if (info.nodeNum == myNodeNum) {
-                    Diagnostics.log("nodeinfo: own node position → ${node.latitude}, ${node.longitude} [MeshC]")
+        // Жёсткая блокировка позиции своей ноды: ручная позиция или GPS
+        // телефона — координаты от рации её не перезатирают
+            val ownLocked = info.nodeNum == myNodeNum && (manualPosition != null || phoneGpsEnabled)
+            if (info.latitudeI != null || info.longitudeI != null) {
+                if (!ownLocked) {
+                    // Старые координаты до изменения: MeshNode — класс, и node
+                    // может быть тем же экземпляром, что лежит в карте
+                    val oldLat = node.latitude
+                    val oldLon = node.longitude
+                    info.latitudeI?.let { node.latitude = it / 1e7 }
+                    info.longitudeI?.let { node.longitude = it / 1e7 }
+                    if (info.nodeNum == myNodeNum) {
+                        Diagnostics.log("nodeinfo: own node position → ${node.latitude}, ${node.longitude} [MeshC]")
+                    } else if (oldLat != node.latitude || oldLon != node.longitude) {
+                        // Диагностика: обновление координат удалённой ноды —
+                        // проверка связки «нода A вещает → рация B слышит →
+                        // клиент B показывает» (порт macOS)
+                        Diagnostics.log("nodeinfo: ${node.displayName} (!%08x) position → %.6f, %.6f [MeshC]"
+                            .format(info.nodeNum.toLong(), node.latitude ?: 0.0, node.longitude ?: 0.0))
+                    }
+                } else {
+                    Diagnostics.log("nodeinfo: own node position IGNORED (manual/phone-gps lock)")
                 }
-            } else {
-                Diagnostics.log("nodeinfo: own node position IGNORED (manual lock)")
             }
-        }
         if (!ownLocked && info.altitude != null) node.altitude = info.altitude
 
         info.snr?.let { if (it != 0f) node.snr = it }
@@ -418,6 +506,11 @@ class MeshSession(
             info.uptimeSeconds?.let { node.uptimeSeconds = it }
         }
         info.hwModel?.let { if (it >= 0) node.hwModelText = HardwareModelLabels.label(it) }
+        // Диагностика: железо своей ноды (есть ли GPS-модуль) — однократно
+        if (info.nodeNum == myNodeNum && !ownHwLogged && node.hwModelText != null) {
+            ownHwLogged = true
+            Diagnostics.log("MeshSession: own node hw=${node.hwModelText} [MeshC]")
+        }
         info.role?.let { if (it >= 0) node.roleText = roleLabel(it) }
         nodes[info.nodeNum] = node
     }
@@ -459,6 +552,9 @@ class MeshSession(
             Diagnostics.log("MeshSession: config lora, region=${loraInfo?.regionRaw} preset=${loraInfo?.modemPresetRaw} hopLimit=${loraInfo?.hopLimit} txPower=${loraInfo?.txPower} [MeshC]")
         }
         config.positionFixed?.let { positionFixed = it }
+        // Диагностика: включён ли fixed_position у рации (почему не вещает
+        // позицию: нет GPS-источника и/или выключен fixed_position)
+        Diagnostics.log("MeshSession: config position, fixed=${config.positionFixed?.toString() ?: "нет поля"} [MeshC]")
     }
 
     private fun handlePacketEvent(pkt: MeshEvent.MeshPacketEvent) {
@@ -555,6 +651,9 @@ class MeshSession(
                         pendingTraceroutes.remove(requestID)
                         tracerouteTimeouts[trNode]?.invoke()
                         tracerouteTimeouts.remove(trNode)
+                        // NAK детерминирован (rate limit/no route/…) —
+                        // авто-повтор бессмысленен
+                        tracerouteAttempts.remove(trNode)
                         val text = routingErrorText(errorReason)
                         // Новый экземпляр (copy): Compose strong skipping
                         // сравнивает параметр-ноду по значению — мутация
@@ -564,11 +663,18 @@ class MeshSession(
                         }
                         lastError = "Маршрут не построен: $text"
                         statusText = "Маршрут не построен"
-                        Diagnostics.log("traceroute NAK для пакета $requestID: $text [MeshC]")
+                        Diagnostics.log("traceroute NAK для пакета $requestID от !%08x: $text [MeshC]"
+                            .format(pkt.from.toLong()))
+                        // NAK — детерминированный отказ: уведомляем (могли
+                        // переключиться из приложения)
+                        val nodeName = nodes[trNode]?.displayName
+                            ?: "!%08x".format(trNode.toLong())
+                        onTracerouteFinished?.invoke(nodeName, "Маршрут не построен: $text")
                     } else {
                         // ACK — запрос доставлен, но RouteDiscovery ещё не пришёл:
                         // pending и таймаут НЕ снимаем (маршрут может прийти позже)
-                        Diagnostics.log("MeshSession: traceroute ACK для пакета $requestID (!%08x), ждём RouteDiscovery [MeshC]".format(trNode.toLong()))
+                        Diagnostics.log("MeshSession: traceroute ACK для пакета $requestID (цель !%08x, от !%08x), ждём RouteDiscovery [MeshC]"
+                            .format(trNode.toLong(), pkt.from.toLong()))
                     }
                     return
                 }
@@ -593,7 +699,7 @@ class MeshSession(
 
             MeshEventParser.PORT_POSITION_APP -> {
                 if (pkt.from == myNodeNum && myNodeNum != 0u && manualPosition == null &&
-                    pkt.hasPosPayload
+                    !phoneGpsEnabled && pkt.hasPosPayload
                 ) {
                     nodes[pkt.from]?.let { myNode ->
                         myNode.latitude = (pkt.posLatitudeI ?: 0) / 1e7
@@ -668,15 +774,38 @@ class MeshSession(
         Diagnostics.log("telemetry: !%08x kind=$kind [MeshC]".format(nodeNum.toLong()))
     }
 
+    /** Подсказка свежести цели трассировки (порт macOS): null — нода в
+        эфире (или не известна), иначе текст вида «нода не слышала 1 ч
+        20 мин — маршрут может не построиться». Показывается в панели ноды
+        до и во время запроса; в статус-строке — короткая форма. */
+    fun tracerouteStaleWarning(nodeNum: UInt, now: Date = Date()): String? = synchronized(this) {
+        val node = nodes[nodeNum] ?: return@synchronized null
+        if (!node.isStaleHeard(now = now)) return@synchronized null
+        val age = node.lastHeardAgeText(now = now)
+            ?: return@synchronized "нода никогда не слышала — маршрут может не построиться"
+        "нода не слышала $age — маршрут может не построиться"
+    }
+
     /** Запрос маршрута до ноды через mesh (TRACEROUTE_APP) — порт
-        sendTraceroute Swift. Ответ ноды — пакет RouteDiscovery. */
+        sendTraceroute Swift. Ответ ноды — пакет RouteDiscovery. Таймаут
+        ожидания масштабируется размером сети (см. tracerouteTimeoutMs):
+        в большой сети многоhop-ответ с ретраями идёт дольше. Если цель
+        давно не слышна — предупреждаем до/во время запроса (см.
+        tracerouteStaleWarning). При таймауте — авто-повтор (до
+        TRACEROUTE_MAX_ATTEMPTS попыток). */
     fun sendTraceroute(nodeNum: UInt) {
         synchronized(this) {
             if (!connected) {
                 lastError = "Traceroute: нет подключения к рации"
                 return
             }
+            tracerouteAttempts[nodeNum] = 1
         }
+        dispatchTraceroute(nodeNum, 1)
+    }
+
+    /** Одна отправка traceroute-запроса (в т.ч. авто-повтор по таймауту) */
+    private fun dispatchTraceroute(nodeNum: UInt, attempt: Int) {
         val channel = sendChannelFor(nodeNum)
         val packetID = randomPacketID()
         Diagnostics.log("MeshSession: traceroute-запрос до !%08x [MeshC]".format(nodeNum.toLong()))
@@ -693,25 +822,56 @@ class MeshSession(
         // иначе спиннер «Построение маршрута…» не отобразится (strong skipping)
         val cur = nodes[nodeNum] ?: MeshNode(num = nodeNum, userID = "!%08x".format(nodeNum.toLong()))
         nodes[nodeNum] = cur.copy(tracerouteError = null, traceroutePending = true)
-        // Таймаут: ответ ноды может идти десятки секунд (mesh-маршрутизация);
-        // через 30 с без ответа считаем ноду офлайн и показываем причину
+        // Таймаут масштабируется размером сети (см. tracerouteTimeoutMs):
+        // в сети на 145–250 нод многоhop-ответ с ретраями идёт дольше 30 с
+        val waitMs = synchronized(this) { tracerouteTimeoutMs(nodes.size) }
         tracerouteTimeouts[nodeNum]?.invoke()
-        tracerouteTimeouts[nodeNum] = scheduler.schedule(30_000) {
+        tracerouteTimeouts[nodeNum] = scheduler.schedule(waitMs) {
             synchronized(this) {
                 tracerouteTimeouts.remove(nodeNum)
                 if (pendingTraceroutes.values.none { it == nodeNum }) return@synchronized
                 pendingTraceroutes.entries.removeAll { it.value == nodeNum }
+                // Авто-повтор: в загруженной mesh-сети запрос/ответ могли
+                // потеряться (ретрансляции рации остановились после первого
+                // ретранслированного узла) — отправляем ещё раз
+                if (attempt < TRACEROUTE_MAX_ATTEMPTS) {
+                    tracerouteAttempts[nodeNum] = attempt + 1
+                    Diagnostics.log("MeshSession: traceroute timeout !%08x за %d с — авто-повтор %d/%d [MeshC]"
+                        .format(nodeNum.toLong(), waitMs / 1000, attempt + 1, TRACEROUTE_MAX_ATTEMPTS))
+                    dispatchTraceroute(nodeNum, attempt + 1)
+                    statusText = "Повторяю запрос маршрута… (попытка ${attempt + 1}/$TRACEROUTE_MAX_ATTEMPTS)"
+                    return@synchronized
+                }
+                // Финальная неудача (все попытки исчерпаны). Свежесть цели в
+                // причине таймаута: давно не слышную ноду вероятнее всего не
+                // достать, а не «потерялись пакеты»
+                val errText = nodes[nodeNum]?.lastHeardAgeText()?.let {
+                    "Ответ не получен за ${waitMs / 1000} с — нода не слышала $it, возможно, офлайн"
+                } ?: "Ответ не получен за ${waitMs / 1000} с — нода, похоже, офлайн"
                 nodes[nodeNum]?.let {
-                    nodes[nodeNum] = it.copy(
-                        tracerouteError = "Ответ не получен — нода, похоже, офлайн",
-                        traceroutePending = false,
-                    )
+                    nodes[nodeNum] = it.copy(tracerouteError = errText, traceroutePending = false)
                 }
                 statusText = "Маршрут не получен — нода, похоже, офлайн"
-                Diagnostics.log("MeshSession: traceroute timeout !%08x [MeshC]".format(nodeNum.toLong()))
+                val nodeName = nodes[nodeNum]?.displayName
+                    ?: "!%08x".format(nodeNum.toLong())
+                onTracerouteFinished?.invoke(nodeName, errText)
+                Diagnostics.log("MeshSession: traceroute timeout !%08x за %d с [MeshC]"
+                    .format(nodeNum.toLong(), waitMs / 1000))
             }
         }
-        statusText = "Запрашиваю маршрут до !%08x…".format(nodeNum.toLong())
+        // Подсказка свежести цели: если ноду давно не слышали, предупреждаем
+        // до/во время запроса — маршрут может не построиться (полный текст —
+        // в панели ноды; в статус-строке короткая форма, она однострочная)
+        val staleWarning = tracerouteStaleWarning(nodeNum)
+        if (staleWarning != null) {
+            val age = synchronized(this) { nodes[nodeNum] }?.lastHeardAgeText()
+            statusText = if (age != null) "Запрашиваю маршрут… ⚠ не слышала $age"
+                else "Запрашиваю маршрут… ⚠ нода не слышала"
+            Diagnostics.log("MeshSession: traceroute warning: $staleWarning [MeshC]")
+        } else {
+            statusText = "Запрашиваю маршрут до !%08x… (ожидание до %d с)"
+                .format(nodeNum.toLong(), waitMs / 1000)
+        }
         notifyChanged()
     }
 
@@ -719,7 +879,9 @@ class MeshSession(
         (порт applyTracerouteResponse Swift). */
     private fun applyTracerouteResponse(pkt: MeshEvent.MeshPacketEvent) {
         val route = pkt.routeDiscovery ?: return
-        if (route.isEmpty()) return
+        // Пустой route валиден — «прямое соединение» (семантика
+        // meshtastic-python; паритет с applyTracerouteResponse Swift —
+        // раньше пустой маршрут молча отбрасывался)
         val nodeNum = pkt.from
         val node = nodes[nodeNum] ?: MeshNode(
             num = nodeNum,
@@ -741,7 +903,24 @@ class MeshSession(
         pendingTraceroutes.entries.removeAll { it.value == nodeNum }
         tracerouteTimeouts[nodeNum]?.invoke()
         tracerouteTimeouts.remove(nodeNum)
-        Diagnostics.log("traceroute: !%08x — маршрут из %d хопов [MeshC]".format(nodeNum.toLong(), route.size))
+        tracerouteAttempts.remove(nodeNum)
+        // request_id ответа = id нашего запроса (прошивка: setReplyTo)
+        Diagnostics.log("traceroute: !%08x — маршрут из %d хопов (request_id=%s) [MeshC]"
+            .format(nodeNum.toLong(), route.size, pkt.requestID?.toString() ?: "?"))
+        // Уведомление о завершении (с авто-повтором запрос может идти
+        // минуты — пользователь мог переключиться из приложения)
+        onTracerouteFinished?.invoke(node.displayName, "Маршрут построен — ${hopsText(route.size)}")
+    }
+
+    /** «1 хоп», «2 хопа», «5 хопов» (русское склонение; порт hopsText Swift) */
+    private fun hopsText(n: Int): String {
+        val mod10 = n % 10
+        val mod100 = n % 100
+        return when {
+            mod10 == 1 && mod100 != 11 -> "$n хоп"
+            mod10 in 2..4 && (mod100 < 12 || mod100 > 14) -> "$n хопа"
+            else -> "$n хопов"
+        }
     }
 
     // MARK: Отправка сообщений
@@ -755,22 +934,28 @@ class MeshSession(
         }
         val channel = sendChannelFor(nodeNum)
         val packetID = randomPacketID()
+        // Сообщение себе (личный чат своей ноды — карточка «своей» ноды из
+        // списка): рация не подтверждает такой пакет эхом (входящий дубль
+        // from==myNodeNum отбрасывается), поэтому want_ack=false и статус
+        // сразу «доставлено» — как у broadcast, иначе «⏳» висел бы навсегда
+        val isSelf = myNodeNum != 0u && nodeNum == myNodeNum
         Diagnostics.log("sendText(to=$nodeNum, канал $channel, ${trimmed.length} chars, reply=$replyToID) [MeshC]")
         val encoded = MeshCBridge.nativeEncodeTextMessage(
             packetID.toInt(), nodeNum.toInt(), channel.toInt(),
             trimmed.toByteArray(Charsets.UTF_8),
-            true, 3, replyToID?.toInt() ?: 0, 0,
+            !isSelf, 3, replyToID?.toInt() ?: 0, 0,
         )
         if (encoded == null) {
             lastError = "MeshC: ошибка кодирования сообщения"
             return
         }
         transport.send(encoded)
-        pendingAcks[packetID] = nodeNum
+        if (!isSelf) pendingAcks[packetID] = nodeNum
         appendMessage(
             ChatMessage(
                 packetID = packetID, fromNode = myNodeNum, text = trimmed,
-                isIncoming = false, status = MessageStatus.Sending,
+                isIncoming = false,
+                status = if (isSelf) MessageStatus.Delivered else MessageStatus.Sending,
                 channelIndex = channel.toInt(), replyID = replyToID,
             ),
             nodeNum,
@@ -1085,6 +1270,9 @@ class MeshSession(
         // Жёсткая фиксация: пока пользователь не сбросит позицию,
         // входящие broadcast-координаты своей ноды её не переопределяют
         manualPosition = ManualPosition(latitude, longitude, altitude)
+        // Персистим: координаты из настроек переживают перезапуск
+        // приложения/сервиса (иначе фиксация терялась после рестарта)
+        persist()
         notifyChanged()
 
         // Оптимистично обновляем свою ноду
@@ -1103,6 +1291,7 @@ class MeshSession(
     fun removeFixedPosition() {
         if (manualPosition != null) {
             manualPosition = null
+            persist() // сброшенная позиция не восстанавливается при рестарте
             Diagnostics.log("position: manual lock released")
         }
         if (!connected || myNodeNum == 0u) {
@@ -1118,6 +1307,56 @@ class MeshSession(
             return
         }
         sendAdminBytes(encoded, packetID, "remove_fixed_position")
+    }
+
+    // MARK: GPS телефона для своей ноды
+
+    /** Включить/выключить использование GPS телефона для позиции своей ноды
+        (Настройки → Координаты). Локатор запускает/останавливает сервис. */
+    fun setPhoneGpsEnabled(enabled: Boolean) {
+        synchronized(this) {
+            phoneGpsEnabled = enabled
+            // Ошибку сбрасываем при любом переключении (в т.ч. ручном выкл.)
+            phoneGpsError = null
+            if (!enabled) {
+                phoneGpsFix = null
+                // При выключении GPS возвращаем своей ноде ручную позицию
+                // (если задана), иначе её восстановит nodeinfo рации
+                manualPosition?.let { mp ->
+                    nodes[myNodeNum]?.let { myNode ->
+                        myNode.latitude = mp.latitude
+                        myNode.longitude = mp.longitude
+                        mp.altitude?.let { myNode.altitude = it }
+                    }
+                }
+            }
+        }
+        persist()
+        notifyChanged()
+        Diagnostics.log("MeshSession: phoneGps enabled=$enabled")
+    }
+
+    /** Фикс GPS телефона (от локатора). При включённом GPS применяется к
+        своей ноде: маркер на карте, список, карточка, расстояния — все
+        используют эти координаты. */
+    fun updatePhoneGpsFix(latitude: Double, longitude: Double, accuracy: Float) {
+        synchronized(this) {
+            if (!phoneGpsEnabled) return
+            phoneGpsFix = PhoneGpsFix(latitude, longitude, accuracy)
+            phoneGpsError = null
+            // Применяем к своей ноде (карта/список/карточка читают nodes[myNodeNum])
+            nodes[myNodeNum]?.let { myNode ->
+                myNode.latitude = latitude
+                myNode.longitude = longitude
+            }
+        }
+        notifyChanged()
+    }
+
+    /** Ошибка GPS телефона (нет разрешения / геолокация выключена) — для UI. */
+    fun setPhoneGpsError(message: String?) {
+        synchronized(this) { phoneGpsError = message }
+        notifyChanged()
     }
 
     // MARK: Непрочитанные
@@ -1288,10 +1527,76 @@ class MeshSession(
                 archive.favorites.addAll(favoriteNodes)
                 archive.ignored.addAll(ignoredNodes)
                 archive.muted.addAll(mutedNodes)
+                archive.notes.putAll(nodeNotes)
+                archive.manualPosition = manualPosition
+                archive.phoneGpsEnabled = phoneGpsEnabled
                 s.save(archive)
             }
         }
     }
+
+    // MARK: Заметки и расстояния нод (порт macOS setNodeNote/distanceText)
+
+    /** Локальная заметка ноды (null — нет заметки) */
+    fun nodeNote(nodeNum: UInt): String? = synchronized(this) { nodeNotes[nodeNum] }
+
+    /** Все заметки (снимок для списка нод) */
+    fun notesSnapshot(): Map<UInt, String> = synchronized(this) { nodeNotes.toMap() }
+
+    /** Установить локальную заметку ноды (пустой текст удаляет заметку);
+        персистится в ChatStore */
+    fun setNodeNote(note: String, nodeNum: UInt) {
+        val trimmed = note.trim()
+        synchronized(this) {
+            if (trimmed.isEmpty()) nodeNotes.remove(nodeNum) else nodeNotes[nodeNum] = trimmed
+        }
+        persist()
+        notifyChanged()
+        Diagnostics.log("node note !%08x: «$trimmed»".format(nodeNum.toLong()))
+    }
+
+    /** Наша эффективная позиция: GPS телефона (если включён и есть фикс)
+        имеет приоритет над ручной позицией и позицией рации — та же
+        семантика, что у карты: Pair(широта, долгота) */
+    fun effectivePosition(): Pair<Double, Double>? = synchronized(this) {
+        if (phoneGpsEnabled) {
+            phoneGpsFix?.let { return@synchronized Pair(it.latitude, it.longitude) }
+        }
+        manualPosition?.let { Pair(it.latitude, it.longitude) }
+            ?: nodes[myNodeNum]?.let { my ->
+                if (my.latitude != null && my.longitude != null) {
+                    Pair(my.latitude!!, my.longitude!!)
+                } else {
+                    null
+                }
+            }
+    }
+
+    /** Расстояние до ноды (км, haversine). null — нет координат (ноды или нас) */
+    fun distanceKm(nodeNum: UInt): Double? {
+        val from = effectivePosition() ?: return null
+        val node = synchronized(this) { nodes[nodeNum] } ?: return null
+        if (!node.hasValidPosition) return null // «null island» — координат нет
+        val lat = node.latitude!!
+        val lon = node.longitude!!
+        return GeoMath.distanceKm(lat1 = from.first, lon1 = from.second, lat2 = lat, lon2 = lon)
+    }
+
+    /** Расстояние и пеленг до ноды («12.4 км, ЮВ»). null — нет координат */
+    fun distanceText(nodeNum: UInt): String? {
+        val from = effectivePosition() ?: return null
+        val node = synchronized(this) { nodes[nodeNum] } ?: return null
+        if (!node.hasValidPosition) return null
+        val lat = node.latitude!!
+        val lon = node.longitude!!
+        val km = GeoMath.distanceKm(lat1 = from.first, lon1 = from.second, lat2 = lat, lon2 = lon)
+        val bearing = GeoMath.bearingDeg(lat1 = from.first, lon1 = from.second, lat2 = lat, lon2 = lon)
+        return "${GeoMath.distanceText(km)}, ${GeoMath.compassRussian(bearing)}"
+    }
+
+    /** Короткий текст расстояния для списка нод («12.4 km»). null — нет координат */
+    fun distanceShortText(nodeNum: UInt): String? =
+        distanceKm(nodeNum)?.let { GeoMath.distanceText(it) }
 
     private fun randomPacketID(): UInt {
         var id = Random.nextBits(32).toUInt()
@@ -1345,5 +1650,18 @@ class MeshSession(
         6 -> "MAX_RETRANSMIT"
         7 -> "NO_CHANNEL"
         else -> "Ошибка $code"
+    }
+
+    companion object {
+        /** Таймаут traceroute масштабируется размером сети (порт
+            tracerouteTimeoutSeconds macOS): база 30 с (малая сеть) +
+            0.25 с на ноду, максимум 90 с — 145 нод → 66 с, 250+ нод →
+            90 с вместо прежних 30 с (в большой сети многоhop-маршрут
+            ищется дольше: ретраи, длинный путь). */
+        fun tracerouteTimeoutMs(nodeCount: Int): Long =
+            (30_000L + nodeCount.toLong() * 250L).coerceIn(30_000L, 90_000L)
+
+        /** Максимум попыток построения маршрута (первая + повторы) */
+        const val TRACEROUTE_MAX_ATTEMPTS = 2
     }
 }

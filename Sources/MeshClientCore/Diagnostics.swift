@@ -2,8 +2,9 @@ import Foundation
 
 /// Файловая диагностика: пишет в Application Support/MeshClient/diagnostics.log.
 /// Надёжнее NSLog/unified log (который на этой системе сообщения приложения не показывает).
-enum Diagnostics {
-    static let url: URL = {
+/// Публичный `url` — для экрана «Диагностика» в UI (чтение/экспорт журнала).
+public enum Diagnostics {
+    public static let url: URL = {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
         let dir = base.appendingPathComponent("MeshClient", isDirectory: true)

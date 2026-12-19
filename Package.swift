@@ -39,6 +39,7 @@ let package = Package(
             name: "MeshCTests",
             dependencies: [
                 "MeshC",
+                "MeshClientCore", // GeoMath: расстояния/пеленги (юнит-тесты)
                 "MeshtasticProto",
                 .product(name: "SwiftProtobuf", package: "swift-protobuf"),
             ],

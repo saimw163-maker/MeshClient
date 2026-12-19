@@ -56,10 +56,39 @@ public struct MeshNode: Identifiable, Hashable {
         longName.isEmpty ? nodeIDString : longName
     }
 
+    /// Есть ли реальная геопозиция: координаты заданы и это не (0,0) —
+    /// «null island» = GPS без фикса / позиция не задана (единая проверка
+    /// для списка, карточки ноды, карты и расстояний; паритет с Android
+    /// и macOS MapView: «нулевая позиция = не задана»)
+    public var hasValidPosition: Bool {
+        guard let latitude, let longitude else { return false }
+        return !(latitude == 0 && longitude == 0)
+    }
+
     /// Нода «в эфире»: её nodeinfo со свежим lastHeard слышен за заданное окно
     public func isRecentlyHeard(window: TimeInterval = 3600, now: Date = Date()) -> Bool {
         guard let lastHeard else { return false }
         return lastHeard > now.addingTimeInterval(-window)
+    }
+
+    /// Нода «застарела»: не слышали дольше окна (по умолчанию час) или
+    /// lastHeard неизвестен — подсказка свежести цели для трассировки
+    public func isStaleHeard(window: TimeInterval = 3600, now: Date = Date()) -> Bool {
+        guard let lastHeard else { return true }
+        return lastHeard <= now.addingTimeInterval(-window)
+    }
+
+    /// Возраст lastHeard по-человечески («26 мин», «1 ч 20 мин», «2 д 3 ч»);
+    /// nil — lastHeard неизвестен
+    public func lastHeardAgeText(now: Date = Date()) -> String? {
+        guard let lastHeard else { return nil }
+        let seconds = max(0, Int(now.timeIntervalSince(lastHeard)))
+        switch seconds {
+        case ..<60: return "только что"
+        case ..<3600: return "\(seconds / 60) мин"
+        case ..<86400: return "\(seconds / 3600) ч \(seconds % 3600 / 60) мин"
+        default: return "\(seconds / 86400) д \(seconds % 86400 / 3600) ч"
+        }
     }
 
     /// Текст уровня батареи по правилам Meshtastic (101 = USB, 1001 = неизвестно)
@@ -175,7 +204,9 @@ public struct ChannelInfo: Hashable {
 /// Вручную заданная позиция своей ноды.
 /// Пока не сброшена (removeFixedPosition), имеет жёсткий приоритет:
 /// входящие nodeinfo/POSITION_APP не переопределяют её на карте.
-public struct ManualPosition: Hashable {
+/// Ручная (фиксированная) позиция своей ноды. Codable — персистится
+/// в ChatStore (координаты из настроек переживают перезапуск приложения)
+public struct ManualPosition: Hashable, Codable {
     public var latitude: Double
     public var longitude: Double
     public var altitude: Int32?

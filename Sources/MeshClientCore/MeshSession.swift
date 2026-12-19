@@ -39,6 +39,9 @@ public final class MeshSession: ObservableObject {
     /// Пользовательские настройки нод (персистятся + зеркалируются на рацию
     /// admin-операциями favorite/ignored/muted)
     @Published public private(set) var favoriteNodes: Set<UInt32> = []
+    /// Локальные заметки нод (номер → текст): метки «чья это нода» в сети
+    /// на сотни нод. Персистятся в ChatStore (как избранное/игнор)
+    @Published public private(set) var nodeNotes: [UInt32: String] = [:]
     @Published public private(set) var ignoredNodes: Set<UInt32> = []
     @Published public private(set) var mutedNodes: Set<UInt32> = []
     /// Tapback-реакции: ключ "<convKey>|<targetPacketID>" → список реакций
@@ -65,6 +68,8 @@ public final class MeshSession: ObservableObject {
     @Published public var bluetoothInfo: RadioBluetoothInfo?
     @Published public var loraInfo: RadioLoraInfo?
     @Published public var positionFixed: Bool?
+    /// Диагностика: модель железа своей ноды уже залогирована (однократно)
+    private var ownHwLogged = false
     // Полные proto-секции для copy-modify-send в настройках (не для UI)
     /// Счётчик принятых пакетов во время дампа конфигурации (для прогресса)
     @Published public var configPacketsReceived = 0
@@ -87,7 +92,16 @@ public final class MeshSession: ObservableObject {
     private var nodeDbRefreshTimeoutTask: Task<Void, Never>?
     /// Идущие traceroute-запросы: packetID → номер ноды
     private var pendingTraceroutes: [UInt32: UInt32] = [:]
-    /// Таймауты traceroute: нода → задача (30 с без ответа — нода офлайн)
+    /// Попытки отправки traceroute на ноду (авто-повтор при таймауте):
+    /// в загруженной mesh-сети однократная доставка ненадёжна — implicit
+    /// ACK рации останавливает её ретрансляции после первого ретранслированного
+    /// узла, а ответ цели ретранслируется лишь ограниченное число раз,
+    /// поэтому и запрос, и ответ могут теряться целиком
+    private var tracerouteAttempts: [UInt32: Int] = [:]
+    /// Максимум попыток построения маршрута (первая + повторы)
+    static let tracerouteMaxAttempts = 2
+    /// Таймауты traceroute: нода → задача (масштабированный таймаут без
+    /// ответа — нода офлайн, см. tracerouteTimeoutSeconds)
     private var tracerouteTimeoutTasks: [UInt32: Task<Void, Never>] = [:]
     /// packetID → номер узла собеседника (для обновления статуса доставки)
     private var pendingAcks: [UInt32: UInt32] = [:]
@@ -108,8 +122,14 @@ public final class MeshSession: ObservableObject {
         reactions = archive.reactions
         unreadCounts = archive.unread
         favoriteNodes = archive.nodePrefs.favorites
+        nodeNotes = archive.nodePrefs.notes
         ignoredNodes = archive.nodePrefs.ignored
         mutedNodes = archive.nodePrefs.muted
+        // Ручная позиция переживает перезапуск приложения: координаты из
+        // настроек остаются в силе (жёсткая фиксация и позиции для списка/
+        // карты/расстояний — без ожидания broadcast-пакетов рации);
+        // к своей ноде применяется при получении my_info (см. applyEvent)
+        manualPosition = archive.manualPosition
 
         // Выделение в sidebar отдельно от правой панели:
         // .node → подсветить ноду; .map → сохранить подсветку ноды;
@@ -211,6 +231,11 @@ public final class MeshSession: ObservableObject {
         }
         let channel = sendChannelFor(nodeNum: nodeNum)
         let packetID = UInt32.random(in: 1...UInt32.max)
+        // Сообщение себе (личный чат своей ноды — карточка «своей» ноды из
+        // списка): рация не подтверждает такой пакет эхом (входящий дубль
+        // from==myNodeNum отбрасывается), поэтому want_ack=false и статус
+        // сразу «доставлено» — как у broadcast, иначе «⏳» висел бы навсегда
+        let isSelf = myNodeNum != 0 && nodeNum == myNodeNum
         Diagnostics.log("sendText(to=\(nodeNum), канал \(channel), \(trimmed.count) chars, reply=\(replyToID.map(String.init) ?? "nil")) [MeshC]")
 
         // Кодирование через MeshC (C-ядро + asm varint)
@@ -223,7 +248,7 @@ public final class MeshSession: ObservableObject {
             msg.channel = channel
             msg.text = bytes.baseAddress
             msg.text_len = bytes.count
-            msg.want_ack = true
+            msg.want_ack = !isSelf
             msg.hop_limit = 3
             msg.reply_id = replyToID ?? 0
             msg.has_reply_id = replyToID != nil
@@ -236,13 +261,13 @@ public final class MeshSession: ObservableObject {
             return
         }
         ble.send(Data(buf.prefix(n)))
-        pendingAcks[packetID] = nodeNum
+        if !isSelf { pendingAcks[packetID] = nodeNum }
         appendMessage(ChatMessage(packetID: packetID,
                                   fromNode: myNodeNum,
                                   text: trimmed,
                                   date: Date(),
                                   isIncoming: false,
-                                  status: .sending,
+                                  status: isSelf ? .delivered : .sending,
                                   channelIndex: Int32(channel),
                                   replyID: replyToID),
                       to: nodeNum)
@@ -262,6 +287,57 @@ public final class MeshSession: ObservableObject {
             return UInt32(max(0, any.index))
         }
         return sendChannelIndex
+    }
+
+    // MARK: Заметки и расстояния нод
+
+    /// Установить локальную заметку ноды (пустой текст удаляет заметку);
+    /// персистится в ChatStore
+    public func setNodeNote(_ note: String, for nodeNum: UInt32) {
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            nodeNotes.removeValue(forKey: nodeNum)
+        } else {
+            nodeNotes[nodeNum] = trimmed
+        }
+        persist()
+        Diagnostics.log("node note !\(String(format: "%08x", nodeNum)): «\(trimmed)»")
+    }
+
+    /// Наша эффективная позиция (ручная позиция имеет приоритет — та же
+    /// семантика, что у карты). Используется для расчёта расстояний
+    public var effectivePosition: (lat: Double, lon: Double)? {
+        if let mp = manualPosition { return (mp.latitude, mp.longitude) }
+        if let my = nodes[myNodeNum], let lat = my.latitude, let lon = my.longitude {
+            return (lat, lon)
+        }
+        return nil
+    }
+
+    /// Расстояние до ноды (км, haversine). nil — нет координат (ноды или нас)
+    public func distanceKm(to nodeNum: UInt32) -> Double? {
+        guard let from = effectivePosition,
+              let node = nodes[nodeNum],
+              node.hasValidPosition,
+              let lat = node.latitude, let lon = node.longitude else { return nil }
+        return GeoMath.distanceKm(lat1: from.lat, lon1: from.lon, lat2: lat, lon2: lon)
+    }
+
+    /// Расстояние и пеленг до ноды («12.4 км, ЮВ»). nil — нет координат
+    public func distanceText(to nodeNum: UInt32) -> String? {
+        guard let from = effectivePosition,
+              let node = nodes[nodeNum],
+              node.hasValidPosition,
+              let lat = node.latitude, let lon = node.longitude else { return nil }
+        let km = GeoMath.distanceKm(lat1: from.lat, lon1: from.lon, lat2: lat, lon2: lon)
+        let bearing = GeoMath.bearingDeg(lat1: from.lat, lon1: from.lon, lat2: lat, lon2: lon)
+        return "\(GeoMath.distanceText(km)), \(GeoMath.compassRussian(bearing))"
+    }
+
+    /// Короткий текст расстояния для списка нод («12.4 km»). nil — нет координат
+    public func distanceShortText(to nodeNum: UInt32) -> String? {
+        guard let km = distanceKm(to: nodeNum) else { return nil }
+        return GeoMath.distanceText(km)
     }
 
     // MARK: Channel editing (local admin via ADMIN_APP)
@@ -494,6 +570,9 @@ public final class MeshSession: ObservableObject {
         // Жёсткая фиксация: пока пользователь не сбросит позицию,
         // входящие broadcast-координаты своей ноды её не переопределяют
         manualPosition = ManualPosition(latitude: latitude, longitude: longitude, altitude: altitude)
+        // Персистим: координаты из настроек переживают перезапуск
+        // приложения (иначе фиксация терялась после рестарта)
+        persist()
 
         // Оптимистично обновляем свою ноду — карта отреагирует сразу
         if myNodeNum != 0, var myNode = nodes[myNodeNum] {
@@ -514,6 +593,7 @@ public final class MeshSession: ObservableObject {
         // Снимаем жёсткую локальную фиксацию — снова принимаем broadcast-позиции
         if manualPosition != nil {
             manualPosition = nil
+            persist() // сброшенная позиция не восстанавливается при рестарте
             Diagnostics.log("position: manual lock released")
         }
         guard state == .connected, myNodeNum != 0 else {
@@ -731,6 +811,7 @@ public final class MeshSession: ObservableObject {
             bluetoothInfo = nil
             loraInfo = nil
             positionFixed = nil
+            ownHwLogged = false
             requestConfig()
             statusText = "Подключено. Запрашиваю базу узлов…"
             startConfigRetry()
@@ -830,6 +911,15 @@ public final class MeshSession: ObservableObject {
             return meshc_dec_from_radio(base, data.count, &evt)
         }
         if ok {
+            // Диагностика: сырой hex Routing-кадров для идущих traceroute-
+            // запросов — кто шлёт ACK/NAK и что внутри пакета (скрытые
+            // поля: hop_limit, channel, priority…)
+            if evt.type == MESHC_EVT_MESH_PACKET,
+               evt.pkt_portnum == UInt32(MESHC_PORT_ROUTING),
+               pendingTraceroutes[evt.pkt_request_id] != nil {
+                let hex = data.map { String(format: "%02x", $0) }.joined(separator: " ")
+                Diagnostics.log("MeshC: traceroute routing frame (\(data.count) bytes, from=!\(String(format: "%08x", evt.pkt_from)), to=!\(String(format: "%08x", evt.pkt_to))): \(hex)")
+            }
             if !configReady {
                 configPacketsReceived += 1
                 statusText = "Загружаю базу узлов… (\(configPacketsReceived) пакетов)"
@@ -884,6 +974,16 @@ public final class MeshSession: ObservableObject {
                 nodes[myNodeNum] = MeshNode(num: myNodeNum, longName: "", shortName: "",
                                             userID: String(format: "!%08x", myNodeNum), lastHeard: nil)
             }
+            // Ручная позиция (настройки → «Координаты») применяется к своей
+            // ноде при каждом подключении: если у рации нет GPS-фикса,
+            // координаты берутся только отсюда — список нод, карта,
+            // расстояния и карточка работают сразу после переподключения
+            if let mp = manualPosition, var myNode = nodes[myNodeNum] {
+                myNode.latitude = mp.latitude
+                myNode.longitude = mp.longitude
+                if let alt = mp.altitude { myNode.altitude = alt }
+                nodes[myNodeNum] = myNode
+            }
 
         case MESHC_EVT_NODE_INFO:
             var node = nodes[evt.node_num] ?? MeshNode(num: evt.node_num, longName: "", shortName: "",
@@ -902,11 +1002,22 @@ public final class MeshSession: ObservableObject {
             // Жёсткая блокировка ручной позиции своей ноды
             let ownLocked = (evt.node_num == myNodeNum && manualPosition != nil)
             if evt.has_latitude, evt.has_longitude, !ownLocked {
-                node.latitude = Double(evt.latitude_i) / 1e7
-                node.longitude = Double(evt.longitude_i) / 1e7
+                let newLat = Double(evt.latitude_i) / 1e7
+                let newLon = Double(evt.longitude_i) / 1e7
+                node.latitude = newLat
+                node.longitude = newLon
                 if evt.node_num == myNodeNum {
                     Diagnostics.log(String(format: "nodeinfo: own node position → %.6f, %.6f [MeshC]",
-                                           node.latitude ?? 0, node.longitude ?? 0))
+                                           newLat, newLon))
+                } else if let old = nodes[evt.node_num],
+                          old.latitude == newLat, old.longitude == newLon {
+                    // координаты не изменились — не засоряем лог
+                } else {
+                    // Диагностика: обновление координат удалённой ноды —
+                    // проверка связки «нода A вещает → рация B слышит →
+                    // клиент B показывает» (например, 4hbb → hbb → macOS)
+                    Diagnostics.log(String(format: "nodeinfo: %@ (!%08x) position → %.6f, %.6f [MeshC]",
+                                           node.displayName, evt.node_num, newLat, newLon))
                 }
             } else if ownLocked, evt.has_latitude, evt.has_longitude {
                 Diagnostics.log("nodeinfo: own node position IGNORED (manual lock)")
@@ -925,6 +1036,11 @@ public final class MeshSession: ObservableObject {
                 if evt.has_uptime_seconds { node.uptimeSeconds = evt.uptime_seconds }
             }
             if evt.hw_model >= 0 { node.hwModelText = HardwareModelLabels.label(evt.hw_model) }
+            // Диагностика: железо своей ноды (есть ли GPS-модуль) — однократно
+            if evt.node_num == myNodeNum, !ownHwLogged, let hw = node.hwModelText {
+                ownHwLogged = true
+                Diagnostics.log("MeshSession: own node hw=\(hw) [MeshC]")
+            }
             if evt.role >= 0 { node.roleText = Self.roleLabel(evt.role) }
             nodes[evt.node_num] = node
             nodeInfoCount += 1
@@ -995,6 +1111,10 @@ public final class MeshSession: ObservableObject {
             }
             if evt.position_fixed >= 0 {
                 positionFixed = (evt.position_fixed != 0)
+                // Диагностика: включён ли fixed_position у рации (почему не
+                // вещает позицию: нет GPS-источника и/или fixed_position
+                // выключен)
+                Diagnostics.log("MeshSession: config position, fixed=\(evt.position_fixed != 0) [MeshC]")
             }
 
         case MESHC_EVT_METADATA:
@@ -1112,6 +1232,9 @@ public final class MeshSession: ObservableObject {
                     pendingTraceroutes.removeValue(forKey: requestID)
                     tracerouteTimeoutTasks[trNode]?.cancel()
                     tracerouteTimeoutTasks[trNode] = nil
+                    // NAK детерминирован (rate limit/no route/…) — авто-повтор
+                    // бессмысленен
+                    tracerouteAttempts.removeValue(forKey: trNode)
                     let text = routingErrorText(errorReason)
                     if var nodeObj = nodes[trNode] {
                         nodeObj.tracerouteError = text
@@ -1119,11 +1242,17 @@ public final class MeshSession: ObservableObject {
                         nodes[trNode] = nodeObj
                     }
                     statusText = "Маршрут не построен: \(text)"
-                    Diagnostics.log("traceroute NAK для пакета \(requestID): \(text) [MeshC]")
+                    Diagnostics.log("traceroute NAK для пакета \(requestID) от \(String(format: "!%08x", evt.pkt_from)): \(text) [MeshC]")
+                    // NAK — детерминированный отказ: уведомляем (могли
+                    // переключиться из окна приложения)
+                    let nodeName = nodes[trNode]?.displayName ?? String(format: "!%08x", trNode)
+                    Notifier.shared.notifyTraceroute(nodeName: nodeName,
+                                                     body: "Маршрут не построен: \(text)",
+                                                     nodeNum: trNode)
                 } else {
                     // ACK — запрос доставлен, но RouteDiscovery ещё не пришёл:
                     // pending и таймаут НЕ снимаем (маршрут может прийти позже)
-                    Diagnostics.log("MeshSession: traceroute ACK для пакета \(requestID) (\(String(format: "!%08x", trNode))), ждём RouteDiscovery [MeshC]")
+                    Diagnostics.log("MeshSession: traceroute ACK для пакета \(requestID) (цель \(String(format: "!%08x", trNode)), от \(String(format: "!%08x", evt.pkt_from))), ждём RouteDiscovery [MeshC]")
                 }
                 return
             }
@@ -1222,14 +1351,49 @@ public final class MeshSession: ObservableObject {
                                String(format: "!%08x", nodeNum), evt.tel_kind))
     }
 
+    /// Таймаут traceroute масштабируется размером сети: база 30 с (малая
+    /// сеть) + 0.25 с на ноду, максимум 90 с — 145 нод → 66 с, 250+ нод →
+    /// 90 с вместо прежних 30 с (в большой сети многоhop-маршрут ищется
+    /// дольше: ретраи, длинный путь).
+    public static func tracerouteTimeoutSeconds(nodeCount: Int) -> Int {
+        min(90, max(30, Int((30.0 + Double(nodeCount) * 0.25).rounded())))
+    }
+
+    /// Текущий таймаут traceroute для нашей базы узлов (секунды)
+    public var tracerouteTimeoutSeconds: Int {
+        Self.tracerouteTimeoutSeconds(nodeCount: nodes.count)
+    }
+
+    /// Подсказка свежести цели трассировки: nil — нода в эфире (или не
+    /// известна), иначе текст вида «нода не слышала 1 ч 20 мин — маршрут
+    /// может не построиться». Показывается в панели ноды до и во время
+    /// запроса; в статус-строке — короткая форма.
+    public func tracerouteStaleWarning(for nodeNum: UInt32, now: Date = Date()) -> String? {
+        guard let node = nodes[nodeNum], node.isStaleHeard(now: now) else { return nil }
+        guard let age = node.lastHeardAgeText(now: now) else {
+            return "нода никогда не слышала — маршрут может не построиться"
+        }
+        return "нода не слышала \(age) — маршрут может не построиться"
+    }
+
     /// Запрос маршрута до ноды через mesh (TRACEROUTE_APP): рация/нода
     /// ответит пакетом RouteDiscovery — маршрут сохранится в ноде и
-    /// покажется в панели информации.
+    /// покажется в панели информации. Таймаут ожидания масштабируется
+    /// размером сети (см. tracerouteTimeoutSeconds): в большой сети
+    /// многоhop-ответ с ретраями идёт дольше. Если цель давно не слышна —
+    /// предупреждаем до/во время запроса (см. tracerouteStaleWarning).
+    /// При таймауте — авто-повтор (до tracerouteMaxAttempts попыток).
     public func sendTraceroute(to nodeNum: UInt32) {
         guard state == .connected else {
             lastError = "Traceroute: нет подключения к рации"
             return
         }
+        tracerouteAttempts[nodeNum] = 1
+        dispatchTraceroute(nodeNum, attempt: 1)
+    }
+
+    /// Одна отправка traceroute-запроса (в т.ч. авто-повтор по таймауту)
+    private func dispatchTraceroute(_ nodeNum: UInt32, attempt: Int) {
         let channel = sendChannelFor(nodeNum: nodeNum)
         let packetID = UInt32.random(in: 1...UInt32.max)
         var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
@@ -1243,33 +1407,72 @@ public final class MeshSession: ObservableObject {
         }
         ble.send(Data(buf.prefix(n)))
         pendingTraceroutes[packetID] = nodeNum
+        // Таймаут масштабируется размером сети (см. tracerouteTimeoutSeconds):
+        // в сети на 145–250 нод многоhop-ответ с ретраями идёт дольше 30 с
+        let waitSeconds = Self.tracerouteTimeoutSeconds(nodeCount: nodes.count)
+        // Диагностика: контекст запроса — выбранный канал и свежесть цели
+        // (канал ноды из NodeInfo может устареть: если рация/цель не
+        // совпадают по каналу/PSK, ответ не придёт вообще — прошивка
+        // намеренно не шлёт NAK на нерасшифрованный пакет)
+        let tgt = nodes[nodeNum]
+        let heardAgo = tgt?.lastHeard.map { "\(Int(Date().timeIntervalSince($0) / 60)) мин" } ?? "?"
+        Diagnostics.log("MeshSession: traceroute context: цель !\(String(format: "%08x", nodeNum)), канал запроса=\(channel), канал ноды=\(tgt.map { String($0.channel) } ?? "?"), хопов=\(tgt?.hopsAway.map { String($0) } ?? "?"), lastHeard=\(heardAgo), wait=\(waitSeconds)s")
         if var nodeObj = nodes[nodeNum] {
             nodeObj.tracerouteError = nil
             nodeObj.traceroutePending = true
             nodes[nodeNum] = nodeObj
         }
-        // Таймаут: ответ ноды может идти десятки секунд (mesh-маршрутизация);
-        // через 30 с без ответа считаем ноду офлайн и показываем причину
         tracerouteTimeoutTasks[nodeNum]?.cancel()
         tracerouteTimeoutTasks[nodeNum] = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(waitSeconds) * 1_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.tracerouteTimeoutTasks[nodeNum] = nil
                 guard self.pendingTraceroutes.contains(where: { $0.value == nodeNum }) else { return }
                 self.pendingTraceroutes = self.pendingTraceroutes.filter { $0.value != nodeNum }
+                // Авто-повтор: в загруженной mesh-сети запрос/ответ могли
+                // потеряться (ретрансляции рации остановились после первого
+                // ретранслированного узла) — отправляем ещё раз
+                if attempt < Self.tracerouteMaxAttempts {
+                    self.tracerouteAttempts[nodeNum] = attempt + 1
+                    Diagnostics.log(String(format: "MeshSession: traceroute timeout %@ за %d с — авто-повтор %d/%d [MeshC]",
+                                           String(format: "!%08x", nodeNum), waitSeconds,
+                                           attempt + 1, Self.tracerouteMaxAttempts))
+                    self.dispatchTraceroute(nodeNum, attempt: attempt + 1)
+                    self.statusText = "Повторяю запрос маршрута… (попытка \(attempt + 1)/\(Self.tracerouteMaxAttempts))"
+                    return
+                }
+                // Финальная неудача (все попытки исчерпаны)
+                let errText: String
+                if let age = self.nodes[nodeNum]?.lastHeardAgeText() {
+                    errText = "Ответ не получен за \(waitSeconds) с — нода не слышала \(age), возможно, офлайн"
+                } else {
+                    errText = "Ответ не получен за \(waitSeconds) с — нода, похоже, офлайн"
+                }
                 if var nodeObj = self.nodes[nodeNum] {
-                    nodeObj.tracerouteError = "Ответ не получен — нода, похоже, офлайн"
+                    nodeObj.tracerouteError = errText
                     nodeObj.traceroutePending = false
                     self.nodes[nodeNum] = nodeObj
                 }
                 self.statusText = "Маршрут не получен — нода, похоже, офлайн"
-                Diagnostics.log(String(format: "MeshSession: traceroute timeout %@ [MeshC]",
-                                       String(format: "!%08x", nodeNum)))
+                let nodeName = self.nodes[nodeNum]?.displayName ?? String(format: "!%08x", nodeNum)
+                Notifier.shared.notifyTraceroute(nodeName: nodeName, body: errText, nodeNum: nodeNum)
+                Diagnostics.log(String(format: "MeshSession: traceroute timeout %@ за %d с [MeshC]",
+                                       String(format: "!%08x", nodeNum), waitSeconds))
             }
         }
-        statusText = "Запрашиваю маршрут до \(String(format: "!%08x", nodeNum))…"
+        // Подсказка свежести цели: если ноду давно не слышали, предупреждаем
+        // до/во время запроса — маршрут может не построиться (полный текст —
+        // в панели ноды; в статус-строке короткая форма, она однострочная)
+        if let staleWarning = tracerouteStaleWarning(for: nodeNum) {
+            let age = nodes[nodeNum]?.lastHeardAgeText()
+            statusText = age.map { "Запрашиваю маршрут… ⚠ не слышала \($0)" }
+                ?? "Запрашиваю маршрут… ⚠ нода не слышала"
+            Diagnostics.log("MeshSession: traceroute warning: \(staleWarning) [MeshC]")
+        } else {
+            statusText = "Запрашиваю маршрут до \(String(format: "!%08x", nodeNum))… (ожидание до \(waitSeconds) с)"
+        }
         Diagnostics.log(String(format: "MeshSession: traceroute-запрос до %@ [MeshC]",
                                String(format: "!%08x", nodeNum)))
     }
@@ -1295,9 +1498,26 @@ public final class MeshSession: ObservableObject {
         pendingTraceroutes = pendingTraceroutes.filter { $0.value != nodeNum }
         tracerouteTimeoutTasks[nodeNum]?.cancel()
         tracerouteTimeoutTasks[nodeNum] = nil
+        tracerouteAttempts.removeValue(forKey: nodeNum)
         let hops = evt.route_count
-        Diagnostics.log(String(format: "traceroute: %@ — маршрут из %u хопов [MeshC]",
-                               String(format: "!%08x", nodeNum), hops))
+        // request_id ответа = id нашего запроса (прошивка: setReplyTo) —
+        // виден в логе для корреляции запрос↔ответ
+        Diagnostics.log(String(format: "traceroute: %@ — маршрут из %u хопов (request_id=%u) [MeshC]",
+                               String(format: "!%08x", nodeNum), hops, evt.pkt_request_id))
+        // Уведомление о завершении: с авто-повтором запрос может идти
+        // минуты — пользователь мог переключиться из окна приложения
+        let nodeName = nodes[nodeNum]?.displayName ?? String(format: "!%08x", nodeNum)
+        Notifier.shared.notifyTraceroute(nodeName: nodeName,
+                                         body: "Маршрут построен — \(Self.hopsText(Int(hops)))",
+                                         nodeNum: nodeNum)
+    }
+
+    /// «1 хоп», «2 хопа», «5 хопов» (русское склонение)
+    static func hopsText(_ n: Int) -> String {
+        let mod10 = n % 10, mod100 = n % 100
+        if mod10 == 1 && mod100 != 11 { return "\(n) хоп" }
+        if mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14) { return "\(n) хопа" }
+        return "\(n) хопов"
     }
 
     /// C-массив RouteDiscovery.route (кортеж в Swift) → первые count элементов
@@ -1391,7 +1611,9 @@ public final class MeshSession: ObservableObject {
     private func persist() {
         store.save(direct: conversations, channels: channelMessages, reactions: reactions,
                    unread: unreadCounts,
-                   prefs: NodePrefs(favorites: favoriteNodes, ignored: ignoredNodes, muted: mutedNodes))
+                   prefs: NodePrefs(favorites: favoriteNodes, ignored: ignoredNodes, muted: mutedNodes,
+                                    notes: nodeNotes),
+                   manualPosition: manualPosition)
     }
 
     // MARK: Непрочитанные

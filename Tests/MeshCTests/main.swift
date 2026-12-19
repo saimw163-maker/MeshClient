@@ -3,6 +3,7 @@
 
 import Foundation
 import MeshC
+import MeshClientCore
 import MeshtasticProto
 import SwiftProtobuf
 
@@ -800,7 +801,10 @@ func testTracerouteCrossValidation() throws {
     }
     expectEqual(data.portnum, PortNum.tracerouteApp, "traceroute: portnum")
     check(data.wantResponse, "traceroute: want_response")
-    check(!pkt.wantAck, "traceroute: no want_ack")
+    // want_ack обязателен: прошивка копирует его в ответ RouteDiscovery
+    // (MeshModule::setReplyTo) — без него ответ однократный и теряется
+    // в загруженной сети (ретрансляции не работают)
+    check(pkt.wantAck, "traceroute: want_ack (надёжная доставка ответа)")
 
     // Ответ: SwiftProtobuf RouteDiscovery → разбор MeshC
     var rd = RouteDiscovery()
@@ -1148,6 +1152,91 @@ func testAdminEncodersCrossValidation() throws {
     check(flag, "remove_fixed_position = true")
 }
 
+// ---- GeoMath: расстояния/пеленги (фича «расстояние и пеленг до ноды») ----
+
+func testGeoMath() {
+    // 1° широты ≈ 111.2 км (меридиан ≈ 40026 км / 360)
+    let dLat = GeoMath.distanceKm(lat1: 0, lon1: 0, lat2: 1, lon2: 0)
+    check(abs(dLat - 111.19) < 0.5, "GeoMath: 1° широты ≈ 111 км (получено \(dLat))")
+    // Москва → Санкт-Петербург: большая дуга ≈ 630–640 км
+    let dMsKb = GeoMath.distanceKm(lat1: 55.75, lon1: 37.62, lat2: 59.94, lon2: 30.31)
+    check(dMsKb > 600 && dMsKb < 660, "GeoMath: Москва–СПб ≈ 630 км (получено \(dMsKb))")
+    // Расстояние симметрично
+    let dRev = GeoMath.distanceKm(lat1: 59.94, lon1: 30.31, lat2: 55.75, lon2: 37.62)
+    check(abs(dRev - dMsKb) < 1e-6, "GeoMath: расстояние симметрично")
+    // Пеленг: север = 0°, восток = 90°, юг = 180°
+    check(abs(GeoMath.bearingDeg(lat1: 0, lon1: 0, lat2: 1, lon2: 0)) < 0.01,
+          "GeoMath: пеленг на север = 0")
+    let east = GeoMath.bearingDeg(lat1: 0, lon1: 0, lat2: 0, lon2: 1)
+    check(abs(east - 90) < 0.01, "GeoMath: пеленг на восток = 90 (получено \(east))")
+    let south = GeoMath.bearingDeg(lat1: 1, lon1: 0, lat2: 0, lon2: 0)
+    check(abs(south - 180) < 0.01, "GeoMath: пеленг на юг = 180 (получено \(south))")
+    // 8-пунктовая роза ветров
+    check(GeoMath.compassRussian(0) == "С", "GeoMath: роза 0° = С")
+    check(GeoMath.compassRussian(45) == "СВ", "GeoMath: роза 45° = СВ")
+    check(GeoMath.compassRussian(90) == "В", "GeoMath: роза 90° = В")
+    check(GeoMath.compassRussian(180) == "Ю", "GeoMath: роза 180° = Ю")
+    check(GeoMath.compassRussian(225) == "ЮЗ", "GeoMath: роза 225° = ЮЗ")
+    check(GeoMath.compassRussian(350) == "С", "GeoMath: роза 350° = С")
+    // Текст расстояния
+    check(GeoMath.distanceText(0.85) == "850 m", "GeoMath: текст «850 m»")
+    check(GeoMath.distanceText(12.44) == "12.4 km", "GeoMath: текст «12.4 km»")
+    check(GeoMath.distanceText(1.0) == "1.0 km", "GeoMath: текст «1.0 km» (≥1 км — один знак)")
+}
+
+// ---- Ручная позиция: валидность координат и персист в ChatStore ----
+// (фича «координаты из настроек переживают перезапуск; своя нода с
+// валидной позицией видна в списке и даёт переход на карту»)
+
+func testNodeHasValidPosition() {
+    var node = MeshNode(num: 1, longName: "", shortName: "", userID: "", lastHeard: nil)
+    check(!node.hasValidPosition, "hasValidPosition: координат нет — false")
+    node.latitude = 0
+    node.longitude = 0
+    check(!node.hasValidPosition, "hasValidPosition: (0,0) = GPS без фикса — false")
+    node.latitude = 55.7558
+    node.longitude = 37.6173
+    check(node.hasValidPosition, "hasValidPosition: реальные координаты — true")
+    node.latitude = nil
+    check(!node.hasValidPosition, "hasValidPosition: широта nil — false")
+}
+
+func testManualPositionCodableRoundTrip() throws {
+    let mp = ManualPosition(latitude: -12.34, longitude: 56.78, altitude: nil)
+    let data = try JSONEncoder().encode(mp)
+    let back = try JSONDecoder().decode(ManualPosition.self, from: data)
+    check(back == mp, "ManualPosition: Codable round-trip (altitude nil)")
+    let mp2 = ManualPosition(latitude: 1.0, longitude: 2.0, altitude: 300)
+    let back2 = try JSONDecoder().decode(ManualPosition.self, from: try JSONEncoder().encode(mp2))
+    check(back2 == mp2, "ManualPosition: Codable round-trip (altitude 300)")
+}
+
+func testChatStoreManualPositionPersistence() throws {
+    // Временный файл (не трогаем Application Support реального приложения)
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("MeshClientTests-\(UUID().uuidString)", isDirectory: true)
+    let store = ChatStore(fileURL: dir.appendingPathComponent("chats.json"))
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Позиция не задавалась — nil
+    check(store.load().manualPosition == nil, "ChatStore: позиция не задана — nil")
+
+    // «Задать координаты» → переживают «перезапуск» (новая загрузка из файла)
+    let mp = ManualPosition(latitude: 55.7558, longitude: 37.6173, altitude: 200)
+    store.save(direct: [:], channels: [:], reactions: [:], unread: [:],
+               prefs: NodePrefs(), manualPosition: mp)
+    let loaded = store.load()
+    check(loaded.manualPosition != nil, "ChatStore: позиция восстановлена")
+    expectEqual(loaded.manualPosition?.latitude, mp.latitude, "ChatStore: широта")
+    expectEqual(loaded.manualPosition?.longitude, mp.longitude, "ChatStore: долгота")
+    expectEqual(loaded.manualPosition?.altitude, mp.altitude, "ChatStore: высота")
+
+    // «Сбросить» → после перезапуска позиции нет
+    store.save(direct: [:], channels: [:], reactions: [:], unread: [:],
+               prefs: NodePrefs(), manualPosition: nil)
+    check(store.load().manualPosition == nil, "ChatStore: сброшенная позиция — nil")
+}
+
 // ---- main ----
 
 print("MeshCTests: прогон C-ядра протокола")
@@ -1173,6 +1262,10 @@ runTest("codec: tapback reaction round-trip") { try testReactionCodecRoundTrip()
 runTest("codec: admin encoders ↔ SwiftProtobuf (этап 2)") { try testAdminEncodersCrossValidation() }
 runTest("decode: captured failing packets (regression)") { try testDecodeCapturedFailingPackets() }
 runTest("decode: unknown LEN fields (pio_env, public_key)") { try testDecodeUnknownLenFields() }
+runTest("GeoMath: расстояния/пеленги/роза ветров") { testGeoMath() }
+runTest("MeshNode.hasValidPosition: (0,0)/nil/реальные координаты") { testNodeHasValidPosition() }
+runTest("ManualPosition: Codable round-trip") { try testManualPositionCodableRoundTrip() }
+runTest("ChatStore: персист ручной позиции (рестартоустойчивость)") { try testChatStoreManualPositionPersistence() }
 
 print("")
 print("Проверок выполнено: \(checksRun)")
