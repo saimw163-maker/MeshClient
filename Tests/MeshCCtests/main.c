@@ -443,17 +443,20 @@ static void test_telemetry_decode(void) {
     char json[1024];
     size_t n;
 
-    /* DeviceMetrics{battery=87, voltage=4.05, channel_util=0.123,
-       air_util=0.032, uptime=9370} + Telemetry.time */
+    /* DeviceMetrics{battery=87, voltage=4.05, channel_util=6.158,
+       air_util=1.319, uptime=9370} + Telemetry.time.
+       Масштаб: прошивка 2.7.x шлёт channel_utilization/air_util_tx В
+       ПРОЦЕНТАХ 0–100 (не долях 0–1) — сверено с живым узлом и
+       официальным клиентом (6.158 → «6.2%») */
     meshc_writer_init(&mw, body, sizeof(body));
     meshc_writer_put_tag(&mw, 1, MESHC_WIRE_VARINT);
     meshc_writer_put_varint(&mw, 87);
     meshc_writer_put_tag(&mw, 2, MESHC_WIRE_FIXED32);
     meshc_writer_put_fixed32(&mw, tel_f32bits(4.05f));
     meshc_writer_put_tag(&mw, 3, MESHC_WIRE_FIXED32);
-    meshc_writer_put_fixed32(&mw, tel_f32bits(0.123f));
+    meshc_writer_put_fixed32(&mw, tel_f32bits(6.158f));
     meshc_writer_put_tag(&mw, 4, MESHC_WIRE_FIXED32);
-    meshc_writer_put_fixed32(&mw, tel_f32bits(0.032f));
+    meshc_writer_put_fixed32(&mw, tel_f32bits(1.319f));
     meshc_writer_put_tag(&mw, 5, MESHC_WIRE_VARINT);
     meshc_writer_put_varint(&mw, 9370);
 
@@ -469,8 +472,8 @@ static void test_telemetry_decode(void) {
     CHECK(evt.has_device_metrics, "telemetry device: has_device_metrics");
     EXPECT_U64(evt.battery_level, 87, "telemetry device: battery");
     CHECK_F(evt.voltage, 4.04f, 4.06f, "telemetry device: voltage");
-    CHECK_F(evt.channel_utilization, 0.122f, 0.124f, "telemetry device: channel_utilization");
-    CHECK_F(evt.air_util_tx, 0.031f, 0.033f, "telemetry device: air_util_tx");
+    CHECK_F(evt.channel_utilization, 6.15f, 6.16f, "telemetry device: channel_utilization");
+    CHECK_F(evt.air_util_tx, 1.31f, 1.32f, "telemetry device: air_util_tx");
     CHECK(evt.has_uptime_seconds && evt.uptime_seconds == 9370,
           "telemetry device: uptime");
 
@@ -790,6 +793,188 @@ static void test_traceroute_decode(void) {
     EXPECT_U64(evt3.route_count, 0, "traceroute empty: route_count");
 }
 
+/* ------------------------------------------------------------------ */
+/* Геопозиция (POSITION_APP): кодирование сообщения + структурный разбор */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    bool to_ok, channel_ok, id_ok, hop_ok, want_ack, decoded_ok;
+    uint32_t to, channel, id, hop;
+    bool portnum_ok, payload_ok;
+    uint32_t portnum;
+    bool lat_ok, lon_ok, alt_ok, time_ok;
+    int32_t lat, lon, alt;
+    uint32_t time;
+} PositionParse;
+
+/* Структурный разбор ToRadio{packet} → MeshPacket → Data → Position
+   (номера полей — mesh.proto: MeshPacket{to=2,channel=3,decoded=4,id=6,
+   hop_limit=9,want_ack=10}, Data{portnum=1,payload=2},
+   Position{latitude_i=1,longitude_i=2,altitude=3,time=4}) */
+static PositionParse parse_position_to_radio(const uint8_t *buf, size_t n) {
+    PositionParse p;
+    memset(&p, 0, sizeof(p));
+
+    MeshcReader r;
+    meshc_reader_init(&r, buf, n);
+    uint32_t field, wire;
+    if (!meshc_reader_read_tag(&r, &field, &wire) || r.error ||
+        field != 1 || wire != MESHC_WIRE_LEN) {
+        return p;
+    }
+    size_t plen;
+    const uint8_t *pkt = meshc_reader_read_bytes(&r, &plen);
+    if (!pkt) return p;
+
+    MeshcReader pr;
+    meshc_reader_init(&pr, pkt, plen);
+    const uint8_t *data = NULL;
+    size_t data_len = 0;
+    while (meshc_reader_has_more(&pr)) {
+        uint32_t f, w;
+        if (!meshc_reader_read_tag(&pr, &f, &w)) break;
+        switch (f) {
+        case 2:
+            if (w == MESHC_WIRE_FIXED32) { p.to = meshc_reader_read_fixed32(&pr); p.to_ok = true; }
+            else return p;
+            break;
+        case 3:
+            p.channel = (uint32_t)meshc_reader_read_varint(&pr); p.channel_ok = true;
+            break;
+        case 4: {
+            size_t dl;
+            const uint8_t *d = meshc_reader_read_bytes(&pr, &dl);
+            data = d; data_len = dl; p.decoded_ok = (d != NULL);
+            if (!d) return p;
+            break;
+        }
+        case 6:
+            if (w == MESHC_WIRE_FIXED32) { p.id = meshc_reader_read_fixed32(&pr); p.id_ok = true; }
+            else return p;
+            break;
+        case 9:
+            p.hop = (uint32_t)meshc_reader_read_varint(&pr); p.hop_ok = true;
+            break;
+        case 10:
+            meshc_reader_read_varint(&pr); p.want_ack = true;
+            break;
+        default:
+            if (!meshc_reader_skip_field(&pr, w)) return p;
+            break;
+        }
+        if (pr.error) return p;
+    }
+    if (!data) return p;
+
+    MeshcReader dr;
+    meshc_reader_init(&dr, data, data_len);
+    const uint8_t *pos = NULL;
+    size_t pos_len = 0;
+    while (meshc_reader_has_more(&dr)) {
+        uint32_t f, w;
+        if (!meshc_reader_read_tag(&dr, &f, &w)) break;
+        if (f == 1 && w == MESHC_WIRE_VARINT) {
+            p.portnum = (uint32_t)meshc_reader_read_varint(&dr);
+            p.portnum_ok = true;
+        } else if (f == 2 && w == MESHC_WIRE_LEN) {
+            pos = meshc_reader_read_bytes(&dr, &pos_len);
+            p.payload_ok = (pos != NULL);
+            if (!pos) return p;
+        } else {
+            if (!meshc_reader_skip_field(&dr, w)) return p;
+        }
+        if (dr.error) return p;
+    }
+    if (!pos) return p;
+
+    MeshcReader posr;
+    meshc_reader_init(&posr, pos, pos_len);
+    while (meshc_reader_has_more(&posr)) {
+        uint32_t f, w;
+        if (!meshc_reader_read_tag(&posr, &f, &w)) break;
+        switch (f) {
+        case 1:
+            if (w == MESHC_WIRE_FIXED32) { p.lat = (int32_t)meshc_reader_read_fixed32(&posr); p.lat_ok = true; }
+            else return p;
+            break;
+        case 2:
+            if (w == MESHC_WIRE_FIXED32) { p.lon = (int32_t)meshc_reader_read_fixed32(&posr); p.lon_ok = true; }
+            else return p;
+            break;
+        case 3:
+            p.alt = (int32_t)(int64_t)meshc_reader_read_varint(&posr); p.alt_ok = true;
+            break;
+        case 4:
+            if (w == MESHC_WIRE_FIXED32) { p.time = meshc_reader_read_fixed32(&posr); p.time_ok = true; }
+            else return p;
+            break;
+        default:
+            if (!meshc_reader_skip_field(&posr, w)) return p;
+            break;
+        }
+        if (posr.error) return p;
+    }
+    return p;
+}
+
+static void test_position_message(void) {
+    /* Личное сообщение: координаты, высота, время, want_ack, hop_limit */
+    uint8_t buf[256];
+    MeshcPositionMessage msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.packet_id = 42;
+    msg.to = 777;
+    msg.channel = 1;
+    msg.latitude_i = 532443100;
+    msg.longitude_i = 501858300;
+    msg.has_altitude = true;
+    msg.altitude = 120;
+    msg.time = 1735000000;
+    msg.want_ack = true;
+    msg.hop_limit = 3;
+    size_t n = meshc_enc_position_message(buf, sizeof(buf), &msg);
+    CHECK(n > 0, "position: закодировано");
+
+    PositionParse p = parse_position_to_radio(buf, n);
+    CHECK(p.to_ok && p.to == 777, "position: to");
+    CHECK(p.channel_ok && p.channel == 1, "position: channel");
+    CHECK(p.id_ok && p.id == 42, "position: id");
+    CHECK(p.hop_ok && p.hop == 3, "position: hop_limit");
+    CHECK(p.want_ack, "position: want_ack");
+    CHECK(p.decoded_ok, "position: decoded");
+    CHECK(p.portnum_ok && p.portnum == MESHC_PORT_POSITION_APP, "position: portnum == 3");
+    CHECK(p.payload_ok, "position: payload");
+    CHECK(p.lat_ok && p.lat == 532443100, "position: latitude_i");
+    CHECK(p.lon_ok && p.lon == 501858300, "position: longitude_i");
+    CHECK(p.alt_ok && p.alt == 120, "position: altitude");
+    CHECK(p.time_ok && p.time == 1735000000, "position: time");
+
+    /* Broadcast без высоты и времени: отрицательные координаты (sfixed32 —
+       двоичный дополнительный код), altitude/time опускаются (proto3) */
+    memset(&msg, 0, sizeof(msg));
+    msg.packet_id = 43;
+    msg.to = MESHC_BROADCAST_ADDR;
+    msg.channel = 2;
+    msg.latitude_i = -532443100;
+    msg.longitude_i = -501858300;
+    msg.has_altitude = false;
+    msg.time = 0;
+    msg.want_ack = false;
+    msg.hop_limit = 3;
+    size_t n2 = meshc_enc_position_message(buf, sizeof(buf), &msg);
+    CHECK(n2 > 0, "position negative: закодировано");
+
+    PositionParse p2 = parse_position_to_radio(buf, n2);
+    CHECK(p2.to_ok && p2.to == MESHC_BROADCAST_ADDR, "position negative: to broadcast");
+    CHECK(p2.channel_ok && p2.channel == 2, "position negative: channel");
+    CHECK(p2.portnum_ok && p2.portnum == MESHC_PORT_POSITION_APP, "position negative: portnum");
+    CHECK(p2.lat_ok && p2.lat == -532443100, "position negative: latitude_i");
+    CHECK(p2.lon_ok && p2.lon == -501858300, "position negative: longitude_i");
+    CHECK(!p2.alt_ok, "position negative: altitude опущено");
+    CHECK(!p2.time_ok, "position negative: time опущено");
+    CHECK(!p2.want_ack, "position negative: want_ack опущено");
+}
+
 int main(void) {
     printf("MeshCCtests: pure-C прогон ядра MeshC (host/Android)\n");
     test_varint_golden();
@@ -804,6 +989,7 @@ int main(void) {
     test_event_to_json();
     test_telemetry_decode();
     test_traceroute_decode();
+    test_position_message();
     printf("\nПроверок выполнено: %d\n", g_checks);
     if (g_failures == 0) {
         printf("ВСЕ C-ТЕСТЫ ПРОЙДЕНЫ ✓\n");

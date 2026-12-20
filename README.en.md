@@ -20,6 +20,17 @@ real-world firmware traffic dumps.
   screen) — full node_info re-dump from the radio without reconnecting
 - Traceroute: on-demand route discovery to a node across the mesh
   (TRACEROUTE_APP → RouteDiscovery), shown in the node info panel
+- Geoposition as a chat message: the 📍 button in the chat input sends your
+  current position as a POSITION_APP packet (protocol-native — other
+  Meshtastic clients recognize it) after a confirmation dialog showing the
+  coordinates to be sent; a "📍 lat, lon · alt m" bubble appears in the chat
+  and tapping it opens the map centered on that point. Incoming positions:
+  direct messages are shown in personal chats; channel broadcasts update the
+  node's position on the map (shown as channel messages via a setting, off
+  by default — like the official client); 5-minute dedup of auto-broadcasts
+- Message and history management: delete a single message or clear the whole
+  chat/channel history (local only — the Meshtastic protocol carries no
+  deletions, so copies on other devices remain)
 - Full telemetry (TELEMETRY_APP packets): device metrics (battery,
   voltage, channel/air utilization, uptime), environment metrics
   (temperature, humidity, pressure, gas resistance, IAQ) and power

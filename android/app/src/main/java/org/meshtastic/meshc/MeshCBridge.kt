@@ -47,6 +47,23 @@ object MeshCBridge {
         packetId: Int, to: Int, channel: Int, hopLimit: Int
     ): ByteArray?
 
+    /** Геопозиция сообщением (POSITION_APP, portnum 3):
+        Data{portnum=POSITION_APP, payload=Position{latitude_i, longitude_i,
+        altitude, time}} — протокольно-родной формат позиции Meshtastic.
+        @param latI широта в единицах 1e-7 градуса (sfixed32)
+        @param lonI долгота в единицах 1e-7 градуса (sfixed32)
+        @param hasAlt писать ли поле altitude (иначе поле опускается)
+        @param time epoch-секунды (0 — поле опускается)
+        @param wantAck личное сообщение (ACK-статус доставки); broadcast — false
+        @param hopLimit 3 (как у текстовых сообщений) */
+    @JvmStatic external fun nativeEncodePositionMessage(
+        packetId: Int, to: Int, channel: Int,
+        latI: Int, lonI: Int,
+        hasAlt: Boolean, alt: Int,
+        time: Int,
+        wantAck: Boolean, hopLimit: Int
+    ): ByteArray?
+
     /** AdminMessage{set_channel} — установка канала. psk/name — null для defaults. */
     @JvmStatic external fun nativeEncodeAdminSetChannel(
         myNodeNum: Int, packetId: Int, index: Int, role: Int,

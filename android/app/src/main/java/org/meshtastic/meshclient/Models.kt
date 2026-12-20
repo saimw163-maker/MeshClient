@@ -144,7 +144,23 @@ data class ChatMessage(
     var status: MessageStatus = MessageStatus.Delivered,
     val channelIndex: Int = 0,
     val replyID: UInt? = null,
-)
+    /** Геопозиция (сообщение POSITION_APP): широта/долгота в градусах и
+        высота в метрах; null — обычное текстовое сообщение. У сообщения
+        геопозиции text — человекочитаемые координаты («📍 55.75234,
+        37.61567 · 120 м»): поиск, копирование и пересылка работают как
+        обычно. Поля с дефолтом — старые файлы чатов (без полей) читаются
+        без изменений */
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val altitude: Int? = null,
+) {
+    /** Сообщение — геопозиция (POSITION_APP): тап открывает карту с точкой */
+    val isLocation: Boolean get() = latitude != null && longitude != null
+
+    /** Стабильный идентификатор сообщения (зеркало ChatMessage.id Swift):
+        отправитель + packetID + время — для точечного удаления из истории */
+    val id: String get() = "$fromNode-$packetID-${date.time}"
+}
 
 /** Роль канала (зеркало Channel.Role) */
 enum class ChannelRole(val raw: Int) {

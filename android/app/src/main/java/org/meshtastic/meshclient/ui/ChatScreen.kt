@@ -26,6 +26,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.foundation.layout.Box
+import androidx.compose.ui.draw.clip
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -87,6 +92,7 @@ fun PersonalChatScreen(
     nodeNum: UInt,
     version: Int,
     onShowOnMap: (UInt) -> Unit,
+    onShowPointOnMap: (Double, Double) -> Unit,
     onBack: () -> Unit,
 ) {
     MeshtasticService.uiTick.value // подписка на тик в своём scope (см. NodesScreen)
@@ -119,10 +125,14 @@ fun PersonalChatScreen(
         hopsAwayFor = { session.node(it)?.hopsAway },
         chipsFor = { targetID -> session.reactionChips("node:$nodeNum", targetID) },
         onSend = { text, replyToID -> session.sendText(nodeNum, text, replyToID) },
+        onSendPosition = { session.sendPosition(nodeNum) },
+        onOpenPointOnMap = { lat, lon -> onShowPointOnMap(lat, lon) },
         onQuickReact = { targetID, emoji -> session.sendReaction(nodeNum, emoji, targetID) },
         onToggleMine = { targetID, emoji ->
             session.removeMyReaction("node:$nodeNum", targetID, emoji)
         },
+        onDeleteMessage = { session.deleteMessage(it, nodeNum) },
+        onClearHistory = { session.clearConversation(nodeNum) },
         // Панель информации о ноде (порт macOS ChatView NodeInfoPanel)
         nodeInfo = node,
         nodeInfoManualLocked = node != null && node.num == session.myNodeNum &&
@@ -142,7 +152,12 @@ fun PersonalChatScreen(
 
 /** Групповой чат канала */
 @Composable
-fun GroupChatScreen(channelIndex: Int, version: Int, onBack: () -> Unit) {
+fun GroupChatScreen(
+    channelIndex: Int,
+    version: Int,
+    onShowPointOnMap: (Double, Double) -> Unit,
+    onBack: () -> Unit,
+) {
     MeshtasticService.uiTick.value // подписка на тик в своём scope (см. NodesScreen)
     val service = MeshtasticService.instance ?: run {
         ServiceNotReadyPlaceholder()
@@ -170,10 +185,14 @@ fun GroupChatScreen(channelIndex: Int, version: Int, onBack: () -> Unit) {
         hopsAwayFor = { session.node(it)?.hopsAway },
         chipsFor = { targetID -> session.reactionChips("chan:$channelIndex", targetID) },
         onSend = { text, replyToID -> session.sendText(channelIndex, text, replyToID) },
+        onSendPosition = { session.sendPosition(channelIndex) },
+        onOpenPointOnMap = { lat, lon -> onShowPointOnMap(lat, lon) },
         onQuickReact = { targetID, emoji -> session.sendReaction(channelIndex, emoji, targetID) },
         onToggleMine = { targetID, emoji ->
             session.removeMyReaction("chan:$channelIndex", targetID, emoji)
         },
+        onDeleteMessage = { session.deleteMessage(it, channelIndex) },
+        onClearHistory = { session.clearConversation(channelIndex) },
         onBack = onBack,
         session = session,
         forwardDestinations = buildForwardDestinations(session),
@@ -209,8 +228,14 @@ private fun ChatScreenScaffold(
     hopsAwayFor: (UInt) -> UInt?,
     chipsFor: (UInt) -> List<ReactionChip>,
     onSend: (String, UInt?) -> Unit,
+    onSendPosition: () -> Unit,
+    onOpenPointOnMap: (Double, Double) -> Unit,
     onQuickReact: (UInt, String) -> Unit,
     onToggleMine: (UInt, String) -> Unit,
+    /** Удалить сообщение из локальной истории (после подтверждения) */
+    onDeleteMessage: (ChatMessage) -> Unit,
+    /** Очистить историю чата/канала (локально, после подтверждения) */
+    onClearHistory: () -> Unit,
     nodeInfo: MeshNode? = null,
     nodeInfoManualLocked: Boolean = false,
     onShowOnMap: (() -> Unit)? = null,
@@ -230,7 +255,14 @@ private fun ChatScreenScaffold(
     var searchQuery by remember { mutableStateOf("") }
     // Пересылка: сообщение, для которого открыт sheet выбора назначения
     var forwardTarget by remember { mutableStateOf<ChatMessage?>(null) }
+    // Удаление сообщения из локальной истории (подтверждение диалогом)
+    var deleteTarget by remember { mutableStateOf<ChatMessage?>(null) }
+    // Очистка всей истории чата/канала (локально; подтверждение диалогом)
+    var showClearConfirm by remember { mutableStateOf(false) }
+    // Подтверждение отправки геопозиции (📍 в строке ввода)
+    var showSendPositionConfirm by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
 
@@ -258,6 +290,11 @@ private fun ChatScreenScaffold(
                     }
                 },
                 actions = {
+                    // Очистка истории (локально; подтверждение диалогом)
+                    IconButton(onClick = { showClearConfirm = true },
+                               enabled = messages.isNotEmpty()) {
+                        Text("🗑", fontSize = 16.sp)
+                    }
                     // Поиск по сообщениям чата
                     IconButton(onClick = {
                         showSearch = !showSearch
@@ -339,27 +376,56 @@ private fun ChatScreenScaffold(
                 }
             }
 
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+            Box(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
             ) {
-                items(displayedMessages, key = { it.packetID.toLong() }) { message ->
-                    MessageBubble(
-                        message = message,
-                        senderName = if (groupMode && message.isIncoming) {
-                            senderNameFor(message.fromNode)
-                        } else {
-                            null
-                        },
-                        replyExcerpt = message.replyID?.let { rid ->
-                            messages.firstOrNull { it.packetID == rid }?.text?.take(60)
-                        },
-                        hopsAway = if (message.isIncoming) hopsAwayFor(message.fromNode) else null,
-                        chips = chipsFor(message.packetID),
-                        onToggleMine = { emoji -> onToggleMine(message.packetID, emoji) },
-                        onLongPress = { reactTarget = message },
-                    )
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    items(displayedMessages, key = { it.packetID.toLong() }) { message ->
+                        MessageBubble(
+                            message = message,
+                            senderName = if (groupMode && message.isIncoming) {
+                                senderNameFor(message.fromNode)
+                            } else {
+                                null
+                            },
+                            replyExcerpt = message.replyID?.let { rid ->
+                                messages.firstOrNull { it.packetID == rid }?.text?.take(60)
+                            },
+                            hopsAway = if (message.isIncoming) hopsAwayFor(message.fromNode) else null,
+                            chips = chipsFor(message.packetID),
+                            onToggleMine = { emoji -> onToggleMine(message.packetID, emoji) },
+                            // Тап и долгий тап — меню действий сообщения
+                            onOpenMenu = { reactTarget = message },
+                        )
+                    }
+                }
+                // Круглая кнопка «в конец» как в Telegram — появляется при
+                // прокрутке вверх, тап возвращает к последним сообщениям
+                if (listState.canScrollForward && displayedMessages.isNotEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(16.dp)
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.92f))
+                            .clickable {
+                                scope.launch {
+                                    listState.animateScrollToItem(displayedMessages.size - 1)
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Filled.KeyboardArrowDown,
+                            contentDescription = "К последним сообщениям",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
 
@@ -389,6 +455,16 @@ private fun ChatScreenScaffold(
                                 }
                             }
                             Spacer(Modifier.height(8.dp))
+                            // Геопозиция: переход на карту с точкой сообщения
+                            // (POSITION_APP) — первым пунктом, это основное действие
+                            if (target.isLocation) {
+                                TextButton(onClick = {
+                                    reactTarget = null
+                                    onOpenPointOnMap(target.latitude!!, target.longitude!!)
+                                }) {
+                                    Text("📍 Показать на карте")
+                                }
+                            }
                             // Полный пикер эмодзи: любая реакция, а не только 10 быстрых
                             TextButton(onClick = {
                                 reactionEmojiTarget = target
@@ -425,10 +501,102 @@ private fun ChatScreenScaffold(
                             }) {
                                 Text("↗ Поделиться")
                             }
+                            TextButton(onClick = {
+                                deleteTarget = target
+                                reactTarget = null
+                            }) {
+                                Text("🗑 Удалить", color = MaterialTheme.colorScheme.error)
+                            }
                         }
                     },
                     confirmButton = {
                         TextButton(onClick = { reactTarget = null }) { Text("Закрыть") }
+                    },
+                )
+            }
+
+            // Подтверждение удаления сообщения (локальная история)
+            deleteTarget?.let { target ->
+                AlertDialog(
+                    onDismissRequest = { deleteTarget = null },
+                    title = { Text("Удалить сообщение?") },
+                    text = {
+                        Text("Сообщение исчезнет только из истории на этом устройстве. Протокол Meshtastic не передаёт удаления — на других устройствах оно останется.")
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            onDeleteMessage(target)
+                            deleteTarget = null
+                        }) {
+                            Text("Удалить", color = MaterialTheme.colorScheme.error)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { deleteTarget = null }) { Text("Отмена") }
+                    },
+                )
+            }
+
+            // Подтверждение очистки истории (локально)
+            if (showClearConfirm) {
+                AlertDialog(
+                    onDismissRequest = { showClearConfirm = false },
+                    title = { Text("Очистить историю?") },
+                    text = {
+                        Text(if (groupMode) {
+                            "Вся история канала на этом устройстве будет удалена. На других устройствах сообщения останутся."
+                        } else {
+                            "Вся история чата на этом устройстве будет удалена. На других устройствах сообщения останутся."
+                        })
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            onClearHistory()
+                            showClearConfirm = false
+                        }) {
+                            Text("Очистить", color = MaterialTheme.colorScheme.error)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showClearConfirm = false }) { Text("Отмена") }
+                    },
+                )
+            }
+
+            // Подтверждение отправки геопозиции (приватность: явное согласие)
+            if (showSendPositionConfirm) {
+                val pos = session.effectivePosition()
+                AlertDialog(
+                    onDismissRequest = { showSendPositionConfirm = false },
+                    title = { Text("Отправить геопозицию?") },
+                    text = {
+                        Column {
+                            Text("Вы хотите отправить своё местонахождение?")
+                            if (pos != null) {
+                                Text(
+                                    "Будут переданы координаты: " +
+                                        "%.5f, %.5f".format(java.util.Locale.US, pos.first, pos.second)
+                                )
+                            }
+                            Text(
+                                if (groupMode) {
+                                    "Координаты увидят ВСЕ участники канала."
+                                } else {
+                                    "Координаты получит собеседник в этом чате."
+                                }
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            onSendPosition()
+                            showSendPositionConfirm = false
+                        }) {
+                            Text("Отправить")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showSendPositionConfirm = false }) { Text("Отмена") }
                     },
                 )
             }
@@ -438,6 +606,18 @@ private fun ChatScreenScaffold(
                 Modifier.fillMaxWidth().padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                // Отправить свою геопозицию сообщением (POSITION_APP)
+                // С подтверждением: «Вы хотите отправить своё местонахождение?»
+                // (без позиции диалог не показываем — ошибка в статусе)
+                IconButton(onClick = {
+                    if (session.effectivePosition() != null) {
+                        showSendPositionConfirm = true
+                    } else {
+                        onSendPosition()
+                    }
+                }) {
+                    Text("📍", fontSize = 18.sp)
+                }
                 IconButton(onClick = { showEmoji = true }) {
                     Text("☺", fontSize = 22.sp)
                 }
@@ -508,14 +688,21 @@ private fun MessageBubble(
     hopsAway: UInt?,
     chips: List<ReactionChip>,
     onToggleMine: (String) -> Unit,
-    onLongPress: () -> Unit,
+    /** Открыть меню действий сообщения (тап или долгий тап) */
+    onOpenMenu: () -> Unit,
 ) {
     val incoming = message.isIncoming
     Column(
         Modifier
             .fillMaxWidth()
-            .pointerInput(onLongPress) {
-                detectTapGestures(onLongPress = { onLongPress() })
+            .pointerInput(onOpenMenu) {
+                // Тап открывает меню действий (паритет с долгим тапом);
+                // переход на карту для геопозиции — пункт «Показать на карте»
+                // в самом меню
+                detectTapGestures(
+                    onTap = { onOpenMenu() },
+                    onLongPress = { onOpenMenu() },
+                )
             },
         horizontalAlignment = if (incoming) Alignment.Start else Alignment.End,
     ) {

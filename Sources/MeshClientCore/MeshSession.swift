@@ -59,9 +59,19 @@ public final class MeshSession: ObservableObject {
     @Published public var deviceInfo = DeviceInfo()
     /// Узел, на который нужно отцентрировать карту (nil — вписать все узлы)
     @Published public var mapFocusNodeNum: UInt32?
+    /// Точка на карте (тап по пузырю геопозиции): карта центрируется на ней
+    /// и рисует маркер «Геопозиция»; имеет приоритет над фокусом-нодой
+    /// (фокус-нода при этом сбрасывается вызывающей стороной)
+    @Published public var mapFocusPoint: MapPoint?
     /// Вручную заданная позиция своей ноды: жёсткий приоритет на карте,
     /// пока не сброшена через removeFixedPosition()
     @Published public var manualPosition: ManualPosition?
+    /// Показывать позиционные рассылки каналов как сообщения в чатах
+    /// каналов. По умолчанию выключено: broadcast-позиции нод только
+    /// обновляют их позицию на карте (как в официальном клиенте Meshtastic) —
+    /// авто-рассылки прошивки не заспамляют чаты каналов. Личные позиции
+    /// (POSITION_APP в личный чат) показываются всегда. Персистится в ChatStore
+    @Published public private(set) var showChannelPositions: Bool = false
     /// Нода, подсвеченная в sidebar: выделение сохраняется при открытии карты
     @Published public var highlightedNodeNum: UInt32?
     /// Текущие секции конфигурации рации (заполняются из MeshC-событий/fallback)
@@ -105,6 +115,11 @@ public final class MeshSession: ObservableObject {
     private var tracerouteTimeoutTasks: [UInt32: Task<Void, Never>] = [:]
     /// packetID → номер узла собеседника (для обновления статуса доставки)
     private var pendingAcks: [UInt32: UInt32] = [:]
+    /// Дедупликация входящих POSITION_APP: нода → (lat_i, lon_i, время).
+    /// Авто-рассылки позиции прошивки и дублирующая доставка (MQTT+LoRa)
+    /// не должны заспамить чат: та же нода с теми же координатами в течение
+    /// 5 минут в чат повторно не добавляется
+    private var lastPositionMessages: [UInt32: (Int32, Int32, Date)] = [:]
     /// packetID → описание админ-запроса (для корреляции ACK/NAK на set_channel и пр.)
     private var adminRequests: [UInt32: String] = [:]
     /// packetID реакции → (ключ разговора, id целевого сообщения) — доставка
@@ -130,6 +145,7 @@ public final class MeshSession: ObservableObject {
         // карты/расстояний — без ожидания broadcast-пакетов рации);
         // к своей ноде применяется при получении my_info (см. applyEvent)
         manualPosition = archive.manualPosition
+        showChannelPositions = archive.showChannelPositions
 
         // Выделение в sidebar отдельно от правой панели:
         // .node → подсветить ноду; .map → сохранить подсветку ноды;
@@ -273,6 +289,177 @@ public final class MeshSession: ObservableObject {
                       to: nodeNum)
     }
 
+    /// Кодирование POSITION_APP-пакета через MeshC (общее для личного чата
+    /// и канала): Data{POSITION_APP, Position{latitude_i, longitude_i,
+    /// altitude, time}}. nil — ошибка кодирования
+    private func encodePositionMessage(packetID: UInt32, to: UInt32, channel: UInt32,
+                                       lat: Double, lon: Double, alt: Int32?,
+                                       wantAck: Bool) -> Data? {
+        var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+        let n = buf.withUnsafeMutableBufferPointer {
+            var msg = MeshcPositionMessage()
+            msg.packet_id = packetID
+            msg.to = to
+            msg.channel = channel
+            msg.latitude_i = Int32((lat * 1e7).rounded())
+            msg.longitude_i = Int32((lon * 1e7).rounded())
+            msg.has_altitude = alt != nil
+            msg.altitude = alt ?? 0
+            msg.time = UInt32(Date().timeIntervalSince1970)
+            msg.want_ack = wantAck
+            msg.hop_limit = 3
+            return Int(meshc_enc_position_message($0.baseAddress!, $0.count, &msg))
+        }
+        guard n > 0 else { return nil }
+        return Data(buf.prefix(n))
+    }
+
+    /// Отправить свою геопозицию сообщением (POSITION_APP) в личный чат
+    /// ноды. Позиция: effectivePosition — ручная координата имеет приоритет
+    /// над позицией рации (та же семантика, что у карты и расстояний).
+    /// Возвращает false и ставит lastError, если позиции нет
+    @discardableResult
+    public func sendPosition(to nodeNum: UInt32) -> Bool {
+        guard state == .connected else {
+            lastError = "Рация не подключена"
+            return false
+        }
+        guard let pos = effectivePosition else {
+            lastError = "Нет геопозиции — задайте координаты в настройках устройства"
+            Diagnostics.log("sendPosition(to=\(nodeNum)) dropped: no position")
+            return false
+        }
+        let channel = sendChannelFor(nodeNum: nodeNum)
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        // Сообщение себе: рация не подтверждает эхом — статус сразу
+        // «доставлено» (та же семантика, что у sendText)
+        let isSelf = myNodeNum != 0 && nodeNum == myNodeNum
+        let alt = manualPosition?.altitude ?? nodes[myNodeNum]?.altitude
+        Diagnostics.log("sendPosition(to=\(nodeNum), канал \(channel), \(String(format: "%.6f, %.6f", pos.lat, pos.lon))) [MeshC]")
+
+        guard let data = encodePositionMessage(packetID: packetID, to: nodeNum, channel: channel,
+                                               lat: pos.lat, lon: pos.lon, alt: alt,
+                                               wantAck: !isSelf) else {
+            lastError = "MeshC: ошибка кодирования геопозиции"
+            return false
+        }
+        ble.send(data)
+        if !isSelf { pendingAcks[packetID] = nodeNum }
+        appendMessage(ChatMessage(packetID: packetID,
+                                  fromNode: myNodeNum,
+                                  text: Self.locationText(lat: pos.lat, lon: pos.lon, alt: alt),
+                                  date: Date(),
+                                  isIncoming: false,
+                                  status: isSelf ? .delivered : .sending,
+                                  channelIndex: Int32(channel),
+                                  latitude: pos.lat,
+                                  longitude: pos.lon,
+                                  altitude: alt),
+                      to: nodeNum)
+        return true
+    }
+
+    /// Отправить свою геопозицию в групповой чат канала (broadcast; без ACK —
+    /// подтверждения от всех нод затопили бы сеть, как у текста канала)
+    @discardableResult
+    public func sendPosition(toChannel channelIndex: Int32) -> Bool {
+        guard state == .connected else {
+            lastError = "Рация не подключена"
+            return false
+        }
+        guard let pos = effectivePosition else {
+            lastError = "Нет геопозиции — задайте координаты в настройках устройства"
+            Diagnostics.log("sendPosition(chan=\(channelIndex)) dropped: no position")
+            return false
+        }
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        let alt = manualPosition?.altitude ?? nodes[myNodeNum]?.altitude
+        Diagnostics.log("sendPosition(chan=\(channelIndex), \(String(format: "%.6f, %.6f", pos.lat, pos.lon))) [MeshC]")
+
+        guard let data = encodePositionMessage(packetID: packetID, to: MESHC_BROADCAST_ADDR,
+                                               channel: UInt32(max(0, channelIndex)),
+                                               lat: pos.lat, lon: pos.lon, alt: alt,
+                                               wantAck: false) else {
+            lastError = "MeshC: ошибка кодирования геопозиции"
+            return false
+        }
+        ble.send(data)
+        appendChannelMessage(ChatMessage(packetID: packetID,
+                                         fromNode: myNodeNum,
+                                         text: Self.locationText(lat: pos.lat, lon: pos.lon, alt: alt),
+                                         date: Date(),
+                                         isIncoming: false,
+                                         status: .delivered,
+                                         channelIndex: channelIndex,
+                                         latitude: pos.lat,
+                                         longitude: pos.lon,
+                                         altitude: alt),
+                             channel: channelIndex)
+        return true
+    }
+
+    /// Человекочитаемый текст сообщения геопозиции («📍 55.75234, 37.61567 · 120 м»):
+    /// пишется в ChatMessage.text — поиск, копирование, пересылка и
+    /// уведомления работают как обычно
+    static func locationText(lat: Double, lon: Double, alt: Int32?) -> String {
+        var s = String(format: "📍 %.5f, %.5f", lat, lon)
+        if let alt { s += " · \(alt) м" }
+        return s
+    }
+
+    // MARK: Удаление сообщений (локальная история)
+
+    /// Удалить сообщение из истории личного чата. Удаление ЛОКАЛЬНОЕ:
+    /// протокол Meshtastic не передаёт удаления (пакет уже был передан
+    /// в эфир) — на других устройствах сообщение останется. Заодно стираются
+    /// привязанные к сообщению реакции и трек ACK (если оно ещё отправляется)
+    public func deleteMessage(_ message: ChatMessage, to nodeNum: UInt32) {
+        guard var list = conversations[nodeNum] else { return }
+        let before = list.count
+        list.removeAll { $0.id == message.id }
+        guard list.count < before else { return }
+        conversations[nodeNum] = list
+        reactions.removeValue(forKey: reactionStoreKey("node:\(nodeNum)", message.packetID))
+        pendingAcks.removeValue(forKey: message.packetID)
+        persist()
+        Diagnostics.log("deleteMessage: \(message.id) из node:\(nodeNum) (локально)")
+    }
+
+    /// Удалить сообщение из истории группового чата канала (локально;
+    /// семантика та же, что у deleteMessage(to:))
+    public func deleteMessage(_ message: ChatMessage, toChannel channelIndex: Int32) {
+        guard var list = channelMessages[channelIndex] else { return }
+        let before = list.count
+        list.removeAll { $0.id == message.id }
+        guard list.count < before else { return }
+        channelMessages[channelIndex] = list
+        reactions.removeValue(forKey: reactionStoreKey("chan:\(channelIndex)", message.packetID))
+        persist()
+        Diagnostics.log("deleteMessage: \(message.id) из chan:\(channelIndex) (локально)")
+    }
+
+    /// Очистить историю личного чата (локально): стираются сообщения,
+    /// реакции разговора и счётчик непрочитанных
+    public func clearConversation(nodeNum: UInt32) {
+        conversations.removeValue(forKey: nodeNum)
+        let prefix = "node:\(nodeNum)|"
+        reactions = reactions.filter { !$0.key.hasPrefix(prefix) }
+        unreadCounts.removeValue(forKey: "node:\(nodeNum)")
+        persist()
+        Diagnostics.log("clearConversation: node:\(nodeNum) (локально)")
+    }
+
+    /// Очистить историю группового чата канала (локально; семантика та же,
+    /// что у clearConversation(nodeNum:))
+    public func clearConversation(channelIndex: Int32) {
+        channelMessages.removeValue(forKey: channelIndex)
+        let prefix = "chan:\(channelIndex)|"
+        reactions = reactions.filter { !$0.key.hasPrefix(prefix) }
+        unreadCounts.removeValue(forKey: "chan:\(channelIndex)")
+        persist()
+        Diagnostics.log("clearConversation: chan:\(channelIndex) (локально)")
+    }
+
     /// Канал для личного сообщения: канал получателя (если известен и включён),
     /// иначе primary-канал (например, LongFast), иначе любой включённый, иначе 0
     private func sendChannelFor(nodeNum: UInt32) -> UInt32 {
@@ -302,6 +489,14 @@ public final class MeshSession: ObservableObject {
         }
         persist()
         Diagnostics.log("node note !\(String(format: "%08x", nodeNum)): «\(trimmed)»")
+    }
+
+    /// Включить/выключить показ позиционных рассылок каналов как сообщений
+    /// в чатах каналов (Настройки → Чаты); персистится в ChatStore
+    public func setShowChannelPositions(_ enabled: Bool) {
+        showChannelPositions = enabled
+        persist()
+        Diagnostics.log("showChannelPositions = \(enabled)")
     }
 
     /// Наша эффективная позиция (ручная позиция имеет приоритет — та же
@@ -1051,8 +1246,13 @@ public final class MeshSession: ObservableObject {
             let pskLen = pskBuf.withUnsafeMutableBufferPointer {
                 meshc_evt_psk(&evt, $0.baseAddress!, 32)
             }
+            // Пустое имя primary-канала (индекс 0) — дефолтное имя прошивки
+            // «LongFast» (паритет с Android MeshSession); остальные — «channel N»
+            let channelName = name.isEmpty
+                ? (evt.ch_index == 0 ? "LongFast" : "channel \(evt.ch_index)")
+                : name
             channels[evt.ch_index] = ChannelInfo(index: evt.ch_index,
-                                                 name: name.isEmpty ? "channel \(evt.ch_index)" : name,
+                                                 name: channelName,
                                                  uplinkEnabled: true,
                                                  roleRaw: evt.ch_role,
                                                  pskSize: pskLen,
@@ -1286,6 +1486,10 @@ public final class MeshSession: ObservableObject {
                 nodes[myNodeNum] = myNode
                 Diagnostics.log(String(format: "position: own node updated from POSITION_APP → %.6f, %.6f [MeshC]",
                                        myNode.latitude ?? 0, myNode.longitude ?? 0))
+            } else if evt.pkt_from != myNodeNum {
+                // Входящая геопозиция другой ноды — сообщение в чат
+                // (личный чат с отправителем или канал)
+                appendPositionMessage(evt)
             }
 
         case UInt32(MESHC_PORT_TELEMETRY):
@@ -1302,6 +1506,87 @@ public final class MeshSession: ObservableObject {
                 Diagnostics.log("MeshSession: необработанный portnum \(evt.pkt_portnum) (\(evt.pkt_payload_len) bytes) [MeshC]")
             }
             break // position, nodeinfo и т.п. — позже
+        }
+    }
+
+    /// Входящий POSITION_APP от другой ноды → сообщение геопозиции в чат:
+    /// личное сообщение — личный чат с отправителем, broadcast — чат
+    /// канала. Позиция отправителя обновляется ВСЕГДА (карта, расстояния —
+    /// broadcast-позиции нод основной источник координат mesh, как в
+    /// официальном клиенте). Сообщения: личные — всегда; рассылки каналов —
+    /// только при включённой настройке showChannelPositions (по умолчанию
+    /// выключено — авто-рассылки прошивки не заспамляют чаты каналов).
+    /// Дедупликация: та же нода с теми же координатами в течение 5 минут
+    /// пропускается — дублирующая доставка (MQTT+LoRa) не спамят чат.
+    /// (0,0) = GPS без фикса — пропускается (единая проверка hasValidPosition)
+    private func appendPositionMessage(_ evt: MeshcFromRadioEvent) {
+        guard evt.has_pos_payload else { return }
+        let lat = Double(evt.pos_latitude_i) / 1e7
+        let lon = Double(evt.pos_longitude_i) / 1e7
+        guard !(lat == 0 && lon == 0) else { return }
+        let isBroadcast = evt.pkt_to == MESHC_BROADCAST_ADDR
+
+        // Позиция отправителя — всегда (независимо от настройки показа
+        // сообщений): нода уже есть в базе (источник имени — node_info)
+        if var node = nodes[evt.pkt_from] {
+            node.latitude = lat
+            node.longitude = lon
+            if evt.has_pos_altitude { node.altitude = evt.pos_altitude }
+            node.lastHeard = Date()
+            nodes[evt.pkt_from] = node
+        }
+
+        // Рассылки каналов: сообщение — только при включённой настройке
+        if isBroadcast && !showChannelPositions {
+            Diagnostics.log("position: broadcast от \(evt.pkt_from) → позиция ноды обновлена, сообщение скрыто (настройка)")
+            return
+        }
+        if let last = lastPositionMessages[evt.pkt_from],
+           last.0 == evt.pos_latitude_i, last.1 == evt.pos_longitude_i,
+           Date().timeIntervalSince(last.2) < 300 {
+            Diagnostics.log("position: дубликат от \(evt.pkt_from) пропущен (дедуп 5 мин)")
+            return
+        }
+        lastPositionMessages[evt.pkt_from] = (evt.pos_latitude_i, evt.pos_longitude_i, Date())
+        let alt = evt.has_pos_altitude ? evt.pos_altitude : nil
+        let msg = ChatMessage(packetID: evt.pkt_id,
+                              fromNode: evt.pkt_from,
+                              text: Self.locationText(lat: lat, lon: lon, alt: alt),
+                              date: Date(),
+                              isIncoming: true,
+                              status: .delivered,
+                              channelIndex: Int32(truncatingIfNeeded: evt.pkt_channel),
+                              latitude: lat,
+                              longitude: lon,
+                              altitude: alt)
+        let convKey = evt.pkt_to == MESHC_BROADCAST_ADDR
+            ? "chan:\(Int32(truncatingIfNeeded: evt.pkt_channel))"
+            : "node:\(evt.pkt_from)"
+        if evt.pkt_to == MESHC_BROADCAST_ADDR {
+            appendChannelMessage(msg, channel: Int32(truncatingIfNeeded: evt.pkt_channel))
+        } else {
+            appendMessage(msg, to: evt.pkt_from)
+        }
+        Diagnostics.log("position: сообщение от \(evt.pkt_from) → \(convKey) (\(msg.text)) [MeshC]")
+        // Непрочитанные: считаем, если разговор не открыт
+        if !isConversationOpen(convKey) {
+            unreadCounts[convKey, default: 0] += 1
+            Diagnostics.log("unread: \(convKey) → \(unreadCounts[convKey] ?? 0)")
+        }
+        // Уведомление: разговор не открыт либо приложение не в фокусе;
+        // muted/ignored-ноды не уведомляют (сообщения в истории остаются)
+        if (!isConversationOpen(convKey) || !NSApp.isActive),
+           !ignoredNodes.contains(msg.fromNode),
+           !mutedNodes.contains(msg.fromNode) {
+            let senderName = nodes[msg.fromNode]?.displayName
+                ?? String(format: "!%08x", msg.fromNode)
+            let target: ChatSelection = evt.pkt_to == MESHC_BROADCAST_ADDR
+                ? .channel(Int32(truncatingIfNeeded: evt.pkt_channel))
+                : .node(evt.pkt_from)
+            Notifier.shared.notifyIncoming(senderName: senderName, text: msg.text,
+                                           selection: target,
+                                           totalUnread: unreadCounts.values.reduce(0, +))
+            Diagnostics.log("notify: \(senderName) → \(convKey) (позиция)")
         }
     }
 
@@ -1396,10 +1681,16 @@ public final class MeshSession: ObservableObject {
     private func dispatchTraceroute(_ nodeNum: UInt32, attempt: Int) {
         let channel = sendChannelFor(nodeNum: nodeNum)
         let packetID = UInt32.random(in: 1...UInt32.max)
+        // hop_limit: берём настроенный в рации LoRa hop_limit (иначе дальние
+        // цели не достигаются); если конфиг ещё не получен — fallback 7. Не 0:
+        // MeshPacket.hop_limit=0 в mesh.proto означает «без ретрансляции —
+        // только прямым соседям» (запрос не дойдёт до multi-hop цели).
+        let cfgHop = loraInfo?.hopLimit ?? 0
+        let hopLimit = cfgHop > 0 ? cfgHop : 7
         var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
         let n = buf.withUnsafeMutableBufferPointer {
             Int(meshc_enc_traceroute_request($0.baseAddress!, $0.count,
-                                             packetID, nodeNum, channel, 0))
+                                             packetID, nodeNum, channel, hopLimit))
         }
         guard n > 0 else {
             lastError = "MeshC: ошибка кодирования traceroute-запроса"
@@ -1613,7 +1904,8 @@ public final class MeshSession: ObservableObject {
                    unread: unreadCounts,
                    prefs: NodePrefs(favorites: favoriteNodes, ignored: ignoredNodes, muted: mutedNodes,
                                     notes: nodeNotes),
-                   manualPosition: manualPosition)
+                   manualPosition: manualPosition,
+                   showChannelPositions: showChannelPositions)
     }
 
     // MARK: Непрочитанные

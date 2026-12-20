@@ -164,9 +164,33 @@ public struct ChatMessage: Identifiable, Hashable, Codable {
     public var channelIndex: Int32
     /// id пакета сообщения, на которое это ответ (Data.reply_id; nil — обычный)
     public var replyID: UInt32? = nil
+    /// Геопозиция (сообщение POSITION_APP): широта/долгота в градусах и
+    /// высота в метрах; nil — обычное текстовое сообщение. У сообщения
+    /// геопозиции text — человекочитаемые координаты («📍 55.75234,
+    /// 37.61567 · 120 м»): поиск, копирование и пересылка работают как
+    /// обычно. Опциональные поля с дефолтом — старые файлы chats.json
+    /// (без полей) декодируются без изменений
+    public var latitude: Double? = nil
+    public var longitude: Double? = nil
+    public var altitude: Int32? = nil
 
     public var id: String {
         "\(fromNode)-\(packetID)-\(date.timeIntervalSince1970)"
+    }
+
+    /// Сообщение — геопозиция (POSITION_APP): тап открывает карту с точкой
+    public var isLocation: Bool { latitude != nil && longitude != nil }
+}
+
+/// Точка на карте (фокус по тапу на сообщение геопозиции): координаты
+/// в градусах. MapView центрируется на ней и рисует маркер
+public struct MapPoint: Hashable, Codable {
+    public var latitude: Double
+    public var longitude: Double
+
+    public init(latitude: Double, longitude: Double) {
+        self.latitude = latitude
+        self.longitude = longitude
     }
 }
 

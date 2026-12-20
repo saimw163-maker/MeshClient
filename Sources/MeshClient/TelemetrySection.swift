@@ -50,10 +50,13 @@ struct TelemetryInfoGrid: View {
                 infoRow("Напряжение", String(format: "%.2f V", voltage))
             }
             if let util = node.channelUtilization, util > 0 {
-                infoRow("Загрузка канала", String(format: "%.0f%%", util * 100))
+                // Прошивка шлёт значения в процентах 0–100 (замер на живом
+                // узле: chUtil=1.6–7.9) — показываем как есть, без ×100
+                // (паритет с официальным клиентом: 6.158 → «6.2%»)
+                infoRow("Загрузка канала", String(format: "%.1f%%", util))
             }
             if let airtime = node.airUtilTx, airtime > 0 {
-                infoRow("Эфирное время (Tx)", String(format: "%.1f%%", airtime * 100))
+                infoRow("Эфирное время (Tx)", String(format: "%.1f%%", airtime))
             }
             if let uptime = node.uptimeSeconds {
                 infoRow("Аптайм", TelemetryFormat.uptime(uptime))

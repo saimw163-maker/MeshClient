@@ -49,6 +49,23 @@ object MeshCBridge {
         packetId: Int, to: Int, channel: Int, hopLimit: Int
     ): ByteArray?
 
+    /** Геопозиция сообщением (POSITION_APP, portnum 3):
+        Data{portnum=POSITION_APP, payload=Position{latitude_i, longitude_i,
+        altitude, time}} — протокольно-родной формат позиции Meshtastic.
+        @param latI широта в единицах 1e-7 градуса (sfixed32)
+        @param lonI долгота в единицах 1e-7 градуса (sfixed32)
+        @param hasAlt писать ли поле altitude (иначе поле опускается)
+        @param time epoch-секунды (0 — поле опускается)
+        @param wantAck личное сообщение (ACK-статус доставки); broadcast — false
+        @param hopLimit 3 (как у текстовых сообщений) */
+    @JvmStatic external fun nativeEncodePositionMessage(
+        packetId: Int, to: Int, channel: Int,
+        latI: Int, lonI: Int,
+        hasAlt: Boolean, alt: Int,
+        time: Int,
+        wantAck: Boolean, hopLimit: Int
+    ): ByteArray?
+
     /** AdminMessage{set_channel} — установка канала. psk/name — null для defaults. */
     @JvmStatic external fun nativeEncodeAdminSetChannel(
         myNodeNum: Int, packetId: Int, index: Int, role: Int,
@@ -92,6 +109,25 @@ object MeshCBridge {
     @JvmStatic external fun nativeEncodeAdminRemoveFixedPosition(
         myNodeNum: Int, packetId: Int
     ): ByteArray?
+
+    /**
+     * Управление нодами: AdminMessage{field: uint32 nodeNum} — единый
+     * энкодер шести операций (номера полей — admin.proto, см. NodeOpField).
+     * Неизвестный adminField → null.
+     */
+    @JvmStatic external fun nativeEncodeAdminNodeOp(
+        myNodeNum: Int, packetId: Int, adminField: Int, nodeNum: Int
+    ): ByteArray?
+
+    /** Номера полей AdminMessage для операций над нодами (admin.proto) */
+    object NodeOpField {
+        const val REMOVE_BY_NODENUM = 38
+        const val SET_FAVORITE_NODE = 39
+        const val REMOVE_FAVORITE_NODE = 40
+        const val SET_IGNORED_NODE = 47
+        const val REMOVE_IGNORED_NODE = 48
+        const val TOGGLE_MUTED_NODE = 49
+    }
 
     // ---- Декодирование ----
 

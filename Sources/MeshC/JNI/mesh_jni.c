@@ -77,6 +77,33 @@ Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeTracerouteRequest(JNIEnv *env,
 }
 
 JNIEXPORT jbyteArray JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEncodePositionMessage(JNIEnv *env, jclass cls,
+                                                                  jint packetId, jint to,
+                                                                  jint channel,
+                                                                  jint latI, jint lonI,
+                                                                  jboolean hasAlt, jint alt,
+                                                                  jint time,
+                                                                  jboolean wantAck, jint hopLimit) {
+    (void)cls;
+    MeshcPositionMessage msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.packet_id = (uint32_t)packetId;
+    msg.to = (uint32_t)to;
+    msg.channel = (uint32_t)channel;
+    msg.latitude_i = (int32_t)latI;
+    msg.longitude_i = (int32_t)lonI;
+    msg.has_altitude = hasAlt ? true : false;
+    msg.altitude = (int32_t)alt;
+    msg.time = (uint32_t)time;
+    msg.want_ack = wantAck ? true : false;
+    msg.hop_limit = (uint32_t)hopLimit;
+
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    size_t n = meshc_enc_position_message(buf, sizeof(buf), &msg);
+    return n > 0 ? to_jbytes(env, buf, n) : NULL;
+}
+
+JNIEXPORT jbyteArray JNICALL
 Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminSetChannel(JNIEnv *env, jclass cls,
                                                                   jint myNodeNum, jint packetId,
                                                                   jint index, jint role,

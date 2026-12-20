@@ -59,9 +59,18 @@ import kotlin.math.roundToInt
  * чат; масштаб камеры: свой узел (открытие карты) и фокус-нода (переход
  * из карточки «На карте») — в центре при zoom=16 (запрос пользователя),
  * bounding box ×1.4 для «Показать все».
+ *
+ * focusPoint — точка геопозиции (тап по пузырю сообщения POSITION_APP
+ * в чате): имеет приоритет над фокус-нодой — карта центрируется на ней
+ * и рисуется красный маркер «Геопозиция».
  */
 @Composable
-fun MapScreen(version: Int, focusNodeNum: UInt?, onOpenChat: (UInt) -> Unit) {
+fun MapScreen(
+    version: Int,
+    focusNodeNum: UInt?,
+    focusPoint: Pair<Double, Double>? = null,
+    onOpenChat: (UInt) -> Unit,
+) {
     MeshtasticService.uiTick.value // подписка на тик в своём scope (см. NodesScreen)
     val service = MeshtasticService.instance ?: run {
         NotReadyPlaceholder()
@@ -131,7 +140,7 @@ fun MapScreen(version: Int, focusNodeNum: UInt?, onOpenChat: (UInt) -> Unit) {
     // список ссылок «равен» сам себе по значению, и LaunchedEffect с
     // ссылками не перезапустился бы при смене позиции ноды
     val markersKey = nodesWithGeo.map { Triple(it.num, it.latitude, it.longitude) }
-    LaunchedEffect(markersKey, session.myNodeNum, focusNodeNum) {
+    LaunchedEffect(markersKey, session.myNodeNum, focusNodeNum, focusPoint) {
         mapView.overlays.clear()
         // Трасса между своей нодой и выбранной (фокусной) — под маркерами
         addRouteLine(mapView, session, context, focusNodeNum)
@@ -169,6 +178,18 @@ fun MapScreen(version: Int, focusNodeNum: UInt?, onOpenChat: (UInt) -> Unit) {
             }
             mapView.overlays.add(marker)
         }
+        // Точка геопозиции (тап по пузырю POSITION_APP в чате): красный
+        // маркер-пин с подписью (паритет с macOS MapView: Annotation-пин)
+        focusPoint?.let { (lat, lon) ->
+            val marker = Marker(mapView)
+            val (icon, anchorV) = makeNodeIcon(context.resources, "Геопозиция",
+                                               COLOR_MARKER_FOCUS, true)
+            marker.setIcon(icon)
+            marker.setAnchor(0.5f, anchorV)
+            marker.position = GeoPoint(lat, lon)
+            marker.title = "Геопозиция"
+            mapView.overlays.add(marker)
+        }
         mapView.invalidate()
     }
 
@@ -186,7 +207,13 @@ fun MapScreen(version: Int, focusNodeNum: UInt?, onOpenChat: (UInt) -> Unit) {
     // координаты в настройках — карта следует за своей нодой); 3) ни
     // фокуса, ни своей позиции нет — «Показать все» при первом появлении
     // нод (вся mesh-сеть, как centerOnAll macOS)
-    LaunchedEffect(focusNodeNum, ownPosGrid, nodesWithGeo.isEmpty()) {
+    LaunchedEffect(focusNodeNum, focusPoint, ownPosGrid, nodesWithGeo.isEmpty()) {
+        // Точка геопозиции (из чата) имеет приоритет над фокусом-нодой
+        if (focusPoint != null) {
+            Diagnostics.log("map: effect point — lat=${focusPoint.first} lon=${focusPoint.second}")
+            centerOnZoom(mapView, focusPoint.first, focusPoint.second, NODE_ZOOM, mode = "point")
+            return@LaunchedEffect
+        }
         val focus = focusNodeNum?.let { session.node(it) }
         if (focus != null && focus.hasValidPosition) {
             // Диагностика: кто такой focus и что читает эффект

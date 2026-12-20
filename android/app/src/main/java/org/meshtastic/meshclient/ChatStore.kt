@@ -32,6 +32,9 @@ class ChatStore(private val file: File) {
         /** Настройка «GPS телефона для своей ноды» (Настройки → Координаты):
             переживает перезапуск, сервис автостартит локатор при включении */
         var phoneGpsEnabled: Boolean = false
+        /** Показ позиционных рассылок каналов как сообщений в чатах каналов
+            (Настройки → Геопозиции в чатах); по умолчанию выключено */
+        var showChannelPositions: Boolean = false
     }
 
     fun load(): Archive {
@@ -93,6 +96,7 @@ class ChatStore(private val file: File) {
                 }
             }
             archive.phoneGpsEnabled = root.optBoolean("phoneGpsEnabled", false)
+            archive.showChannelPositions = root.optBoolean("showChannelPositions", false)
         } catch (e: Exception) {
             Diagnostics.log("ChatStore: load error: ${e.message}")
         }
@@ -142,6 +146,7 @@ class ChatStore(private val file: File) {
                 root.put("manualPosition", mpObj)
             }
             if (archive.phoneGpsEnabled) root.put("phoneGpsEnabled", true)
+            if (archive.showChannelPositions) root.put("showChannelPositions", true)
             file.parentFile?.mkdirs()
             file.writeText(root.toString())
         } catch (e: Exception) {
@@ -163,6 +168,11 @@ class ChatStore(private val file: File) {
             o.put("status", m.status.ordinal)
             o.put("channelIndex", m.channelIndex)
             if (m.replyID != null) o.put("replyID", m.replyID!!.toLong())
+            // Геопозиция (POSITION_APP): координаты и высота; у обычных
+            // сообщений поля отсутствуют — старые файлы читаются как есть
+            m.latitude?.let { o.put("lat", it) }
+            m.longitude?.let { o.put("lon", it) }
+            m.altitude?.let { o.put("alt", it) }
             arr.put(o)
         }
         return arr
@@ -182,6 +192,9 @@ class ChatStore(private val file: File) {
                     status = MessageStatus.entries.getOrElse(o.optInt("status", 1)) { MessageStatus.Delivered },
                     channelIndex = o.optInt("channelIndex", 0),
                     replyID = if (o.has("replyID")) o.getLong("replyID").toUInt() else null,
+                    latitude = if (o.has("lat")) o.getDouble("lat") else null,
+                    longitude = if (o.has("lon")) o.getDouble("lon") else null,
+                    altitude = if (o.has("alt")) o.getInt("alt") else null,
                 )
             )
         }

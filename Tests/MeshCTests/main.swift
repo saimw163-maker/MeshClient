@@ -486,7 +486,8 @@ func testDecodeExtendedNodeInfo() throws {
     var metrics = DeviceMetrics()
     metrics.batteryLevel = 87
     metrics.voltage = Float(4.05)
-    metrics.channelUtilization = Float(0.12)
+    // Масштаб прошивки 2.7.x: проценты 0–100 (не доли 0–1) — как chUtil на живом узле
+    metrics.channelUtilization = Float(6.158)
     var user = User()
     user.longName = "test-node"
     user.role = .router
@@ -517,7 +518,7 @@ func testDecodeExtendedNodeInfo() throws {
     check(evt.has_device_metrics, "device_metrics flag")
     expectEqual(evt.battery_level, UInt32(87), "battery_level")
     expectEqual(evt.voltage, Float(4.05), "voltage")
-    expectEqual(evt.channel_utilization, Float(0.12), "channel_utilization")
+    expectEqual(evt.channel_utilization, Float(6.158), "channel_utilization")
     expectEqual(evt.role, Int32(2), "role (router)")
     expectEqual(evt.hw_model, Int32(1), "hw_model (tloraV2)")
     expectEqual(evt.node_channel, UInt32(3), "node_channel")
@@ -655,13 +656,15 @@ func testTelemetryCrossValidation() throws {
         return evt
     }
 
-    // DeviceMetrics{battery=87, voltage=4.05, channel_util=0.123,
-    // air_util=0.032, uptime=9370} + Telemetry.time
+    // DeviceMetrics{battery=87, voltage=4.05, channel_util=6.158,
+    // air_util=1.319, uptime=9370} + Telemetry.time (проценты 0–100)
     var dev = DeviceMetrics()
     dev.batteryLevel = 87
     dev.voltage = 4.05
-    dev.channelUtilization = 0.123
-    dev.airUtilTx = 0.032
+    // Масштаб прошивки 2.7.x: channel_utilization/air_util_tx в процентах
+    // 0–100 (не долях 0–1) — сверено с живым узлом и официальным клиентом
+    dev.channelUtilization = 6.158
+    dev.airUtilTx = 1.319
     dev.uptimeSeconds = 9370
     var tel = Telemetry()
     tel.time = 1734400000
@@ -674,8 +677,8 @@ func testTelemetryCrossValidation() throws {
     check(evt.has_device_metrics, "tel device: has_device_metrics")
     expectEqual(evt.battery_level, UInt32(87), "tel device: battery")
     check(abs(evt.voltage - 4.05) < 1e-4, "tel device: voltage \(evt.voltage)")
-    check(abs(evt.channel_utilization - 0.123) < 1e-4, "tel device: channel_utilization")
-    check(abs(evt.air_util_tx - 0.032) < 1e-4, "tel device: air_util_tx")
+    check(abs(evt.channel_utilization - 6.158) < 1e-4, "tel device: channel_utilization")
+    check(abs(evt.air_util_tx - 1.319) < 1e-4, "tel device: air_util_tx")
     check(evt.has_uptime_seconds, "tel device: has_uptime_seconds")
     expectEqual(evt.uptime_seconds, UInt32(9370), "tel device: uptime")
 
@@ -853,6 +856,74 @@ func testTracerouteCrossValidation() throws {
     check(okEmpty, "traceroute empty response decoded")
     check(evtEmpty.has_route_discovery, "traceroute empty: has_route_discovery")
     expectEqual(evtEmpty.route_count, UInt8(0), "traceroute empty: route_count")
+}
+
+func testPositionMessageCrossValidation() throws {
+    // Кодирование: MeshC → SwiftProtobuf (ToRadio → MeshPacket → Data → Position)
+    var buf = [UInt8](repeating: 0, count: 128)
+    let n = buf.withUnsafeMutableBufferPointer { b -> Int in
+        var msg = MeshcPositionMessage()
+        msg.packet_id = 42
+        msg.to = 777
+        msg.channel = 1
+        msg.latitude_i = 532443100   // 53.2443100°
+        msg.longitude_i = 501858300  // 50.1858300°
+        msg.has_altitude = true
+        msg.altitude = 120
+        msg.time = 1735000000
+        msg.want_ack = true
+        msg.hop_limit = 3
+        return Int(meshc_enc_position_message(b.baseAddress!, b.count, &msg))
+    }
+    check(n > 0, "position message encoded")
+    let toRadio = try ToRadio(serializedBytes: Array(buf.prefix(Int(n))))
+    guard case .some(.packet(let pkt))? = toRadio.payloadVariant else {
+        failures.append("position: ожидали packet")
+        return
+    }
+    expectEqual(pkt.to, UInt32(777), "position: to")
+    expectEqual(pkt.id, UInt32(42), "position: id")
+    expectEqual(pkt.channel, UInt32(1), "position: channel")
+    check(pkt.wantAck, "position: want_ack (личный чат — статус доставки)")
+    expectEqual(pkt.hopLimit, UInt32(3), "position: hop_limit")
+    guard case .some(.decoded(let data))? = pkt.payloadVariant else {
+        failures.append("position: ожидали decoded")
+        return
+    }
+    expectEqual(data.portnum, PortNum.positionApp, "position: portnum")
+    let pos = try Position(serializedBytes: [UInt8](data.payload))
+    expectEqual(pos.latitudeI, Int32(532443100), "position: latitude_i")
+    expectEqual(pos.longitudeI, Int32(501858300), "position: longitude_i")
+    expectEqual(pos.altitude, Int32(120), "position: altitude")
+    expectEqual(pos.time, UInt32(1735000000), "position: time")
+
+    // Round-trip: отрицательные координаты (юг/запад), отрицательная
+    // высота (varint 64-бит), time=0 — поле опускается (proto3)
+    var pos2 = Position()
+    pos2.latitudeI = -532443100
+    pos2.longitudeI = -501858300
+    pos2.altitude = -40
+    var data2 = DataMessage()
+    data2.portnum = .positionApp
+    data2.payload = try pos2.serializedData()
+    var pkt2 = MeshPacket()
+    pkt2.id = 31
+    pkt2.from = 777
+    pkt2.to = MESHC_BROADCAST_ADDR
+    pkt2.decoded = data2
+    var fr2 = FromRadio()
+    fr2.payloadVariant = .packet(pkt2)
+    let bytes2 = [UInt8](try fr2.serializedData())
+    var evt2 = MeshcFromRadioEvent()
+    let ok2 = bytes2.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytes2.count, &evt2)
+    }
+    check(ok2, "position negative: decode ok")
+    check(evt2.has_pos_payload, "position negative: has_pos_payload")
+    expectEqual(evt2.pos_latitude_i, Int32(-532443100), "position negative: latitude_i")
+    expectEqual(evt2.pos_longitude_i, Int32(-501858300), "position negative: longitude_i")
+    check(evt2.has_pos_altitude, "position negative: has_pos_altitude")
+    expectEqual(evt2.pos_altitude, Int32(-40), "position negative: altitude")
 }
 
 func testReactionCodecRoundTrip() throws {
@@ -1237,6 +1308,26 @@ func testChatStoreManualPositionPersistence() throws {
     check(store.load().manualPosition == nil, "ChatStore: сброшенная позиция — nil")
 }
 
+func testChatStoreShowChannelPositionsPersistence() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("MeshClientTests-\(UUID().uuidString)", isDirectory: true)
+    let store = ChatStore(fileURL: dir.appendingPathComponent("chats.json"))
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Файла нет / старое формат без поля — по умолчанию выключено
+    check(store.load().showChannelPositions == false, "ChatStore: по умолчанию выключено")
+
+    // Включить → переживает «перезапуск» (новая загрузка из файла)
+    store.save(direct: [:], channels: [:], reactions: [:], unread: [:],
+               prefs: NodePrefs(), showChannelPositions: true)
+    check(store.load().showChannelPositions == true, "ChatStore: настройка восстановлена")
+
+    // Выключить → после перезапуска снова выключено
+    store.save(direct: [:], channels: [:], reactions: [:], unread: [:],
+               prefs: NodePrefs(), showChannelPositions: false)
+    check(store.load().showChannelPositions == false, "ChatStore: выключенная настройка")
+}
+
 // ---- main ----
 
 print("MeshCTests: прогон C-ядра протокола")
@@ -1257,6 +1348,7 @@ runTest("decode: config sections (lora/position/bluetooth)") { try testDecodeCon
 runTest("decode: POSITION_APP payload") { try testDecodePositionApp() }
 runTest("decode: TELEMETRY_APP ↔ SwiftProtobuf (device/env/power)") { try testTelemetryCrossValidation() }
 runTest("decode: TRACEROUTE_APP ↔ SwiftProtobuf (запрос/маршрут)") { try testTracerouteCrossValidation() }
+runTest("encode/decode: POSITION_APP геопозиция ↔ SwiftProtobuf") { try testPositionMessageCrossValidation() }
 runTest("decode: reply_id Swift→MeshC") { try testDecodeReplyId() }
 runTest("codec: tapback reaction round-trip") { try testReactionCodecRoundTrip() }
 runTest("codec: admin encoders ↔ SwiftProtobuf (этап 2)") { try testAdminEncodersCrossValidation() }
@@ -1266,6 +1358,7 @@ runTest("GeoMath: расстояния/пеленги/роза ветров") { 
 runTest("MeshNode.hasValidPosition: (0,0)/nil/реальные координаты") { testNodeHasValidPosition() }
 runTest("ManualPosition: Codable round-trip") { try testManualPositionCodableRoundTrip() }
 runTest("ChatStore: персист ручной позиции (рестартоустойчивость)") { try testChatStoreManualPositionPersistence() }
+runTest("ChatStore: персист настройки показа позиционных рассылок каналов") { try testChatStoreShowChannelPositionsPersistence() }
 
 print("")
 print("Проверок выполнено: \(checksRun)")

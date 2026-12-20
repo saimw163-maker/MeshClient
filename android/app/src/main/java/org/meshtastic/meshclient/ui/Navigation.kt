@@ -67,6 +67,10 @@ fun MeshClientApp() {
     var chatStack by remember { mutableStateOf(listOf<ChatScreen>()) }
     // Фокус-нода карты («На карте» из панели информации о ноде)
     var mapFocusNodeNum by remember { mutableStateOf<UInt?>(null) }
+    // Точка геопозиции карты (тап по пузырю сообщения POSITION_APP в чате):
+    // карта центрируется на ней и рисует маркер «Геопозиция»; фокус-нода
+    // при этом сбрасывается
+    var mapFocusPoint by remember { mutableStateOf<Pair<Double, Double>?>(null) }
 
     // Системная кнопка «назад»: сначала закрыть верхний чат (переход на
     // предыдущий экран — вкладку под чатом), на корневом экране — выход
@@ -103,12 +107,27 @@ fun MeshClientApp() {
                 onShowOnMap = { num ->
                     chatStack = emptyList()
                     mapFocusNodeNum = num
+                    mapFocusPoint = null
+                    tab = Tab.Map
+                },
+                onShowPointOnMap = { lat, lon ->
+                    chatStack = emptyList()
+                    mapFocusNodeNum = null
+                    mapFocusPoint = lat to lon
                     tab = Tab.Map
                 },
             ) {
                 chatStack = chatStack.dropLast(1)
             }
-            is ChatScreen.Group -> GroupChatScreen(currentChat.channelIndex, version) {
+            is ChatScreen.Group -> GroupChatScreen(
+                currentChat.channelIndex, version,
+                onShowPointOnMap = { lat, lon ->
+                    chatStack = emptyList()
+                    mapFocusNodeNum = null
+                    mapFocusPoint = lat to lon
+                    tab = Tab.Map
+                },
+            ) {
                 chatStack = chatStack.dropLast(1)
             }
         }
@@ -180,11 +199,12 @@ fun MeshClientApp() {
                 Tab.Channels -> ChannelsScreen(version) { channelIndex ->
                     chatStack = chatStack + ChatScreen.Group(channelIndex)
                 }
-                Tab.Map -> MapScreen(version, mapFocusNodeNum) { nodeNum ->
+                Tab.Map -> MapScreen(version, mapFocusNodeNum, mapFocusPoint) { nodeNum ->
                     // Тап по маркеру: подсветить ноду красным + открыть чат
                     // (паритет с macOS: тап по аннотации → mapFocusNodeNum
                     // + selection .node)
                     mapFocusNodeNum = nodeNum
+                    mapFocusPoint = null
                     chatStack = chatStack + ChatScreen.Personal(nodeNum)
                 }
                 Tab.Settings -> SettingsScreen(version)

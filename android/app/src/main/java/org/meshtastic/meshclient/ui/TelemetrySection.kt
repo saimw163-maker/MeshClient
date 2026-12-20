@@ -75,10 +75,15 @@ fun TelemetryInfoRows(node: MeshNode, labelFontSize: TextUnit = 12.sp) {
         if (it > 0f) TelemetryLine("Напряжение", String.format(Locale.US, "%.2f V", it), labelFontSize)
     }
     node.channelUtilization?.let {
-        if (it > 0f) TelemetryLine("Загрузка канала", "${(it * 100).toInt()}%", labelFontSize)
+        // Прошивка шлёт значения в процентах 0–100 (замер на живом узле:
+        // chUtil=1.6–7.9) — показываем как есть, без ×100 (паритет с
+        // официальным клиентом: 6.158 → «6.2%»)
+        if (it > 0f) TelemetryLine("Загрузка канала",
+            String.format(Locale.US, "%.1f%%", it), labelFontSize)
     }
     node.airUtilTx?.let {
-        if (it > 0f) TelemetryLine("Эфирное время (Tx)", "${(it * 100).toInt()}%", labelFontSize)
+        if (it > 0f) TelemetryLine("Эфирное время (Tx)",
+            String.format(Locale.US, "%.1f%%", it), labelFontSize)
     }
     node.uptimeSeconds?.let { TelemetryLine("Аптайм", formatUptime(it), labelFontSize) }
     node.telemetry?.let { tel ->

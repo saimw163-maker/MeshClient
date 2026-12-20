@@ -1,4 +1,5 @@
 import SwiftUI
+import MeshClientCore
 
 /// Тема приложения (Настройки → «Внешний вид», ⌘,) — зеркало Android
 /// AppTheme (Настройки → «Внешний вид»): Системная / Светлая / Тёмная.
@@ -32,6 +33,7 @@ enum AppTheme: String, CaseIterable, Identifiable {
 /// Единственная настройка прикладного уровня (настройки рации — в
 /// DeviceSettingsView, доступном из панели устройства).
 struct SettingsView: View {
+    @EnvironmentObject var session: MeshSession
     @AppStorage("appTheme") private var appTheme: AppTheme = .system
     @State private var showDiagnostics = false
 
@@ -48,6 +50,21 @@ struct SettingsView: View {
                 Text("Применяется мгновенно: окно, пузыри чатов и фон "
                    + "в стиле Telegram следуют выбранной теме. «Системная» "
                    + "переключается вместе с темой macOS.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section("Чаты") {
+                Toggle("Показывать позиционные рассылки каналов", isOn: Binding(
+                    get: { session.showChannelPositions },
+                    set: { session.setShowChannelPositions($0) }
+                ))
+                Text("Выключено (по умолчанию): позиции, которые рации других "
+                   + "узлов транслируют в канал (LongFast и др.), обновляют их "
+                   + "координаты на карте, но не создают сообщения в чатах "
+                   + "каналов — как в официальном клиенте Meshtastic. Личные "
+                   + "позиции (отправленные в личный чат) показываются всегда.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

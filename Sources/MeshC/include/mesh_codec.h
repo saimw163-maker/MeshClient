@@ -184,6 +184,30 @@ size_t meshc_enc_traceroute_request(uint8_t *buf, size_t cap,
                                     uint32_t packet_id, uint32_t to,
                                     uint32_t channel, uint32_t hop_limit);
 
+/* ---- Геопозиция (POSITION_APP, portnum 3) ----
+   Сообщение «getLocation»: Data{portnum=POSITION_APP,
+   payload=Position{latitude_i=1 sfixed32, longitude_i=2 sfixed32,
+   altitude=3 int32, time=4 fixed32 (epoch-секунды)}} — протокольно-родной
+   формат: остальные клиенты Meshtastic распознают пакет как позицию.
+   to = номер ноды (личное сообщение; want_ack для статуса доставки)
+   или MESHC_BROADCAST_ADDR (канал; want_ack=false — broadcast не
+   подтверждают, паритет с текстовыми сообщениями канала). */
+typedef struct {
+    uint32_t packet_id;   /* id пакета (корреляция ACK/NAK) */
+    uint32_t to;          /* номер ноды или MESHC_BROADCAST_ADDR */
+    uint32_t channel;     /* индекс канала */
+    int32_t latitude_i;   /* широта, единицы 1e-7 градуса */
+    int32_t longitude_i;  /* долгота, единицы 1e-7 градуса */
+    bool has_altitude;
+    int32_t altitude;     /* высота, метры */
+    uint32_t time;        /* время, epoch-секунды (0 = поле опускается) */
+    bool want_ack;
+    uint32_t hop_limit;
+} MeshcPositionMessage;
+
+/* ToRadio { packet: MeshPacket { decoded: Data { POSITION_APP, Position } } } */
+size_t meshc_enc_position_message(uint8_t *buf, size_t cap, const MeshcPositionMessage *msg);
+
 /* ---- Декодирование FromRadio ---- */
 
 /* Типы событий FromRadio. Именно #define, а не C-enum: Swift-импортёр

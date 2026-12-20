@@ -21,6 +21,10 @@ struct ChatArchive: Codable {
     /// координаты из настроек переживали перезапуск приложения (опционально:
     /// в старых файлах формата поле отсутствует).
     var manualPosition: ManualPosition? = nil
+    /// Показ позиционных рассылок каналов как сообщений в чатах каналов
+    /// (по умолчанию выключено). Опционально: в старых файлах формата
+    /// поле отсутствует (nil = выключено).
+    var showChannelPositions: Bool? = nil
 }
 
 /// Пользовательские настройки нод (локальные + зеркалируются на рацию
@@ -50,6 +54,9 @@ public struct LoadedArchive {
     var nodePrefs = NodePrefs()
     /// Восстановленная ручная позиция (nil — не задавалась/сброшена)
     public var manualPosition: ManualPosition? = nil
+    /// Восстановленная настройка показа позиционных рассылок каналов
+    /// (старые файлы без поля → false)
+    public var showChannelPositions: Bool = false
 }
 
 /// Простое хранилище истории чатов в JSON (Application Support/MeshClient)
@@ -108,6 +115,7 @@ public final class ChatStore {
                     }
                 }
                 loaded.manualPosition = archive.manualPosition
+                loaded.showChannelPositions = archive.showChannelPositions ?? false
                 return loaded
             }
 
@@ -128,7 +136,8 @@ public final class ChatStore {
 
     public func save(direct: [UInt32: [ChatMessage]], channels: [Int32: [ChatMessage]],
                      reactions: [String: [Reaction]], unread: [String: Int],
-                     prefs: NodePrefs, manualPosition: ManualPosition? = nil) {
+                     prefs: NodePrefs, manualPosition: ManualPosition? = nil,
+                     showChannelPositions: Bool = false) {
         queue.async { [fileURL] in
             var archive = ChatArchive()
             archive.direct = Dictionary(uniqueKeysWithValues: direct.map { (String($0.key), $0.value) })
@@ -141,6 +150,7 @@ public final class ChatStore {
             archive.nodeNotes = prefs.notes.isEmpty ? nil
                 : Dictionary(uniqueKeysWithValues: prefs.notes.map { (String($0.key), $0.value) })
             archive.manualPosition = manualPosition
+            archive.showChannelPositions = showChannelPositions ? true : nil
             guard let data = try? JSONEncoder.isoDate.encode(archive) else { return }
             try? data.write(to: fileURL, options: .atomic)
         }

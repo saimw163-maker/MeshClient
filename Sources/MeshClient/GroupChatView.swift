@@ -18,6 +18,13 @@ struct GroupChatView: View {
     @State private var searchText = ""
     /// Сообщение, которое пересылаем (sheet выбора назначения)
     @State private var forwardTarget: ChatMessage?
+    /// Сообщение, которое удаляем из локальной истории (подтверждение alert)
+    @State private var deleteTarget: ChatMessage?
+    @State private var showDeleteConfirm = false
+    /// Очистка всей истории канала (локально; подтверждение alert)
+    @State private var showClearConfirm = false
+    /// Подтверждение отправки геопозиции (📍 в строке ввода)
+    @State private var showSendPositionConfirm = false
 
     private var channelInfo: ChannelInfo {
         session.channels[channelIndex] ?? ChannelInfo(index: channelIndex,
@@ -78,7 +85,14 @@ struct GroupChatView: View {
                                                              targetPacketID: message.packetID,
                                                              emoji: emoji)
                                 },
-                                onForward: { forwardTarget = message }
+                                onForward: { forwardTarget = message },
+                                onOpenMap: message.isLocation ? {
+                                    openMapAt(message)
+                                } : nil,
+                                onDelete: {
+                                    deleteTarget = message
+                                    showDeleteConfirm = true
+                                }
                             )
                             .id(message.id)
                         }
@@ -116,6 +130,13 @@ struct GroupChatView: View {
             }
             .help("Поиск по сообщениям канала")
             Button {
+                showClearConfirm = true
+            } label: {
+                Label("Очистить историю канала…", systemImage: "trash")
+            }
+            .help("Удалить всю историю канала на этом устройстве (локально)")
+            .disabled(messages.isEmpty)
+            Button {
                 showEditor = true
             } label: {
                 Label("Редактировать канал", systemImage: "pencil")
@@ -129,6 +150,41 @@ struct GroupChatView: View {
         .sheet(item: $forwardTarget) { message in
             ForwardSheet(message: message)
                 .environmentObject(session)
+        }
+        .alert("Удалить сообщение?", isPresented: $showDeleteConfirm) {
+            Button("Отмена", role: .cancel) {}
+            Button("Удалить", role: .destructive) {
+                if let message = deleteTarget {
+                    session.deleteMessage(message, toChannel: channelIndex)
+                }
+                deleteTarget = nil
+            }
+        } message: {
+            Text("Сообщение исчезнет только из истории на этом устройстве. Протокол Meshtastic не передаёт удаления — на других устройствах оно останется.")
+        }
+        .alert("Очистить историю канала?", isPresented: $showClearConfirm) {
+            Button("Отмена", role: .cancel) {}
+            Button("Очистить", role: .destructive) {
+                session.clearConversation(channelIndex: channelIndex)
+            }
+        } message: {
+            Text("Вся история канала на этом устройстве будет удалена. На других устройствах сообщения останутся.")
+        }
+        .alert("Отправить геопозицию?", isPresented: $showSendPositionConfirm) {
+            Button("Отмена", role: .cancel) {}
+            Button("Отправить") {
+                session.sendPosition(toChannel: channelIndex)
+            }
+        } message: {
+            if let pos = session.effectivePosition {
+                Text("Вы хотите отправить своё местонахождение?\n\n"
+                   + "Будут переданы координаты: "
+                   + String(format: "%.5f, %.5f", pos.lat, pos.lon)
+                   + "\n\nКоординаты увидят ВСЕ участники канала.")
+            } else {
+                Text("Вы хотите отправить своё местонахождение?\n\n"
+                   + "Координаты увидят ВСЕ участники канала.")
+            }
         }
     }
 
@@ -179,6 +235,19 @@ struct GroupChatView: View {
 
     private var inputBar: some View {
         HStack(spacing: 8) {
+            Button {
+                if session.effectivePosition != nil {
+                    showSendPositionConfirm = true
+                } else {
+                    // Без позиции диалог не показываем — ошибка в статусе
+                    session.sendPosition(toChannel: channelIndex)
+                }
+            } label: {
+                Image(systemName: "mappin.and.ellipse")
+            }
+            .buttonStyle(.borderless)
+            .help("Отправить геопозицию в канал (POSITION_APP)")
+            .disabled(session.state != .connected)
             Button {
                 showEmojiPicker.toggle()
             } label: {
@@ -233,5 +302,13 @@ struct GroupChatView: View {
         session.sendText(toChannel: channelIndex, text: text, replyToID: replyTarget?.packetID)
         replyTarget = nil
         draft = ""
+    }
+
+    /// Тап по пузырю геопозиции: карта с центрированием на точке сообщения
+    private func openMapAt(_ message: ChatMessage) {
+        guard let lat = message.latitude, let lon = message.longitude else { return }
+        session.mapFocusPoint = MapPoint(latitude: lat, longitude: lon)
+        session.mapFocusNodeNum = nil
+        session.selection = .map
     }
 }

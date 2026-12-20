@@ -117,7 +117,14 @@ class SessionPipelineTest {
             u32(7, 75)
         }.toByteArray()
         val telEnv = WireWriter().apply { bytes(3, envMetrics) }.toByteArray()
+        val beforeEnv = session.node(999u)
         session.handleFromRadioBytes(telemetryPacket(from = 999u, telemetry = telEnv))
+        val afterEnv = session.node(999u)
+        // Экземпляр ноды ЗАМЕНЯЕТСЯ (копия), а не мутируется на месте:
+        // Compose strong skipping перерисовывает открытую карточку ноды
+        // только при изменении параметра-экземпляра ( регрессия: телеметрия
+        // не появлялась в открытой карточке при in-place мутации)
+        assertTrue(beforeEnv !== afterEnv)
 
         val tel = session.node(999u)!!.telemetry
         assertNotNull(tel)
@@ -312,15 +319,24 @@ class SessionPipelineTest {
 
     @Test
     fun testPhoneGpsDisableRestoresManual() {
-        // При выключении GPS телефона ручная позиция возвращается своей ноде
+        // При выключении GPS телефона ручная позиция возвращается своей ноде;
+        // переключение GPS НЕ сбивает ручные координаты из настроек
         session.handleConnectionChanged(true)
         session.handleFromRadioBytes(myInfoPacket(42u))
         session.setFixedPosition(latitude = 55.0, longitude = 37.0, altitude = null)
+        // ВКЛ GPS — ручные координаты не сбиваются
         session.setPhoneGpsEnabled(true)
+        assertNotNull(session.manualPosition) // вкл GPS не сбивает ручные координаты
+        assertEquals(55.0, session.manualPosition!!.latitude, 1e-9)
         session.updatePhoneGpsFix(latitude = 56.5, longitude = 38.5, accuracy = 10f)
         assertEquals(56.5, session.node(42u)!!.latitude!!, 1e-9)
+        assertNotNull(session.manualPosition) // фикс GPS не сбивает ручные координаты
+        // ВЫКЛ GPS — ручные координаты не сбиваются и восстанавливаются ноде
         session.setPhoneGpsEnabled(false)
         assertNull(session.phoneGpsFix)
+        assertNotNull(session.manualPosition) // выкл GPS не сбивает ручные координаты
+        assertEquals(55.0, session.manualPosition!!.latitude, 1e-9)
+        assertEquals(37.0, session.manualPosition!!.longitude, 1e-9)
         assertEquals(55.0, session.node(42u)!!.latitude!!, 1e-9) // ручная восстановлена
         assertEquals(55.0, session.effectivePosition()!!.first, 1e-9)
     }
@@ -350,6 +366,294 @@ class SessionPipelineTest {
         assertEquals(1, msgs.size)
         assertEquals("note to self", msgs[0].text)
         assertEquals(MessageStatus.Delivered, msgs[0].status)
+    }
+
+    @Test
+    fun testSendPositionViaJni() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        // Ручная позиция (приоритет manual → рация — та же семантика,
+        // что у effectivePosition/карты)
+        session.setFixedPosition(latitude = 55.7558, longitude = 37.6173, altitude = 200)
+        sent.clear()
+        assertTrue(session.sendPosition(1234u))
+        assertEquals(1, sent.size)
+
+        // ToRadio → FromRadio → JNI decode → проверка полей
+        val fromRadio = wrapToRadioAsFromRadio(sent[0])
+        val json = MeshCBridge.nativeDecodeFromRadio(fromRadio)
+        assertNotNull("закодированный пакет должен декодироваться", json)
+        val event = MeshEventParser.parse(json!!)
+        assertTrue(event is MeshEvent.MeshPacketEvent)
+        val pkt = event as MeshEvent.MeshPacketEvent
+        assertEquals(1234u, pkt.to)
+        assertEquals(3u, pkt.portnum) // POSITION_APP
+        assertTrue(pkt.hasPosPayload)
+        assertEquals(557558000, pkt.posLatitudeI!!)  // 55.7558° в 1e-7
+        assertEquals(376173000, pkt.posLongitudeI!!) // 37.6173° в 1e-7
+        assertEquals(200, pkt.posAltitude)
+
+        // Состояние сессии: сообщение геопозиции со статусом Sending
+        // (личный чат — want_ack=true, ACK придёт отдельно)
+        val msgs = session.conversation(1234u)
+        assertEquals(1, msgs.size)
+        val msg = msgs[0]
+        assertTrue(msg.isLocation)
+        assertEquals(55.7558, msg.latitude!!, 1e-9)
+        assertEquals(37.6173, msg.longitude!!, 1e-9)
+        assertEquals(200, msg.altitude)
+        assertEquals(MessageStatus.Sending, msg.status)
+        assertEquals("📍 55.75580, 37.61730 · 200 м", msg.text)
+
+        // Routing ACK для этого пакета → Delivered
+        val ack = routingPacket(requestID = msg.packetID, errorReason = null)
+        session.handleFromRadioBytes(ack)
+        assertEquals(MessageStatus.Delivered, session.conversation(1234u)[0].status)
+    }
+
+    @Test
+    fun testSendPositionToChannelViaJni() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        session.setFixedPosition(latitude = 55.7558, longitude = 37.6173, altitude = null)
+        sent.clear()
+        assertTrue(session.sendPosition(2))
+        assertEquals(1, sent.size)
+
+        val fromRadio = wrapToRadioAsFromRadio(sent[0])
+        val json = MeshCBridge.nativeDecodeFromRadio(fromRadio)
+        assertNotNull(json)
+        val pkt = MeshEventParser.parse(json!!) as MeshEvent.MeshPacketEvent
+        assertEquals(0xFFFFFFFFu, pkt.to) // broadcast
+        assertEquals(2, pkt.channel.toInt())
+        assertEquals(3u, pkt.portnum)
+        assertTrue(pkt.hasPosPayload)
+        assertNull("высота не задана — поле опускается", pkt.posAltitude)
+
+        // Broadcast: статус сразу «доставлено» (ACK не ждём — как у текста канала)
+        val msgs = session.channelConversation(2)
+        assertEquals(1, msgs.size)
+        assertTrue(msgs[0].isLocation)
+        assertEquals(MessageStatus.Delivered, msgs[0].status)
+        assertEquals("📍 55.75580, 37.61730", msgs[0].text)
+    }
+
+    @Test
+    fun testIncomingPositionMessage() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+
+        // Личный POSITION_APP от ноды 777 → сообщение геопозиции в личный чат
+        session.handleFromRadioBytes(
+            positionPacket(from = 777u, to = 7u, id = 100u, channel = 0u,
+                           latI = 557558000, lonI = 376173000, alt = 200))
+        val msgs = session.conversation(777u)
+        assertEquals(1, msgs.size)
+        val msg = msgs[0]
+        assertTrue(msg.isLocation)
+        assertTrue(msg.isIncoming)
+        assertEquals(55.7558, msg.latitude!!, 1e-9)
+        assertEquals(37.6173, msg.longitude!!, 1e-9)
+        assertEquals(200, msg.altitude)
+        assertEquals("📍 55.75580, 37.61730 · 200 м", msg.text)
+        // Непрочитанные: разговор не открыт
+        assertEquals(1, session.unreadCount("node:777"))
+
+        // Дедупликация: та же нода + те же координаты в течение 5 минут —
+        // не добавляем повторно (авто-рассылка/дубликат доставки)
+        session.handleFromRadioBytes(
+            positionPacket(from = 777u, to = 7u, id = 101u, channel = 0u,
+                           latI = 557558000, lonI = 376173000, alt = 200))
+        assertEquals(1, session.conversation(777u).size)
+
+        // Новые координаты — новое сообщение
+        session.handleFromRadioBytes(
+            positionPacket(from = 777u, to = 7u, id = 102u, channel = 0u,
+                           latI = 557600000, lonI = 376200000, alt = null))
+        assertEquals(2, session.conversation(777u).size)
+        assertTrue(session.conversation(777u)[1].isLocation)
+        assertNull(session.conversation(777u)[1].altitude)
+
+        // Broadcast POSITION_APP → сообщение в чат канала (канал 2) —
+        // только при включённой настройке показа рассылок каналов
+        session.setShowChannelPositions(true)
+        session.handleFromRadioBytes(
+            positionPacket(from = 888u, to = 0xFFFFFFFFu, id = 103u, channel = 2u,
+                           latI = 557500000, lonI = 376100000, alt = null))
+        val chanMsgs = session.channelConversation(2)
+        assertEquals(1, chanMsgs.size)
+        assertTrue(chanMsgs[0].isLocation)
+        assertEquals(888u, chanMsgs[0].fromNode)
+        assertEquals(2, chanMsgs[0].channelIndex)
+
+        // (0,0) — GPS без фикса: сообщение не создаётся
+        session.handleFromRadioBytes(
+            positionPacket(from = 999u, to = 7u, id = 104u, channel = 0u,
+                           latI = 0, lonI = 0, alt = null))
+        assertTrue(session.conversation(999u).isEmpty())
+    }
+
+    @Test
+    fun testDeleteMessageLocal() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+
+        // Два сообщения в личном чате
+        session.handleFromRadioBytes(textPacket(from = 777u, to = 7u, id = 100u, channel = 0u, text = "первое"))
+        session.handleFromRadioBytes(textPacket(from = 777u, to = 7u, id = 101u, channel = 0u, text = "второе"))
+        assertEquals(2, session.conversation(777u).size)
+
+        // Удаление первого — остальная история сохраняется
+        val first = session.conversation(777u)[0]
+        session.deleteMessage(first, 777u)
+        val remaining = session.conversation(777u)
+        assertEquals(1, remaining.size)
+        assertEquals("второе", remaining[0].text)
+
+        // Повторное удаление уже удалённого — no-op (не падает)
+        session.deleteMessage(first, 777u)
+        assertEquals(1, session.conversation(777u).size)
+
+        // Удаление сообщения с реакциями: реакции сообщения тоже стираются
+        session.handleFromRadioBytes(textPacket(from = 777u, to = 7u, id = 102u, channel = 0u, text = "с реакцией"))
+        val target = session.conversation(777u).last()
+        session.handleFromRadioBytes(reactionPacket(from = 777u, to = 7u, id = 103u, channel = 0u,
+            emoji = "👍", replyID = target.packetID))
+        assertEquals(1, session.reactionChips("node:777", target.packetID).size)
+        session.deleteMessage(target, 777u)
+        assertTrue(session.reactionChips("node:777", target.packetID).isEmpty())
+    }
+
+    @Test
+    fun testClearConversationAndChannel() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+
+        // Личный чат и канал с сообщениями
+        session.handleFromRadioBytes(textPacket(from = 777u, to = 7u, id = 100u, channel = 0u, text = "dm"))
+        session.handleFromRadioBytes(textPacket(from = 888u, to = 0xFFFFFFFFu, id = 101u, channel = 2u, text = "chan"))
+        assertEquals(1, session.conversation(777u).size)
+        assertEquals(1, session.channelConversation(2).size)
+
+        // Очистка личного и каналовой истории
+        session.clearConversation(777u)
+        session.clearConversation(2)
+        assertTrue(session.conversation(777u).isEmpty())
+        assertTrue(session.channelConversation(2).isEmpty())
+    }
+
+    @Test
+    fun testDeleteMessagePersisted() {
+        // Удаление → «рестарт»: сообщение не восстанавливается из архива
+        val storeFile = File.createTempFile("meshclient-delete-test", ".json")
+        storeFile.deleteOnExit()
+        val store = ChatStore(storeFile)
+        val session1 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        session1.handleConnectionChanged(true)
+        session1.handleFromRadioBytes(myInfoPacket(7u))
+        session1.handleFromRadioBytes(textPacket(from = 777u, to = 7u, id = 100u, channel = 0u, text = "keep me"))
+        assertEquals(1, session1.conversation(777u).size)
+
+        // Новая сессия на том же файле — сообщение восстановлено
+        val session2 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        assertEquals(1, session2.conversation(777u).size)
+        session2.deleteMessage(session2.conversation(777u)[0], 777u)
+        assertTrue(session2.conversation(777u).isEmpty())
+
+        // Ещё один «рестарт» — сообщение не вернулось
+        val session3 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        assertTrue(session3.conversation(777u).isEmpty())
+    }
+
+    @Test
+    fun testChannelPositionBroadcastHiddenByDefault() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        // Нода 777 уже известна (nodeinfo с позицией 55.0, 37.0)
+        session.handleFromRadioBytes(nodeInfoPacket(num = 777u, latI = 550000000, lonI = 370000000))
+
+        // Broadcast POSITION_APP: сообщение НЕ создаётся (настройка по
+        // умолчанию выключена — авто-рассылки не спамят чаты каналов),
+        // но позиция ноды обновляется (карта, расстояния)
+        session.handleFromRadioBytes(
+            positionPacket(from = 777u, to = 0xFFFFFFFFu, id = 100u, channel = 0u,
+                           latI = 557558000, lonI = 376173000, alt = 200))
+        assertTrue(session.channelConversation(0).isEmpty())
+        val node = session.node(777u)
+        assertNotNull(node)
+        assertEquals(55.7558, node!!.latitude!!, 1e-9)
+        assertEquals(37.6173, node.longitude!!, 1e-9)
+        assertEquals(200, node.altitude)
+
+        // Личная позиция (DM) показывается всегда, даже при выключенной настройке
+        session.handleFromRadioBytes(
+            positionPacket(from = 777u, to = 7u, id = 101u, channel = 0u,
+                           latI = 557600000, lonI = 376200000, alt = null))
+        assertEquals(1, session.conversation(777u).size)
+        assertTrue(session.conversation(777u)[0].isLocation)
+
+        // Включение настройки → следующий broadcast становится сообщением канала
+        session.setShowChannelPositions(true)
+        session.handleFromRadioBytes(
+            positionPacket(from = 888u, to = 0xFFFFFFFFu, id = 102u, channel = 0u,
+                           latI = 558000000, lonI = 377000000, alt = null))
+        assertEquals(1, session.channelConversation(0).size)
+        assertEquals(888u, session.channelConversation(0)[0].fromNode)
+    }
+
+    @Test
+    fun testShowChannelPositionsPersisted() {
+        val storeFile = File.createTempFile("meshclient-pospref-test", ".json")
+        storeFile.deleteOnExit()
+        val store = ChatStore(storeFile)
+        val session1 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        // По умолчанию выключено (новый/старый файл без поля)
+        assertFalse(session1.showChannelPositions)
+        session1.setShowChannelPositions(true)
+
+        // «Рестарт»: настройка восстановлена из архива
+        val session2 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        assertTrue(session2.showChannelPositions)
+    }
+
+    /** FromRadio{packet{decoded{portnum=3 POSITION_APP, payload=Position}}} */
+    private fun positionPacket(from: UInt, to: UInt, id: UInt, channel: UInt,
+                               latI: Int, lonI: Int, alt: Int?): ByteArray {
+        val pos = WireWriter()
+        pos.fixed32Field(1, latI.toUInt())   // latitude_i (sfixed32)
+        pos.fixed32Field(2, lonI.toUInt())   // longitude_i (sfixed32)
+        alt?.let { pos.u32(3, it.toLong()) } // altitude (varint int32)
+        val data = WireWriter().apply {
+            u32(1, 3)                        // Data.portnum = POSITION_APP
+            bytes(2, pos.toByteArray())      // Data.payload
+        }.toByteArray()
+        val pkt = WireWriter()
+        pkt.fixed32Field(1, from)
+        pkt.fixed32Field(2, to)
+        if (channel != 0u) pkt.u32(3, channel.toLong())
+        pkt.fixed32Field(6, id)
+        pkt.bytes(4, data)
+        return WireWriter().apply { bytes(2, pkt.toByteArray()) }.toByteArray()
     }
 
     /** NodeInfo-пакет (FromRadio.node_info) для произвольной сессии */

@@ -111,6 +111,7 @@ fun SettingsScreen(version: Int) {
         LoraSection(session, version)
         PositionSection(session, version)
         PhoneGpsSection(session, version)
+        ChatPositionsSection(session, version)
         DiagnosticsSection()
         Spacer(Modifier.height(24.dp))
     }
@@ -260,6 +261,22 @@ private fun ConnectionSection(
                 "Устройства не найдены",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.outline,
+            )
+            // Семантика BLE: подключённая (или авто-переподключаемая) рация
+            // прекращает вещание и в результатах скана невидима — выглядит
+            // как «сканирование не работает». Подсказка: сначала отключиться
+            Text(
+                if (session.connected) {
+                    "Рация подключена — подключённые рации не вещают и в " +
+                        "скане не видны. Нажмите «Отключиться», затем " +
+                        "«Сканировать рации» — рация появится в списке."
+                } else {
+                    "В скане видны только рации, которые сейчас вещают: " +
+                        "подключённая рация невидима, выключенная рация не " +
+                        "вещает. Включите рацию и подойдите ближе."
+                },
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.secondary,
             )
         } else {
             devices.forEach { device ->
@@ -635,6 +652,48 @@ private fun PositionSection(
  * включении запрашивается разрешение геолокации; статус — фикс / ожидание /
  * ошибка (нет разрешения / геолокация выключена).
  */
+@Composable
+/** Позиционные рассылки каналов в чатах каналов: переключатель показа
+    сообщений (по умолчанию выключено — позиции только обновляют координаты
+    нод на карте, как в официальном клиенте Meshtastic) */
+private fun ChatPositionsSection(
+    session: org.meshtastic.meshclient.MeshSession,
+    version: Int,
+) {
+    MeshtasticService.uiTick.value // подписка секции на тик (см. NodesScreen)
+    val enabled = session.showChannelPositions
+
+    SectionCard("Геопозиции в чатах") {
+        Text(
+            "Позиции, которые рации других узлов транслируют в канал " +
+                "(LongFast и др.), обновляют их координаты на карте. Показывать " +
+                "их сообщениями в чатах каналов — по умолчанию выключено (как в " +
+                "официальном клиенте Meshtastic): авто-рассылки не заспамляют " +
+                "чаты. Личные позиции (отправленные в личный чат) показываются " +
+                "всегда.",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.secondary,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text(
+                "Показывать рассылки каналов в чатах",
+                fontSize = 14.sp,
+                modifier = Modifier.weight(1f),
+            )
+            Switch(
+                checked = enabled,
+                onCheckedChange = { on ->
+                    session.setShowChannelPositions(on)
+                },
+            )
+        }
+    }
+}
+
 @Composable
 private fun PhoneGpsSection(
     session: org.meshtastic.meshclient.MeshSession,

@@ -38,6 +38,7 @@ struct MeshClientApp: App {
         // окно настроек следует системной теме, главное окно — выбранной.
         Window("Настройки", id: "app-settings") {
             SettingsView()
+                .environmentObject(session)
         }
         .windowResizability(.contentSize)
     }

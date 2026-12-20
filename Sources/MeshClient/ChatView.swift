@@ -2,6 +2,18 @@ import SwiftUI
 import MeshClientCore
 import AppKit
 
+/// Глобальная Y нижнего sentinel-маркера чата — для определения «у конца»
+/// (onScrollGeometryChange только с macOS 15, здесь sentinel-подход на 14)
+private struct ChatSentinelYKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+/// Глобальная Y нижнего края видимой области чата
+private struct ChatViewportBottomYKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 struct ChatView: View {
     @EnvironmentObject var session: MeshSession
     let nodeNum: UInt32
@@ -19,6 +31,17 @@ struct ChatView: View {
     @State private var searchText = ""
     /// Сообщение, которое пересылаем (sheet выбора назначения)
     @State private var forwardTarget: ChatMessage?
+    /// Сообщение, которое удаляем из локальной истории (подтверждение alert)
+    @State private var deleteTarget: ChatMessage?
+    @State private var showDeleteConfirm = false
+    /// Очистка всей истории чата (локально; подтверждение alert)
+    @State private var showClearConfirm = false
+    /// Подтверждение отправки геопозиции (📍 в строке ввода)
+    @State private var showSendPositionConfirm = false
+    /// Прокрутка чата у нижнего края — скрывает/показывает кнопку «в конец»
+    @State private var isAtBottom = true
+    /// Глобальная Y нижнего края видимой области чата (для сравнения с sentinel)
+    @State private var viewportBottomY: CGFloat = 0
 
     private var node: MeshNode? {
         //Fallback-заглушка: панель информации показываем всегда при выборе ноды,
@@ -81,23 +104,82 @@ struct ChatView: View {
                                               reactionTarget = message
                                               showEmojiPicker = true
                                           },
-                                          onToggleMine: { emoji in
-                                              session.removeMyReaction(convKey: "node:\(nodeNum)",
-                                                                       targetPacketID: message.packetID,
-                                                                       emoji: emoji)
-                                          },
-                                          onForward: { forwardTarget = message })
+                                           onToggleMine: { emoji in
+                                               session.removeMyReaction(convKey: "node:\(nodeNum)",
+                                                                        targetPacketID: message.packetID,
+                                                                        emoji: emoji)
+                                           },
+                                           onForward: { forwardTarget = message },
+                                           onOpenMap: message.isLocation ? {
+                                               openMapAt(message)
+                                           } : nil,
+                                           onDelete: {
+                                               deleteTarget = message
+                                               showDeleteConfirm = true
+                                           })
                                 .id(message.id)
                         }
                     }
                     .padding(12)
+                    // Sentinel низа (вне LazyVStack — рендерится всегда): по его
+                    // глобальной Y определяем, «у конца» ли прокрутки
+                    Color.clear
+                        .frame(height: 1)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: ChatSentinelYKey.self,
+                                    value: geo.frame(in: .global).minY
+                                )
+                            }
+                        )
                 }
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: ChatViewportBottomYKey.self,
+                            value: geo.frame(in: .global).maxY
+                        )
+                    }
+                )
+                .onPreferenceChange(ChatSentinelYKey.self) { y in
+                    guard viewportBottomY > 0 else { return }
+                    let atBottom = y <= viewportBottomY + 16
+                    if atBottom != isAtBottom { isAtBottom = atBottom }
+                }
+                .onPreferenceChange(ChatViewportBottomYKey.self) { viewportBottomY = $0 }
                 .defaultScrollAnchor(.bottom)
                 .onChange(of: messages.count) {
                     // Автопрокрутка вниз — только вне режима поиска
                     guard searchText.isEmpty else { return }
                     if let last = messages.last {
                         proxy.scrollTo(last.id, anchor: .bottom)
+                    }
+                }
+                // Круглая кнопка «в конец» как в Telegram — появляется при
+                // прокрутке вверх, тап возвращает к последним сообщениям
+                .overlay(alignment: .bottomTrailing) {
+                    if !isAtBottom && !displayedMessages.isEmpty {
+                        Button {
+                            if let last = displayedMessages.last {
+                                withAnimation(.easeOut(duration: 0.25)) {
+                                    proxy.scrollTo(last.id, anchor: .bottom)
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 15, weight: .semibold))
+                                .frame(width: 40, height: 40)
+                                .background(Circle().fill(.ultraThinMaterial))
+                                .overlay(Circle().strokeBorder(.quaternary, lineWidth: 0.5))
+                                .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 16)
+                        .transition(.scale.combined(with: .opacity))
+                        .accessibilityLabel("К последним сообщениям")
+                        .help("Прокрутить к последним сообщениям")
                     }
                 }
             }
@@ -118,6 +200,40 @@ struct ChatView: View {
             ForwardSheet(message: message)
                 .environmentObject(session)
         }
+        .alert("Удалить сообщение?", isPresented: $showDeleteConfirm) {
+            Button("Отмена", role: .cancel) {}
+            Button("Удалить", role: .destructive) {
+                if let message = deleteTarget {
+                    session.deleteMessage(message, to: nodeNum)
+                }
+                deleteTarget = nil
+            }
+        } message: {
+            Text("Сообщение исчезнет только из истории на этом устройстве. Протокол Meshtastic не передаёт удаления — на других устройствах оно останется.")
+        }
+        .alert("Очистить историю чата?", isPresented: $showClearConfirm) {
+            Button("Отмена", role: .cancel) {}
+            Button("Очистить", role: .destructive) {
+                session.clearConversation(nodeNum: nodeNum)
+            }
+        } message: {
+            Text("Вся история этого чата на этом устройстве будет удалена. На других устройствах сообщения останутся.")
+        }
+        .alert("Отправить геопозицию?", isPresented: $showSendPositionConfirm) {
+            Button("Отмена", role: .cancel) {}
+            Button("Отправить") {
+                session.sendPosition(to: nodeNum)
+            }
+        } message: {
+            if let pos = session.effectivePosition {
+                Text("Вы хотите отправить своё местонахождение?\n\n"
+                   + "Будут переданы координаты: "
+                   + String(format: "%.5f, %.5f", pos.lat, pos.lon)
+                   + "\n\nКоординаты получит собеседник в этом чате.")
+            } else {
+                Text("Вы хотите отправить своё местонахождение?")
+            }
+        }
         .toolbar {
             Button {
                 showSearch.toggle()
@@ -126,11 +242,31 @@ struct ChatView: View {
                 Label("Поиск в чате", systemImage: "magnifyingglass")
             }
             .help("Поиск по сообщениям этого чата")
+            Button {
+                showClearConfirm = true
+            } label: {
+                Label("Очистить историю чата…", systemImage: "trash")
+            }
+            .help("Удалить всю историю этого чата на этом устройстве (локально)")
+            .disabled(messages.isEmpty)
         }
     }
 
     private var inputBar: some View {
         HStack(spacing: 8) {
+            Button {
+                if session.effectivePosition != nil {
+                    showSendPositionConfirm = true
+                } else {
+                    // Без позиции диалог не показываем — ошибка в статусе
+                    session.sendPosition(to: nodeNum)
+                }
+            } label: {
+                Image(systemName: "mappin.and.ellipse")
+            }
+            .buttonStyle(.borderless)
+            .help("Отправить геопозицию сообщением (POSITION_APP)")
+            .disabled(session.state != .connected)
             Button {
                 showEmojiPicker.toggle()
             } label: {
@@ -186,6 +322,14 @@ struct ChatView: View {
         session.sendText(to: nodeNum, text: text, replyToID: replyTarget?.packetID)
         replyTarget = nil
         draft = ""
+    }
+
+    /// Тап по пузырю геопозиции: карта с центрированием на точке сообщения
+    private func openMapAt(_ message: ChatMessage) {
+        guard let lat = message.latitude, let lon = message.longitude else { return }
+        session.mapFocusPoint = MapPoint(latitude: lat, longitude: lon)
+        session.mapFocusNodeNum = nil
+        session.selection = .map
     }
 
     /// Цитата исходного сообщения для ответа (если исходник ещё в истории)
@@ -247,6 +391,10 @@ struct MessageBubble: View {
     var onToggleMine: ((String) -> Void)? = nil
     /// «Переслать…» — открыть sheet выбора назначения
     var onForward: (() -> Void)? = nil
+    /// Тап по пузырю геопозиции: открыть карту с точкой (POSITION_APP)
+    var onOpenMap: (() -> Void)? = nil
+    /// «Удалить» — удалить сообщение из локальной истории (с подтверждением)
+    var onDelete: (() -> Void)? = nil
 
     static let quickReactionEmojis = ["👍", "👎", "❤️", "😂", "🎉", "🔥", "✅", "❌", "❓", "🙏"]
 
@@ -331,7 +479,17 @@ struct MessageBubble: View {
                         .multilineTextAlignment(message.isIncoming ? .leading : .trailing)
                 }
             }
-            Text(message.text)
+            if message.isLocation {
+                HStack(spacing: 6) {
+                    Image(systemName: "mappin.circle.fill")
+                    Text(message.text)
+                }
+                Text("Тап — показать на карте")
+                    .font(.caption2)
+                    .foregroundStyle(quoteColor)
+            } else {
+                Text(message.text)
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -342,7 +500,18 @@ struct MessageBubble: View {
                       : Color.accentColor.opacity(0.85))
         )
         .foregroundStyle(bubbleTextColor)
+        .onTapGesture {
+            // Геопозиция: тап по пузырю — карта с точкой
+            if message.isLocation { onOpenMap?() }
+        }
         .contextMenu {
+            if message.isLocation, let onOpenMap {
+                Button {
+                    onOpenMap()
+                } label: {
+                    Label("Показать на карте", systemImage: "map")
+                }
+            }
             if let onReply {
                 Button {
                     onReply()
@@ -376,6 +545,14 @@ struct MessageBubble: View {
                     onForward()
                 } label: {
                     Label("Переслать…", systemImage: "arrowshape.turn.up.right")
+                }
+            }
+            if let onDelete {
+                Divider()
+                Button(role: .destructive) {
+                    onDelete()
+                } label: {
+                    Label("Удалить", systemImage: "trash")
                 }
             }
             ShareLink(item: message.text) {

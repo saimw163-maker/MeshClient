@@ -6,6 +6,7 @@ import org.meshtastic.meshc.MeshCBridge
 import java.io.File
 import java.util.Date
 import kotlin.random.Random
+import kotlin.math.roundToInt
 
 /** Отложенная задача (retry конфигурации, refresh после admin-операций) */
 fun interface DelayScheduler {
@@ -86,6 +87,14 @@ class MeshSession(
         null — ошибки нет. */
     @Volatile var phoneGpsError: String? = null
         private set
+    /** Показывать позиционные рассылки каналов как сообщения в чатах
+        каналов. По умолчанию выключено: broadcast-позиции нод только
+        обновляют их позицию на карте (как в официальном клиенте Meshtastic) —
+        авто-рассылки прошивки не заспамляют чаты каналов. Личные позиции
+        (POSITION_APP в личный чат) показываются всегда. Персистится
+        в ChatStore (Настройки → Геопозиции в чатах). */
+    @Volatile var showChannelPositions: Boolean = false
+        private set
     @Volatile var deviceInfo: DeviceInfo = DeviceInfo()
         private set
 
@@ -155,6 +164,11 @@ class MeshSession(
 
     // Корреляция доставки
     private val pendingAcks = mutableMapOf<UInt, UInt>()          // packetID → nodeNum
+    /** Дедупликация входящих POSITION_APP: нода → (lat_i, lon_i, время).
+        Авто-рассылки позиции прошивки и дублирующая доставка (MQTT+LoRa)
+        не должны заспамить чат: та же нода с теми же координатами в течение
+        5 минут в чат повторно не добавляется */
+    private val lastPositionMessages = mutableMapOf<UInt, Triple<Int, Int, Date>>()
     private val adminRequests = mutableMapOf<UInt, String>()      // packetID → описание
     private val reactionPackets = mutableMapOf<UInt, Pair<String, UInt>>() // packetID → (convKey, targetID)
     /** packetID операции над нодой → (вид, узел): rollback/commit по ACK/NAK */
@@ -183,6 +197,7 @@ class MeshSession(
                 // Настройка «GPS телефона для своей ноды» переживает
                 // перезапуск (сервис автостартит локатор при включении)
                 phoneGpsEnabled = archive.phoneGpsEnabled
+                showChannelPositions = archive.showChannelPositions
             }
         }
     }
@@ -459,10 +474,16 @@ class MeshSession(
     }
 
     private fun applyNodeInfo(info: MeshEvent.NodeInfo) {
-        val node = nodes[info.nodeNum] ?: MeshNode(
+        // Работаем над «рабочей копией»: экземпляр в карте НЕ мутируем на
+        // месте — Compose strong skipping сравнивает параметр-ноду по
+        // значению, и мутация того же экземпляра не перерисует открытую
+        // NodeInfoPanel (тот же грабли, что в traceroute NAK — там исправлено
+        // через copy). Копия даёт Compose изменённый параметр и перерисовку
+        // карточки (телеметрия/позиция/имя при открытой панели)
+        val node = (nodes[info.nodeNum] ?: MeshNode(
             num = info.nodeNum,
             userID = "!%08x".format(info.nodeNum.toLong()),
-        )
+        )).copy()
         if (info.longName.isNotEmpty()) node.longName = info.longName
         if (info.shortName.isNotEmpty()) node.shortName = info.shortName
         if (info.userID.isNotEmpty()) node.userID = info.userID
@@ -702,13 +723,22 @@ class MeshSession(
                     !phoneGpsEnabled && pkt.hasPosPayload
                 ) {
                     nodes[pkt.from]?.let { myNode ->
-                        myNode.latitude = (pkt.posLatitudeI ?: 0) / 1e7
-                        myNode.longitude = (pkt.posLongitudeI ?: 0) / 1e7
-                        pkt.posAltitude?.let { myNode.altitude = it }
-                        myNode.lastHeard = Date()
-                        nodes[pkt.from] = myNode
-                        Diagnostics.log("position: own node updated from POSITION_APP → ${myNode.latitude}, ${myNode.longitude} [MeshC]")
+                        // Новый экземпляр (copy) — не мутируем на месте
+                        // (Compose strong skipping; см. applyNodeInfo)
+                        val lat = (pkt.posLatitudeI ?: 0) / 1e7
+                        val lon = (pkt.posLongitudeI ?: 0) / 1e7
+                        nodes[pkt.from] = myNode.copy(
+                            latitude = lat,
+                            longitude = lon,
+                            altitude = pkt.posAltitude ?: myNode.altitude,
+                            lastHeard = Date(),
+                        )
+                        Diagnostics.log("position: own node updated from POSITION_APP → $lat, $lon [MeshC]")
                     }
+                } else if (pkt.from != myNodeNum) {
+                    // Входящая геопозиция другой ноды — сообщение в чат
+                    // (личный чат с отправителем или канал)
+                    appendPositionMessage(pkt)
                 }
             }
 
@@ -737,11 +767,14 @@ class MeshSession(
     private fun applyTelemetryPacket(pkt: MeshEvent.MeshPacketEvent) {
         val kind = pkt.telKind ?: return
         val nodeNum = pkt.from
-        val node = nodes[nodeNum] ?: MeshNode(
+        // Рабочая копия (см. комментарий в applyNodeInfo): не мутируем
+        // экземпляр в карте на месте — иначе Compose не перерисует открытую
+        // карточку ноды при обновлении телеметрии
+        val node = (nodes[nodeNum] ?: MeshNode(
             num = nodeNum,
             userID = "!%08x".format(nodeNum.toLong()),
-        )
-        val tel = node.telemetry ?: NodeTelemetry()
+        )).copy()
+        val tel = (node.telemetry ?: NodeTelemetry()).copy()
         tel.updatedAt = Date()
         when (kind) {
             MeshEventParser.TEL_DEVICE -> {
@@ -771,7 +804,14 @@ class MeshSession(
         }
         node.telemetry = tel
         nodes[nodeNum] = node
-        Diagnostics.log("telemetry: !%08x kind=$kind [MeshC]".format(nodeNum.toLong()))
+        // Диагностика масштаба телеметрии: сырые значения из пакета (прошивка
+        // шлёт channel_utilization/air_util_tx в процентах 0–100 — сверено
+        // с официальным клиентом 20.12: chUtil=1.6–7.9 при 7.9% в эталоне)
+        Diagnostics.log(
+            ("telemetry: !%08x kind=$kind batt=${pkt.telBatteryLevel} V=${pkt.telVoltage} " +
+                "chUtil=${pkt.telChannelUtilization} airTx=${pkt.telAirUtilTx} [MeshC]")
+                .format(nodeNum.toLong())
+        )
     }
 
     /** Подсказка свежести цели трассировки (порт macOS): null — нода в
@@ -809,8 +849,14 @@ class MeshSession(
         val channel = sendChannelFor(nodeNum)
         val packetID = randomPacketID()
         Diagnostics.log("MeshSession: traceroute-запрос до !%08x [MeshC]".format(nodeNum.toLong()))
+        // hop_limit: берём настроенный в рации LoRa hop_limit (иначе дальние
+        // цели не достигаются); если конфиг ещё не получен — fallback 7. Не 0:
+        // MeshPacket.hop_limit=0 в mesh.proto означает «без ретрансляции —
+        // только прямым соседям» (запрос не дойдёт до multi-hop цели).
+        val cfgHop = loraInfo?.hopLimit ?: 0u
+        val hopLimit = if (cfgHop > 0u) cfgHop else 7u
         val encoded = MeshCBridge.nativeEncodeTracerouteRequest(
-            packetID.toInt(), nodeNum.toInt(), channel.toInt(), 0,
+            packetID.toInt(), nodeNum.toInt(), channel.toInt(), hopLimit.toInt(),
         )
         if (encoded == null) {
             lastError = "MeshC: ошибка кодирования traceroute-запроса"
@@ -994,6 +1040,173 @@ class MeshSession(
             ),
             channelIndex,
         )
+        notifyChanged()
+    }
+
+    /** Кодирование POSITION_APP-пакета через MeshC (общее для личного чата
+        и канала): Data{POSITION_APP, Position{lat, lon, alt, time}}.
+        null — ошибка кодирования */
+    private fun encodePosition(packetID: UInt, to: UInt, channel: UInt,
+                               lat: Double, lon: Double, alt: Int?,
+                               wantAck: Boolean): ByteArray? =
+        MeshCBridge.nativeEncodePositionMessage(
+            packetID.toInt(), to.toInt(), channel.toInt(),
+            (lat * 1e7).roundToInt(), (lon * 1e7).roundToInt(),
+            alt != null, alt ?: 0,
+            (System.currentTimeMillis() / 1000).toInt(),
+            wantAck, 3,
+        )
+
+    /** Отправить свою геопозицию сообщением (POSITION_APP) в личный чат
+        ноды. Позиция: effectivePosition — GPS телефона → ручная координата
+        → позиция рации (та же семантика, что у карты и расстояний).
+        false — позиции нет (сообщение не отправлено, lastError установлен) */
+    fun sendPosition(nodeNum: UInt): Boolean {
+        if (!connected) {
+            lastError = "Рация не подключена"
+            return false
+        }
+        val pos = effectivePosition() ?: run {
+            lastError = "Нет геопозиции — задайте координаты в настройках или включите GPS телефона"
+            Diagnostics.log("sendPosition(to=$nodeNum) dropped: no position")
+            return false
+        }
+        val channel = sendChannelFor(nodeNum)
+        val packetID = randomPacketID()
+        // Сообщение себе: рация не подтверждает эхом — статус сразу
+        // «доставлено» (та же семантика, что у sendText)
+        val isSelf = myNodeNum != 0u && nodeNum == myNodeNum
+        val myNode = synchronized(this) { nodes[myNodeNum] }
+        val alt = manualPosition?.altitude ?: myNode?.altitude
+        Diagnostics.log("sendPosition(to=$nodeNum, канал $channel, ${pos.first}, ${pos.second}) [MeshC]")
+        val encoded = encodePosition(packetID, nodeNum, channel, pos.first, pos.second, alt, !isSelf)
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования геопозиции"
+            return false
+        }
+        transport.send(encoded)
+        if (!isSelf) pendingAcks[packetID] = nodeNum
+        appendMessage(
+            ChatMessage(
+                packetID = packetID, fromNode = myNodeNum,
+                text = locationText(pos.first, pos.second, alt),
+                isIncoming = false,
+                status = if (isSelf) MessageStatus.Delivered else MessageStatus.Sending,
+                channelIndex = channel.toInt(),
+                latitude = pos.first, longitude = pos.second, altitude = alt,
+            ),
+            nodeNum,
+        )
+        notifyChanged()
+        return true
+    }
+
+    /** Отправить свою геопозицию в групповой чат канала (broadcast; без ACK —
+        подтверждения от всех нод затопили бы сеть, как у текста канала) */
+    fun sendPosition(channelIndex: Int): Boolean {
+        if (!connected) {
+            lastError = "Рация не подключена"
+            return false
+        }
+        val pos = effectivePosition() ?: run {
+            lastError = "Нет геопозиции — задайте координаты в настройках или включите GPS телефона"
+            Diagnostics.log("sendPosition(chan=$channelIndex) dropped: no position")
+            return false
+        }
+        val packetID = randomPacketID()
+        val myNode = synchronized(this) { nodes[myNodeNum] }
+        val alt = manualPosition?.altitude ?: myNode?.altitude
+        Diagnostics.log("sendPosition(chan=$channelIndex, ${pos.first}, ${pos.second}) [MeshC]")
+        val encoded = encodePosition(packetID, MeshEventParser.BROADCAST_ADDR,
+                                     channelIndex.toUInt(), pos.first, pos.second, alt, false)
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования геопозиции"
+            return false
+        }
+        transport.send(encoded)
+        // Broadcast без ACK — статус сразу «доставлено» (паритет с macOS)
+        appendChannelMessage(
+            ChatMessage(
+                packetID = packetID, fromNode = myNodeNum,
+                text = locationText(pos.first, pos.second, alt),
+                isIncoming = false, status = MessageStatus.Delivered,
+                channelIndex = channelIndex,
+                latitude = pos.first, longitude = pos.second, altitude = alt,
+            ),
+            channelIndex,
+        )
+        notifyChanged()
+        return true
+    }
+
+    /** Человекочитаемый текст сообщения геопозиции («📍 55.75234, 37.61567 · 120 м»):
+        пишется в ChatMessage.text — поиск, копирование, пересылка и
+        уведомления работают как обычно */
+    fun locationText(lat: Double, lon: Double, alt: Int?): String = buildString {
+        append("📍 %.5f, %.5f".format(java.util.Locale.US, lat, lon))
+        alt?.let { append(" · $it м") }
+    }
+
+    // MARK: Удаление сообщений (локальная история)
+
+    /** Удалить сообщение из истории личного чата. Удаление ЛОКАЛЬНОЕ:
+        протокол Meshtastic не передаёт удаления (пакет уже был передан
+        в эфир) — на других устройствах сообщение останется. Заодно стираются
+        привязанные к сообщению реакции и трек ACK (если оно ещё отправляется) */
+    fun deleteMessage(message: ChatMessage, nodeNum: UInt) {
+        synchronized(this) {
+            val list = conversations[nodeNum] ?: return
+            val updated = list.filterNot { it.id == message.id }
+            if (updated.size == list.size) return
+            conversations[nodeNum] = updated.toMutableList()
+            reactions.remove(reactionStoreKey("node:$nodeNum", message.packetID))
+            pendingAcks.remove(message.packetID)
+        }
+        persist()
+        Diagnostics.log("deleteMessage: ${message.id} из node:$nodeNum (локально)")
+        notifyChanged()
+    }
+
+    /** Удалить сообщение из истории группового чата канала (локально;
+        семантика та же, что у deleteMessage(message, nodeNum)) */
+    fun deleteMessage(message: ChatMessage, channelIndex: Int) {
+        synchronized(this) {
+            val list = channelMessages[channelIndex] ?: return
+            val updated = list.filterNot { it.id == message.id }
+            if (updated.size == list.size) return
+            channelMessages[channelIndex] = updated.toMutableList()
+            reactions.remove(reactionStoreKey("chan:$channelIndex", message.packetID))
+        }
+        persist()
+        Diagnostics.log("deleteMessage: ${message.id} из chan:$channelIndex (локально)")
+        notifyChanged()
+    }
+
+    /** Очистить историю личного чата (локально): стираются сообщения,
+        реакции разговора и счётчик непрочитанных */
+    fun clearConversation(nodeNum: UInt) {
+        synchronized(this) {
+            conversations.remove(nodeNum)
+            val prefix = "node:$nodeNum|"
+            reactions.keys.filter { it.startsWith(prefix) }.forEach { reactions.remove(it) }
+            unreadCounts.remove("node:$nodeNum")
+        }
+        persist()
+        Diagnostics.log("clearConversation: node:$nodeNum (локально)")
+        notifyChanged()
+    }
+
+    /** Очистить историю группового чата канала (локально; семантика та же,
+        что у clearConversation(nodeNum)) */
+    fun clearConversation(channelIndex: Int) {
+        synchronized(this) {
+            channelMessages.remove(channelIndex)
+            val prefix = "chan:$channelIndex|"
+            reactions.keys.filter { it.startsWith(prefix) }.forEach { reactions.remove(it) }
+            unreadCounts.remove("chan:$channelIndex")
+        }
+        persist()
+        Diagnostics.log("clearConversation: chan:$channelIndex (локально)")
         notifyChanged()
     }
 
@@ -1309,6 +1522,16 @@ class MeshSession(
         sendAdminBytes(encoded, packetID, "remove_fixed_position")
     }
 
+    /** Включить/выключить показ позиционных рассылок каналов как сообщений
+        в чатах каналов (Настройки → Геопозиции в чатах); персистится
+        в ChatStore */
+    fun setShowChannelPositions(enabled: Boolean) {
+        synchronized(this) { showChannelPositions = enabled }
+        persist()
+        Diagnostics.log("showChannelPositions = $enabled")
+        notifyChanged()
+    }
+
     // MARK: GPS телефона для своей ноды
 
     /** Включить/выключить использование GPS телефона для позиции своей ноды
@@ -1485,6 +1708,77 @@ class MeshSession(
         notifyChanged()
     }
 
+    /** Входящий POSITION_APP от другой ноды → сообщение геопозиции в чат:
+        личное сообщение — личный чат с отправителем, broadcast — чат
+        канала. Позиция отправителя обновляется ВСЕГДА (карта, расстояния —
+        broadcast-позиции нод основной источник координат mesh, как в
+        официальном клиенте). Сообщения: личные — всегда; рассылки каналов —
+        только при включённой настройке showChannelPositions (по умолчанию
+        выключено — авто-рассылки прошивки не заспамляют чаты каналов).
+        Дедупликация: та же нода с теми же координатами в течение 5 минут
+        пропускается — дублирующая доставка (MQTT+LoRa) не спамят чат.
+        (0,0) = GPS без фикса — пропускается (единая проверка hasValidPosition) */
+    private fun appendPositionMessage(pkt: MeshEvent.MeshPacketEvent) {
+        val latI = pkt.posLatitudeI ?: return
+        val lonI = pkt.posLongitudeI ?: return
+        val lat = latI / 1e7
+        val lon = lonI / 1e7
+        if (lat == 0.0 && lon == 0.0) return
+        val isBroadcast = pkt.to == MeshEventParser.BROADCAST_ADDR
+
+        // Позиция отправителя — всегда (независимо от настройки показа
+        // сообщений): нода уже есть в базе (источник имени — node_info).
+        // Новый экземпляр (copy) — мутация того же не перерисует открытую
+        // карточку (Compose strong skipping)
+        synchronized(this) {
+            nodes[pkt.from]?.let { base ->
+                nodes[pkt.from] = base.copy(
+                    latitude = lat,
+                    longitude = lon,
+                    altitude = pkt.posAltitude ?: base.altitude,
+                    lastHeard = Date(),
+                )
+            }
+        }
+
+        // Рассылки каналов: сообщение — только при включённой настройке
+        if (isBroadcast && !showChannelPositions) {
+            Diagnostics.log("position: broadcast от ${pkt.from} → позиция ноды обновлена, сообщение скрыто (настройка)")
+            return
+        }
+        synchronized(this) {
+            val last = lastPositionMessages[pkt.from]
+            if (last != null && last.first == latI && last.second == lonI &&
+                System.currentTimeMillis() - last.third.time < 300_000
+            ) {
+                Diagnostics.log("position: дубликат от ${pkt.from} пропущен (дедуп 5 мин)")
+                return
+            }
+            lastPositionMessages[pkt.from] = Triple(latI, lonI, Date())
+        }
+        val alt = pkt.posAltitude
+        val msg = ChatMessage(
+            packetID = pkt.id, fromNode = pkt.from,
+            text = locationText(lat, lon, alt),
+            isIncoming = true, status = MessageStatus.Delivered,
+            channelIndex = pkt.channel.toInt(),
+            latitude = lat, longitude = lon, altitude = alt,
+        )
+        if (isBroadcast) {
+            appendChannelMessage(msg, pkt.channel.toInt())
+        } else {
+            appendMessage(msg, pkt.from)
+        }
+        val convKey = if (isBroadcast) "chan:${pkt.channel.toInt()}" else "node:${pkt.from}"
+        Diagnostics.log("position: сообщение от ${pkt.from} → $convKey (${msg.text}) [MeshC]")
+        // Непрочитанные: считаем, если разговор не открыт в UI
+        if (convKey != activeConvKey) {
+            unreadCounts[convKey] = (unreadCounts[convKey] ?: 0) + 1
+            Diagnostics.log("unread: $convKey → ${unreadCounts[convKey]}")
+        }
+        onIncomingMessage?.invoke(msg, convKey)
+    }
+
     private fun appendMessage(message: ChatMessage, nodeNum: UInt) {
         val list = conversations.getOrPut(nodeNum) { mutableListOf() }
         list.add(message)
@@ -1530,6 +1824,7 @@ class MeshSession(
                 archive.notes.putAll(nodeNotes)
                 archive.manualPosition = manualPosition
                 archive.phoneGpsEnabled = phoneGpsEnabled
+                archive.showChannelPositions = showChannelPositions
                 s.save(archive)
             }
         }

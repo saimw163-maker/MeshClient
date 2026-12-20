@@ -64,6 +64,26 @@ struct MapView: View {
                     annotationView(node)
                 }
             }
+            // Точка геопозиции (тап по пузырю сообщения POSITION_APP в чате):
+            // красный маркер-пин + подпись; камера центрируется на ней
+            // (centerOnFocus — приоритет над фокусом-нодой)
+            if let pt = session.mapFocusPoint {
+                Annotation("Геопозиция",
+                           coordinate: CLLocationCoordinate2D(latitude: pt.latitude,
+                                                              longitude: pt.longitude)) {
+                    VStack(spacing: 2) {
+                        Image(systemName: "mappin.circle.fill")
+                            .font(.system(size: 20))
+                            .foregroundStyle(.red)
+                            .shadow(radius: 1)
+                        Text("Геопозиция")
+                            .font(.caption2.weight(.medium))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(Capsule().fill(.thinMaterial))
+                    }
+                }
+            }
         }
         .mapStyle(.standard(elevation: .flat))
         .navigationTitle("Карта")
@@ -102,6 +122,9 @@ struct MapView: View {
         .onChange(of: session.mapFocusNodeNum) {
             centerOnFocus()
         }
+        .onChange(of: session.mapFocusPoint) {
+            centerOnFocus()
+        }
     }
 
     // MARK: - Аннотации
@@ -116,6 +139,8 @@ struct MapView: View {
                 .overlay(Circle().strokeBorder(Color.white, lineWidth: node.isSelected ? 2 : 1.5))
                 .shadow(radius: 1)
                 .onTapGesture {
+                    // Фокус на ноде снимает фокус точки геопозиции
+                    session.mapFocusPoint = nil
                     session.mapFocusNodeNum = node.nodeNum
                     session.selection = .node(node.nodeNum)
                 }
@@ -137,6 +162,13 @@ struct MapView: View {
     // MARK: - Камера
 
     private func centerOnFocus() {
+        // Точка геопозиции (из чата) имеет приоритет над фокусом-нодой
+        if let pt = session.mapFocusPoint {
+            cameraPosition = .region(MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude),
+                span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)))
+            return
+        }
         guard let focus = session.mapFocusNodeNum,
               let node = session.nodes[focus],
               let lat = node.latitude, let lon = node.longitude else {

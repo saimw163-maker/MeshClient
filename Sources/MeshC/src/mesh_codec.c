@@ -151,6 +151,46 @@ size_t meshc_enc_traceroute_request(uint8_t *buf, size_t cap,
     return enc_to_radio_packet(buf, cap, pkt_buf, pkt_len);
 }
 
+size_t meshc_enc_position_message(uint8_t *buf, size_t cap, const MeshcPositionMessage *msg) {
+    /* Position { latitude_i=1 sfixed32, longitude_i=2 sfixed32,
+       altitude=3 int32 (varint; отрицательные — 64-битное знаковое
+       расширение, как int32 proto3), time=4 fixed32 (epoch-секунды;
+       0 — поле опускается, proto3 default omission) } */
+    uint8_t pos_buf[32];
+    MeshcWriter p;
+    meshc_writer_init(&p, pos_buf, sizeof(pos_buf));
+    meshc_writer_put_tag(&p, 1, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&p, (uint32_t)msg->latitude_i);
+    meshc_writer_put_tag(&p, 2, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&p, (uint32_t)msg->longitude_i);
+    if (msg->has_altitude) {
+        meshc_writer_put_tag(&p, 3, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&p, (uint64_t)(int64_t)msg->altitude);
+    }
+    if (msg->time != 0) {
+        meshc_writer_put_tag(&p, 4, MESHC_WIRE_FIXED32);
+        meshc_writer_put_fixed32(&p, msg->time);
+    }
+    if (p.overflow) return 0;
+
+    uint8_t data_buf[64];
+    size_t data_len = enc_data(data_buf, sizeof(data_buf),
+                               MESHC_PORT_POSITION_APP,
+                               pos_buf, p.len,
+                               false, 0, false,
+                               0, false, 0);
+    if (data_len == 0) return 0;
+
+    uint8_t pkt_buf[MESHC_MAX_MSG_LEN];
+    size_t pkt_len = enc_mesh_packet(pkt_buf, sizeof(pkt_buf),
+                                     msg->to, msg->channel, msg->packet_id,
+                                     data_buf, data_len,
+                                     msg->want_ack, msg->hop_limit);
+    if (pkt_len == 0) return 0;
+
+    return enc_to_radio_packet(buf, cap, pkt_buf, pkt_len);
+}
+
 size_t meshc_enc_admin_set_channel(uint8_t *buf, size_t cap,
                                    uint32_t my_node_num,
                                    const MeshcAdminChannel *ch) {
