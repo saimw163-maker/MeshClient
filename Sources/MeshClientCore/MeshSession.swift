@@ -28,6 +28,13 @@ public final class MeshSession: ObservableObject {
     @Published public var configReady = false
     /// Идёт принудительный перезапрос базы узлов с рации (кнопка «Обновить»)
     @Published public var refreshingNodes = false
+    /// Идёт загрузка/обновление базы узлов с рации: первичная синхронизация
+    /// после подключения (до config_complete) или ручной перезапрос
+    /// (refreshNodes). UI показывает «Идет обновление» с крутящимся
+    /// индикатором в строке сводки списка нод (ContentView).
+    public var nodesSyncInProgress: Bool {
+        (state == .connected && !configReady) || refreshingNodes
+    }
     @Published public var statusText = "Bluetooth недоступен"
     /// Текущий выбранный чат: личный (узел) или групповой (канал)
     @Published public var selection: ChatSelection?
@@ -44,6 +51,34 @@ public final class MeshSession: ObservableObject {
     @Published public private(set) var nodeNotes: [UInt32: String] = [:]
     @Published public private(set) var ignoredNodes: Set<UInt32> = []
     @Published public private(set) var mutedNodes: Set<UInt32> = []
+    /// Заглушённые каналы (локальная настройка + персист в ChatStore):
+    /// без уведомлений, сообщения остаются в истории и непрочитанных.
+    /// У каналов нет admin-mute на рации — в отличие от mutedNodes
+    @Published public private(set) var mutedChannels: Set<Int32> = []
+    /// Настройки алертов нод (Настройки → Алерты): батарея ниже порога /
+    /// нода не слышна N часов. Персистятся в ChatStore
+    @Published public private(set) var alertsEnabled = true
+    @Published public private(set) var alertsFavoritesOnly = true
+    @Published public private(set) var batteryAlertThreshold = 20
+    @Published public private(set) var notHeardAlertHours = 24
+    /// Уведомлять о новых нодах в сети («появилась»): первый NodeInfo после
+    /// завершения загрузки базы. knownNodes персистится между сессиями —
+    /// дамп базы при переподключении молчит, шторма уведомлений нет
+    @Published public private(set) var notifyAboutNewNodes = true
+    /// Уведомлять о пропавших нодах («не слышна N часов»): отдельный
+    /// переключатель алерта «не слышна» (батарея — под общим вкл/выкл)
+    @Published public private(set) var notHeardAlertEnabled = true
+    /// Ноды с активным алертом (батарея / не слышна): дедупликация —
+    /// повторный алерт только после «перезарядки» условия (восстановления)
+    private var alertedBattery: Set<UInt32> = []
+    private var alertedNotHeard: Set<UInt32> = []
+    /// Номера нод, замеченные за все сессии (дедупликация «появилась»)
+    private var knownNodes: Set<UInt32> = []
+    /// За дамп базы добавлены незнакомые ноды — персистить knownNodes
+    /// на config_complete (одна запись на дамп, без шторма на первую загрузку)
+    private var knownNodesDirty = false
+    /// Периодическая проверка алертов (раз в минуту, пока подключение)
+    private var alertTimerTask: Task<Void, Never>?
     /// Tapback-реакции: ключ "<convKey>|<targetPacketID>" → список реакций
     @Published public var reactions: [String: [Reaction]] = [:]
     @Published public var lastError: String?
@@ -98,10 +133,20 @@ public final class MeshSession: ObservableObject {
     private var nodeInfoCount = 0
     private var configRetryTask: Task<Void, Never>?
     private var configRefreshTask: Task<Void, Never>?
-    /// Страховка от зависшего перезапроса базы узлов (таймаут 30 с)
-    private var nodeDbRefreshTimeoutTask: Task<Void, Never>?
     /// Идущие traceroute-запросы: packetID → номер ноды
     private var pendingTraceroutes: [UInt32: UInt32] = [:]
+    /// Идущие запросы уровня приёма («ping»): packetID → номер ноды
+    private var pendingRxLevels: [UInt32: UInt32] = [:]
+    /// Таймауты запросов уровня приёма: нода → задача
+    private var rxLevelTimeoutTasks: [UInt32: Task<Void, Never>] = [:]
+    /// Попытки запроса уровня приёма на ноду (авто-повтор при таймауте):
+    /// в загруженной mesh-сети запрос/ответ могут потеряться на промежуточном
+    /// хопе — вторая волна flooding повышает шанс доставки multi-hop цели
+    private var rxLevelAttempts: [UInt32: Int] = [:]
+    /// Ноды, чей ping-пакет засвидетельствован в эфире (implicit ACK нашей
+    /// рации — пакет ретранслирован): для диагностики сообщения таймаута
+    /// («пакет пошёл, но нода не ответила» vs «нода, похоже, офлайн»)
+    private var rxLevelPropagationSeen: Set<UInt32> = []
     /// Попытки отправки traceroute на ноду (авто-повтор при таймауте):
     /// в загруженной mesh-сети однократная доставка ненадёжна — implicit
     /// ACK рации останавливает её ретрансляции после первого ретранслированного
@@ -127,6 +172,16 @@ public final class MeshSession: ObservableObject {
     /// packetID операции над нодой → (kind, узел): rollback/commit по ACK/NAK
     private var nodeOps: [UInt32: (kind: NodeOpKind, nodeNum: UInt32)] = [:]
     private var reconnectTask: Task<Void, Never>?
+    /// Watchdog дампа конфигурации: «время с последнего пакета» вместо
+    /// фиксированного таймаута (см. beginDumpWatchdog)
+    private var dumpActive = false
+    private var dumpStartedAt: Date?
+    private var lastDumpPacketAt: Date?
+    private var dumpRetries = 0
+    /// Попытки авто-reconnect (бэкoff 3→60 с; сброс при успешном подключении)
+    private var reconnectAttempts = 0
+    /// Счётчик пакетов FromRadio, отброшенных из-за ошибки разбора MeshC
+    private var fromRadioDecodeFailures = 0
     private var lastConnectedDevice: DiscoveredDevice?
     private var cancellables = Set<AnyCancellable>()
 
@@ -140,6 +195,14 @@ public final class MeshSession: ObservableObject {
         nodeNotes = archive.nodePrefs.notes
         ignoredNodes = archive.nodePrefs.ignored
         mutedNodes = archive.nodePrefs.muted
+        mutedChannels = archive.mutedChannels
+        alertsEnabled = archive.alertsEnabled
+        alertsFavoritesOnly = archive.alertsFavoritesOnly
+        batteryAlertThreshold = archive.batteryAlertThreshold
+        notHeardAlertHours = archive.notHeardAlertHours
+        notifyAboutNewNodes = archive.notifyAboutNewNodes
+        notHeardAlertEnabled = archive.notHeardAlertEnabled
+        knownNodes = archive.knownNodes
         // Ручная позиция переживает перезапуск приложения: координаты из
         // настроек остаются в силе (жёсткая фиксация и позиции для списка/
         // карты/расстояний — без ожидания broadcast-пакетов рации);
@@ -159,9 +222,12 @@ public final class MeshSession: ObservableObject {
                     self.highlightedNodeNum = num
                     // Открыли личный чат — его непрочитанные обнулены
                     self.unreadCounts["node:\(num)"] = nil
+                    // Персистим: иначе при рестарте счётчики вернутся из файла
+                    self.persist()
                 case .channel(let index):
                     // Открыли групповой чат канала
                     self.unreadCounts["chan:\(index)"] = nil
+                    self.persist()
                 case .map:
                     break // карта открыта — выделение ноды сохраняем
                 default:
@@ -173,6 +239,13 @@ public final class MeshSession: ObservableObject {
         // Тап по уведомлению → открыть соответствующий чат
         Notifier.shared.onOpenConversation = { [weak self] selection in
             Task { @MainActor in self?.selection = selection }
+        }
+
+        // Быстрый ответ из уведомления (инлайн-поле «Ответить»): отправить
+        // текст в чат уведомления и сбросить непрочитанные — пользователь
+        // ответил, значит сообщение прочитано (порт Android RemoteInput)
+        Notifier.shared.onQuickReply = { [weak self] selection, text in
+            Task { @MainActor in self?.quickReply(selection: selection, text: text) }
         }
 
         ble.onStateChanged = { [weak self] newState in
@@ -209,6 +282,7 @@ public final class MeshSession: ObservableObject {
 
     public func scan() {
         reconnectTask?.cancel()
+        reconnectAttempts = 0
         ble.startScanning()
         isScanning = true
         statusText = "Сканирую устройства…"
@@ -223,6 +297,7 @@ public final class MeshSession: ObservableObject {
         lastConnectedDevice = device
         connectedDeviceName = device.name
         reconnectTask?.cancel()
+        reconnectAttempts = 0
         statusText = "Подключаюсь к \(device.name)…"
         ble.connect(device)
     }
@@ -276,7 +351,8 @@ public final class MeshSession: ObservableObject {
             lastError = "MeshC: ошибка кодирования сообщения"
             return
         }
-        ble.send(Data(buf.prefix(n)))
+        // Реестры и сообщение — ДО отправки: onFailure асинхронный и должен
+        // найти уже добавленное сообщение (иначе статус зависнет в «⏳»)
         if !isSelf { pendingAcks[packetID] = nodeNum }
         appendMessage(ChatMessage(packetID: packetID,
                                   fromNode: myNodeNum,
@@ -287,6 +363,12 @@ public final class MeshSession: ObservableObject {
                                   channelIndex: Int32(channel),
                                   replyID: replyToID),
                       to: nodeNum)
+        ble.send(Data(buf.prefix(n)), onFailure: isSelf ? nil : { [weak self] reason in
+            Task { @MainActor in
+                self?.pendingAcks.removeValue(forKey: packetID)
+                self?.updateMessageStatus(packetID, to: nodeNum, status: .failed, note: reason)
+            }
+        })
     }
 
     /// Кодирование POSITION_APP-пакета через MeshC (общее для личного чата
@@ -343,7 +425,7 @@ public final class MeshSession: ObservableObject {
             lastError = "MeshC: ошибка кодирования геопозиции"
             return false
         }
-        ble.send(data)
+        // Реестры и сообщение — ДО отправки: onFailure асинхронный
         if !isSelf { pendingAcks[packetID] = nodeNum }
         appendMessage(ChatMessage(packetID: packetID,
                                   fromNode: myNodeNum,
@@ -356,6 +438,12 @@ public final class MeshSession: ObservableObject {
                                   longitude: pos.lon,
                                   altitude: alt),
                       to: nodeNum)
+        ble.send(data, onFailure: isSelf ? nil : { [weak self] reason in
+            Task { @MainActor in
+                self?.pendingAcks.removeValue(forKey: packetID)
+                self?.updateMessageStatus(packetID, to: nodeNum, status: .failed, note: reason)
+            }
+        })
         return true
     }
 
@@ -383,7 +471,7 @@ public final class MeshSession: ObservableObject {
             lastError = "MeshC: ошибка кодирования геопозиции"
             return false
         }
-        ble.send(data)
+        // Сообщение — ДО отправки: onFailure асинхронный
         appendChannelMessage(ChatMessage(packetID: packetID,
                                          fromNode: myNodeNum,
                                          text: Self.locationText(lat: pos.lat, lon: pos.lon, alt: alt),
@@ -395,6 +483,11 @@ public final class MeshSession: ObservableObject {
                                          longitude: pos.lon,
                                          altitude: alt),
                              channel: channelIndex)
+        ble.send(data, onFailure: { [weak self] reason in
+            Task { @MainActor in
+                self?.markChannelSendFailed(packetID, channel: channelIndex, reason: reason)
+            }
+        })
         return true
     }
 
@@ -415,9 +508,10 @@ public final class MeshSession: ObservableObject {
     /// привязанные к сообщению реакции и трек ACK (если оно ещё отправляется)
     public func deleteMessage(_ message: ChatMessage, to nodeNum: UInt32) {
         guard var list = conversations[nodeNum] else { return }
-        let before = list.count
-        list.removeAll { $0.id == message.id }
-        guard list.count < before else { return }
+        // Точечное удаление: именно то сообщение, что тапнуто (id включает
+        // fromNode+packetID+date; removeAll снёс бы и дубли доставки)
+        guard let idx = list.firstIndex(where: { $0.id == message.id }) else { return }
+        list.remove(at: idx)
         conversations[nodeNum] = list
         reactions.removeValue(forKey: reactionStoreKey("node:\(nodeNum)", message.packetID))
         pendingAcks.removeValue(forKey: message.packetID)
@@ -429,9 +523,9 @@ public final class MeshSession: ObservableObject {
     /// семантика та же, что у deleteMessage(to:))
     public func deleteMessage(_ message: ChatMessage, toChannel channelIndex: Int32) {
         guard var list = channelMessages[channelIndex] else { return }
-        let before = list.count
-        list.removeAll { $0.id == message.id }
-        guard list.count < before else { return }
+        // Точечное удаление (см. deleteMessage(to:))
+        guard let idx = list.firstIndex(where: { $0.id == message.id }) else { return }
+        list.remove(at: idx)
         channelMessages[channelIndex] = list
         reactions.removeValue(forKey: reactionStoreKey("chan:\(channelIndex)", message.packetID))
         persist()
@@ -499,11 +593,116 @@ public final class MeshSession: ObservableObject {
         Diagnostics.log("showChannelPositions = \(enabled)")
     }
 
+    // MARK: - Алерты нод (Настройки → Алерты)
+
+    /// Включить/выключить алерты нод; персистится в ChatStore
+    public func setAlertsEnabled(_ enabled: Bool) {
+        alertsEnabled = enabled
+        persist()
+        Diagnostics.log("alerts: enabled=\(enabled)")
+    }
+
+    /// Ограничить алерты избранными нодами (иначе — все, кроме своей)
+    public func setAlertsFavoritesOnly(_ favoritesOnly: Bool) {
+        alertsFavoritesOnly = favoritesOnly
+        persist()
+    }
+
+    /// Порог батареи для алерта, % (5...50; сеттер клампит)
+    public func setBatteryAlertThreshold(_ percent: Int) {
+        batteryAlertThreshold = min(50, max(5, percent))
+        persist()
+    }
+
+    /// Порог «не слышна», часов (1...168; сеттер клампит)
+    public func setNotHeardAlertHours(_ hours: Int) {
+        notHeardAlertHours = min(168, max(1, hours))
+        persist()
+    }
+
+    /// Переключатель «новая нода в сети»: уведомление о первом NodeInfo
+    /// незнакомой ноды после загрузки базы; персистится в ChatStore
+    public func setNotifyAboutNewNodes(_ enabled: Bool) {
+        notifyAboutNewNodes = enabled
+        persist()
+    }
+
+    /// Переключатель «нода пропала (не слышна N часов)»: отдельный
+    /// вкл/выкл алерта «не слышна»; персистится в ChatStore
+    public func setNotHeardAlertEnabled(_ enabled: Bool) {
+        notHeardAlertEnabled = enabled
+        persist()
+    }
+
+    /// Оценить алерты нод: батарея ≤ порога / не слышна ≥ N часов.
+    /// Вызывается при изменении батареи (nodeinfo/telemetry) и
+    /// периодическим таймером (раз в минуту, пока подключение) — условие
+    /// «не слышна» возникает со временем, а не из пакетов. Дедупликация:
+    /// каждое условие срабатывает один раз, перезаряжается при
+    /// восстановлении (батарея выше порога / ноду снова слышно). Своя
+    /// нода не алертится; «только избранные» — лишь favoriteNodes.
+    /// Спец-значения батареи прошивки (101 = USB, 1001 = неизвестно)
+    /// пропускаются — только реальные проценты 0...100.
+    public func evaluateNodeAlerts(now: Date = Date()) {
+        // configReady — иначе шторм алертов по данным первого дампа:
+        // ноды добавляются пачками, батареи «поехали» от старых значений
+        guard alertsEnabled, configReady, state == .connected else { return }
+        for (num, node) in nodes {
+            if num == myNodeNum { continue }
+            if alertsFavoritesOnly && !favoriteNodes.contains(num) { continue }
+            if let lvl = node.batteryLevel, lvl <= 100 {
+                if lvl <= UInt32(max(0, batteryAlertThreshold)) {
+                    if !alertedBattery.contains(num) {
+                        alertedBattery.insert(num)
+                        fireAlert(node: node,
+                                  body: "Батарея \(lvl)% — ниже порога \(batteryAlertThreshold)%")
+                    }
+                } else {
+                    alertedBattery.remove(num) // восстановилась — перезарядка
+                }
+            }
+            // «Нода пропала» — отдельный переключатель (батарея — под общим)
+            if notHeardAlertEnabled, let last = node.lastHeard {
+                let hours = now.timeIntervalSince(last) / 3600
+                if hours >= Double(notHeardAlertHours) {
+                    if !alertedNotHeard.contains(num) {
+                        alertedNotHeard.insert(num)
+                        fireAlert(node: node,
+                                  body: "Не слышна \(Int(hours)) ч — порог \(notHeardAlertHours) ч")
+                    }
+                } else {
+                    alertedNotHeard.remove(num) // снова слышна — перезарядка
+                }
+            }
+        }
+    }
+
+    private func fireAlert(node: MeshNode, body: String) {
+        Diagnostics.log("alert: \(node.displayName) — \(body)")
+        Notifier.shared.notifyAlert(nodeName: node.displayName, body: body, nodeNum: node.num)
+    }
+
+    /// Периодическая проверка алертов (раз в минуту, пока подключение)
+    private func startAlertTimer() {
+        alertTimerTask?.cancel()
+        alertTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 60_000_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    self?.evaluateNodeAlerts()
+                }
+            }
+        }
+    }
+
     /// Наша эффективная позиция (ручная позиция имеет приоритет — та же
     /// семантика, что у карты). Используется для расчёта расстояний
     public var effectivePosition: (lat: Double, lon: Double)? {
         if let mp = manualPosition { return (mp.latitude, mp.longitude) }
-        if let my = nodes[myNodeNum], let lat = my.latitude, let lon = my.longitude {
+        // hasValidPosition отсекает (0,0) «null island» — GPS без фикса
+        if let my = nodes[myNodeNum], my.hasValidPosition,
+           let lat = my.latitude, let lon = my.longitude {
             return (lat, lon)
         }
         return nil
@@ -527,6 +726,19 @@ public final class MeshSession: ObservableObject {
         let km = GeoMath.distanceKm(lat1: from.lat, lon1: from.lon, lat2: lat, lon2: lon)
         let bearing = GeoMath.bearingDeg(lat1: from.lat, lon1: from.lon, lat2: lat, lon2: lon)
         return "\(GeoMath.distanceText(km)), \(GeoMath.compassRussian(bearing))"
+    }
+
+    /// Короткий и полный текст расстояния за ОДИН проход (UI: значение в
+    /// списке + тултип): один расчёт haversine/bearing вместо двух
+    public func distanceDetail(to nodeNum: UInt32) -> (short: String, full: String)? {
+        guard let from = effectivePosition,
+              let node = nodes[nodeNum],
+              node.hasValidPosition,
+              let lat = node.latitude, let lon = node.longitude else { return nil }
+        let km = GeoMath.distanceKm(lat1: from.lat, lon1: from.lon, lat2: lat, lon2: lon)
+        let short = GeoMath.distanceText(km)
+        let bearing = GeoMath.bearingDeg(lat1: from.lat, lon1: from.lon, lat2: lat, lon2: lon)
+        return (short, "\(short), \(GeoMath.compassRussian(bearing))")
     }
 
     /// Короткий текст расстояния для списка нод («12.4 km»). nil — нет координат
@@ -848,6 +1060,36 @@ public final class MeshSession: ObservableObject {
         sendNodeOp(.muteToggle, nodeNum)
     }
 
+    /// Заглушить/включить уведомления канала: локальная настройка (у
+    /// каналов нет admin-mute на рации), персист в ChatStore; сообщения
+    /// остаются в истории и в счётчике непрочитанных — как у muted-нод
+    public func toggleChannelMuted(_ channelIndex: Int32) {
+        if mutedChannels.contains(channelIndex) { mutedChannels.remove(channelIndex) }
+        else { mutedChannels.insert(channelIndex) }
+        persist()
+    }
+
+    public func isChannelMuted(_ channelIndex: Int32) -> Bool {
+        mutedChannels.contains(channelIndex)
+    }
+
+    /// Быстрый ответ из уведомления: отправить текст в разговор и сбросить
+    /// непрочитанные (sendText сам добавляет сообщение в историю и
+    /// персистит; отдельный persist — для изменения непрочитанных)
+    private func quickReply(selection: ChatSelection, text: String) {
+        switch selection {
+        case .node(let num):
+            sendText(to: num, text: text)
+            unreadCounts["node:\(num)"] = nil
+        case .channel(let index):
+            sendText(toChannel: index, text: text)
+            unreadCounts["chan:\(index)"] = nil
+        case .device, .map:
+            return // уведомления о них не бывают
+        }
+        persist()
+    }
+
     private func sendNodeOp(_ kind: NodeOpKind, _ nodeNum: UInt32) {
         guard state == .connected, myNodeNum != 0 else {
             lastError = "Рация не подключена"
@@ -955,7 +1197,7 @@ public final class MeshSession: ObservableObject {
             lastError = "MeshC: ошибка кодирования сообщения"
             return
         }
-        ble.send(Data(buf.prefix(n)))
+        // Сообщение — ДО отправки: onFailure асинхронный
         appendChannelMessage(ChatMessage(packetID: packetID,
                                          fromNode: myNodeNum,
                                          text: trimmed,
@@ -965,6 +1207,11 @@ public final class MeshSession: ObservableObject {
                                          channelIndex: channelIndex,
                                          replyID: replyToID),
                              channel: channelIndex)
+        ble.send(Data(buf.prefix(n)), onFailure: { [weak self] reason in
+            Task { @MainActor in
+                self?.markChannelSendFailed(packetID, channel: channelIndex, reason: reason)
+            }
+        })
     }
 
     // MARK: Event handlers
@@ -992,7 +1239,8 @@ public final class MeshSession: ObservableObject {
         if connected {
             configReady = false
             refreshingNodes = false
-            nodeDbRefreshTimeoutTask?.cancel()
+            reconnectTask?.cancel()
+            reconnectAttempts = 0
             lastError = nil
             Notifier.shared.requestAuthorizationIfNeeded()
             pairingModeText = nil
@@ -1009,12 +1257,19 @@ public final class MeshSession: ObservableObject {
             ownHwLogged = false
             requestConfig()
             statusText = "Подключено. Запрашиваю базу узлов…"
-            startConfigRetry()
+            beginDumpWatchdog()
+            startAlertTimer()
         } else {
-            configRetryTask?.cancel()
+            endDumpWatchdog()
+            alertTimerTask?.cancel()
+            // Сбросить отложенную запись чатов (debounce ChatStore), чтобы
+            // последнее состояние не потерялось в окне debounce
+            store.flushNow()
             configReady = false
             refreshingNodes = false
-            nodeDbRefreshTimeoutTask?.cancel()
+            // Пакеты, ждавшие ACK, уже не дождутся его — помечаем failed,
+            // чтобы «⏳» не висел навсегда; чистим реестры корреляции
+            failPendingOnDisconnect()
             // Авто-reconnect: пробует переподключиться к последнему устройству
             scheduleReconnect()
         }
@@ -1038,68 +1293,125 @@ public final class MeshSession: ObservableObject {
     /// Принудительный перезапрос базы узлов с рации (кнопка «Обновить
     /// список»): рация пришлёт полный дамп (my_info + все node_info +
     /// каналы + config_complete). Повторный запрос игнорируется, пока идёт
-    /// первый; страховка по таймауту — 30 секунд.
+    /// первый; страховка — общий watchdog дампа (см. beginDumpWatchdog):
+    /// фиксированные 30 с ложились ложным таймаутом на большой базе.
     public func refreshNodes() {
         guard state == .connected, !refreshingNodes else { return }
         refreshingNodes = true
         statusText = "Обновляю базу узлов…"
         Diagnostics.log("MeshSession: ручной перезапрос базы узлов [MeshC]")
         requestConfig()
-        nodeDbRefreshTimeoutTask?.cancel()
-        nodeDbRefreshTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 30_000_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self, self.refreshingNodes else { return }
-                self.refreshingNodes = false
-                self.statusText = "База узлов: рация не ответила"
-                Diagnostics.log("MeshSession: перезапрос базы узлов — таймаут")
+        beginDumpWatchdog()
+    }
+
+    /// Watchdog дампа конфигурации. Дамп большой базы (162 ноды = сотни
+    /// пакетов) честно длится десятки секунд, а фиксированный таймаут 8 с
+    /// ложно срабатывал и перезапускал дамп с начала (по 4 дампа на
+    /// подключение + ложная тревога в UI). Поэтому следим за «тишиной»:
+    /// нет ни одного пакета 15 секунд — повторяем запрос (максимум 2 раза);
+    /// дамп не завершился за 180 секунд — считаем конфигурацию загруженной
+    /// частично (узлы и каналы всё равно копятся из потока).
+    private func beginDumpWatchdog() {
+        configRetryTask?.cancel()
+        dumpActive = true
+        dumpStartedAt = Date()
+        lastDumpPacketAt = Date()
+        dumpRetries = 0
+        configRetryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, self.dumpActive, self.state == .connected else { return }
+                    let now = Date()
+                    let last = self.lastDumpPacketAt ?? self.dumpStartedAt ?? now
+                    let stale = now.timeIntervalSince(last)
+                    let overall = self.dumpStartedAt.map { now.timeIntervalSince($0) } ?? 0
+                    if overall > Self.dumpOverallTimeout {
+                        self.finishDump(partial: true)
+                    } else if stale > Self.dumpStaleTimeout {
+                        if self.dumpRetries < Self.dumpMaxRetries {
+                            self.dumpRetries += 1
+                            self.lastDumpPacketAt = now
+                            Diagnostics.log("MeshSession: дамп базы молчит \(Int(stale)) с — повтор \(self.dumpRetries)/\(Self.dumpMaxRetries)")
+                            self.statusText = "Рация не присылает базу узлов… (повтор \(self.dumpRetries)/\(Self.dumpMaxRetries))"
+                            self.requestConfig()
+                        } else {
+                            self.finishDump(partial: true)
+                        }
+                    }
+                }
             }
         }
     }
 
-    /// Если config_complete не пришёл за 8 секунд — повторить запрос (до 3 раз)
-    private func startConfigRetry() {
+    private static let dumpStaleTimeout: TimeInterval = 15
+    private static let dumpOverallTimeout: TimeInterval = 180
+    private static let dumpMaxRetries = 2
+
+    /// Дамп завершился (config_complete) или watchdog снят
+    private func endDumpWatchdog() {
+        dumpActive = false
         configRetryTask?.cancel()
-        configRetryTask = Task { [weak self] in
-            for attempt in 1...3 {
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
-                guard !Task.isCancelled else { return }
-                await MainActor.run { [weak self] in
-                    guard let self, !self.configReady, self.state == .connected else { return }
-                    Diagnostics.log("MeshSession: config dump timeout, retry \(attempt)/3")
-                    self.statusText = "Рация не присылает базу узлов… (попытка \(attempt)/3)"
-                    self.requestConfig()
-                }
-            }
-            // Ретраи исчерпаны: не вешать UI навсегда — конфигурацию считаем
-            // загруженной частично (узлы/каналы копятся из потока и так)
-            await MainActor.run { [weak self] in
-                guard let self, !self.configReady, self.state == .connected else { return }
-                self.configReady = true
-                self.statusText = "Готов к работе (конфигурация загружена частично)"
-                Diagnostics.log("MeshSession: config retries exhausted, partial config (nodes=\(self.nodes.count), channels=\(self.channels.count))")
-            }
+    }
+
+    /// Partial-фолбэк: не вешать UI навсегда — конфигурацию считаем
+    /// загруженной частично (узлы/каналы копятся из потока и так)
+    private func finishDump(partial: Bool) {
+        endDumpWatchdog()
+        guard partial else { return }
+        if refreshingNodes {
+            refreshingNodes = false
+            statusText = "База узлов: рация не ответила (дамп не завершён)"
+        } else if !configReady {
+            configReady = true
+            statusText = "Готов к работе (конфигурация загружена частично)"
         }
+        Diagnostics.log("MeshSession: дамп конфигурации не завершён — partial (nodes=\(nodes.count), channels=\(channels.count))")
     }
 
     private func scheduleReconnect() {
         guard let device = lastConnectedDevice else { return }
         reconnectTask?.cancel()
+        // Экспоненциальный бэкoff 3 → 6 → 12 → … → 60 с (раньше: жёсткие
+        // 3 с без бэкoffа — шторм подключений при недоступной рации; после
+        // выкл. Bluetooth попытки молча Исчезали — теперь ждём включения).
+        // Счётчик попыток живёт в reconnectAttempts (сброс — при успехе/
+        // ручном подключении/сканировании), переживает перепланировки.
         reconnectTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self, self.lastConnectedDevice != nil else { return }
-                self.statusText = "Переподключаюсь к \(device.name)…"
-                self.ble.connect(device)
+            while !Task.isCancelled {
+                let attempt: Int = await MainActor.run { self?.reconnectAttempts ?? 0 }
+                let delay = min(60.0, 3.0 * pow(2.0, Double(attempt)))
+                try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                guard !Task.isCancelled else { return }
+                await MainActor.run { [weak self] in
+                    guard let self, self.lastConnectedDevice != nil else { return }
+                    switch self.state {
+                    case .off:
+                        // Bluetooth выключен — попытку не тратим, ждём включения
+                        self.statusText = "Bluetooth выключен — переподключусь после включения"
+                    case .scanning, .connecting, .connected:
+                        break // пользователь сканирует / подключение уже идёт
+                    case .poweredOn, .disconnected:
+                        self.reconnectAttempts += 1
+                        let n = self.reconnectAttempts
+                        self.statusText = n > 3
+                            ? "Переподключаюсь к \(device.name)… (попытка \(n), далее — раз в минуту)"
+                            : "Переподключаюсь к \(device.name)…"
+                        self.ble.connect(device)
+                    }
+                }
             }
         }
     }
 
     /// Основной путь: MeshC (C-ядро) разбирает FromRadio в событие.
-    /// При ошибке разбора — fallback на SwiftProtobuf (с логом).
+    /// При ошибке разбора пакет отбрасывается с логом и hex-дампом;
+    /// fallback на SwiftProtobuf отсутствует (MeshClientCore не зависит от
+    /// MeshtasticProto — см. Package.swift), счётчик — fromRadioDecodeFailures.
     private func handleFromRadioBytes(_ data: Data) {
+        // Любой пакет во время дампа — признак жизни (watchdog дампа)
+        if dumpActive { lastDumpPacketAt = Date() }
         var evt = MeshcFromRadioEvent()
         let ok = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return false }
@@ -1122,7 +1434,8 @@ public final class MeshSession: ObservableObject {
             applyEvent(evt)
             return
         }
-        Diagnostics.log("MeshC: decode failed (\(data.count) bytes) — пакет отброшен")
+        fromRadioDecodeFailures += 1
+        Diagnostics.log("MeshC: decode failed (\(data.count) bytes) — пакет отброшен (всего: \(fromRadioDecodeFailures))")
         // Hex-дамп сбойного пакета — для диагностики парсера
         let hex = data.prefix(48).map { String(format: "%02x", $0) }.joined(separator: " ")
         Diagnostics.log("MeshC: failed packet hex: \(hex)")
@@ -1199,20 +1512,29 @@ public final class MeshSession: ObservableObject {
             if evt.has_latitude, evt.has_longitude, !ownLocked {
                 let newLat = Double(evt.latitude_i) / 1e7
                 let newLon = Double(evt.longitude_i) / 1e7
-                node.latitude = newLat
-                node.longitude = newLon
-                if evt.node_num == myNodeNum {
-                    Diagnostics.log(String(format: "nodeinfo: own node position → %.6f, %.6f [MeshC]",
-                                           newLat, newLon))
-                } else if let old = nodes[evt.node_num],
-                          old.latitude == newLat, old.longitude == newLon {
-                    // координаты не изменились — не засоряем лог
+                if newLat == 0 && newLon == 0 {
+                    // (0,0) = GPS без фикса — не затираем известную позицию
+                    // «null island» (единая семантика с appendPositionMessage
+                    // и MeshNode.hasValidPosition)
+                    if evt.node_num == myNodeNum {
+                        Diagnostics.log("nodeinfo: own node position (0,0) — без фикса, игнорирую [MeshC]")
+                    }
                 } else {
-                    // Диагностика: обновление координат удалённой ноды —
-                    // проверка связки «нода A вещает → рация B слышит →
-                    // клиент B показывает» (например, 4hbb → hbb → macOS)
-                    Diagnostics.log(String(format: "nodeinfo: %@ (!%08x) position → %.6f, %.6f [MeshC]",
-                                           node.displayName, evt.node_num, newLat, newLon))
+                    node.latitude = newLat
+                    node.longitude = newLon
+                    if evt.node_num == myNodeNum {
+                        Diagnostics.log(String(format: "nodeinfo: own node position → %.6f, %.6f [MeshC]",
+                                               newLat, newLon))
+                    } else if let old = nodes[evt.node_num],
+                              old.latitude == newLat, old.longitude == newLon {
+                        // координаты не изменились — не засоряем лог
+                    } else {
+                        // Диагностика: обновление координат удалённой ноды —
+                        // проверка связки «нода A вещает → рация B слышит →
+                        // клиент B показывает» (например, 4hbb → hbb → macOS)
+                        Diagnostics.log(String(format: "nodeinfo: %@ (!%08x) position → %.6f, %.6f [MeshC]",
+                                               node.displayName, evt.node_num, newLat, newLon))
+                    }
                 }
             } else if ownLocked, evt.has_latitude, evt.has_longitude {
                 Diagnostics.log("nodeinfo: own node position IGNORED (manual lock)")
@@ -1239,6 +1561,22 @@ public final class MeshSession: ObservableObject {
             if evt.role >= 0 { node.roleText = Self.roleLabel(evt.role) }
             nodes[evt.node_num] = node
             nodeInfoCount += 1
+            // База нод обновлена — проверить алерты (батарея / «не слышна»):
+            // после коммита в карту, иначе evaluateNodeAlerts видит старую ноду
+            evaluateNodeAlerts()
+            // «Появилась»: первый NodeInfo ноды за все сессии (knownNodes
+            // персистится). Во время дампа базы — молча (шторма уведомлений
+            // нет; персист на config_complete); после — уведомление +
+            // немедленный персист. Новые ноды уведомляются вне зависимости от
+            // «только избранные» — новая нода ещё не может быть избранной
+            if knownNodes.insert(evt.node_num).inserted {
+                if configReady, alertsEnabled, notifyAboutNewNodes, evt.node_num != myNodeNum {
+                    fireAlert(node: node, body: "Новая нода в сети")
+                    persist()
+                } else {
+                    knownNodesDirty = true
+                }
+            }
 
         case MESHC_EVT_CHANNEL:
             let name = cString(48) { meshc_evt_channel_name(&evt, $0, 48) }
@@ -1260,15 +1598,23 @@ public final class MeshSession: ObservableObject {
             Diagnostics.log("MeshSession: channel \(evt.ch_index) '\(name)' role=\(evt.ch_role) pskSize=\(pskLen) [MeshC]")
 
         case MESHC_EVT_CONFIG_COMPLETE:
+            if evt.config_complete_id != wantConfigID {
+                Diagnostics.log("MeshSession: config_complete_id=\(evt.config_complete_id) != ожидали \(wantConfigID) — возможно, дамп от предыдущего запроса")
+            }
             Diagnostics.log("MeshSession: config_complete_id=\(evt.config_complete_id), ожидали \(wantConfigID), узлов=\(nodes.count), nodeInfo=\(nodeInfoCount), каналов=\(channels.count) [MeshC]")
             configReady = true
-            configRetryTask?.cancel()
-            nodeDbRefreshTimeoutTask?.cancel()
+            endDumpWatchdog()
             if refreshingNodes {
                 refreshingNodes = false
                 statusText = "База узлов обновлена (\(nodes.count) узлов)"
             } else {
                 statusText = "Готов к работе"
+            }
+            // Незнакомые ноды во время дампа — персист knownNodes одной
+            // записью (первая загрузка/переподключение)
+            if knownNodesDirty {
+                knownNodesDirty = false
+                persist()
             }
             lastError = nil
 
@@ -1373,7 +1719,11 @@ public final class MeshSession: ObservableObject {
             // muted/ignored-ноды не уведомляют (сообщения в истории остаются)
             if (!isConversationOpen(convKey) || !NSApp.isActive),
                !ignoredNodes.contains(msg.fromNode),
-               !mutedNodes.contains(msg.fromNode) {
+               !mutedNodes.contains(msg.fromNode),
+               // Заглушённые каналы не уведомляют (порт mutedNodes для
+               // групповых чатов): сообщения и непрочитанные остаются
+               !(evt.pkt_to == MESHC_BROADCAST_ADDR
+                 && mutedChannels.contains(Int32(truncatingIfNeeded: evt.pkt_channel))) {
                 let senderName = nodes[msg.fromNode]?.displayName
                     ?? String(format: "!%08x", msg.fromNode)
                 let target: ChatSelection = evt.pkt_to == MESHC_BROADCAST_ADDR
@@ -1421,6 +1771,53 @@ public final class MeshSession: ObservableObject {
                 } else {
                     Diagnostics.log("admin ACK (\(adminDesc)) [MeshC]")
                     statusText = "Канал сохранён"
+                }
+                return
+            }
+
+            // Уровень приёма: ACK/NAK на ping-запрос. Ответ ноды — измерение
+            // уровня приёма её пакета нашим радио (rx_snr/rx_rssi заполняет
+            // прошивка при приёме «для отображения»)
+            if let rxNode = pendingRxLevels[requestID] {
+                // Implicit ACK от своей же рации (прошивка услышала ретрансляцию
+                // нашего пакета — пакет распространяется по mesh; from = наша
+                // нода или 0). Это НЕ ответ цели: ждём настоящий ACK/позицию от
+                // ноды — pending и таймаут НЕ снимаем (та же семантика, что у
+                // traceroute: «ACK — pending не снимаем»). Отмечаем распространение
+                // для диагностики таймаута
+                if (errorReason == nil || errorReason == 0),
+                   evt.pkt_from == 0 || (myNodeNum != 0 && evt.pkt_from == myNodeNum) {
+                    rxLevelPropagationSeen.insert(rxNode)
+                    Diagnostics.log("rx-level: implicit ACK от своей рации (пакет \(requestID), from=!\(String(format: "%08x", evt.pkt_from))) — пакет распространяется, ждём ответ цели [MeshC]")
+                    return
+                }
+                pendingRxLevels.removeValue(forKey: requestID)
+                rxLevelTimeoutTasks[rxNode]?.cancel()
+                rxLevelTimeoutTasks[rxNode] = nil
+                if let errorReason, errorReason != 0 {
+                    if evt.pkt_from == rxNode {
+                        // NAK от самой ноды (например, NO_RESPONSE — «нет
+                        // сервиса отвечать»): ноду УСЛЫШАЛИ — её ответ и есть
+                        // измерение; для запроса уровня приёма это не ошибка
+                        recordRxLevel(evt, node: rxNode)
+                        Diagnostics.log("rx-level: NAK от ноды \(String(format: "!%08x", rxNode)) (\(routingErrorText(errorReason))) — уровень записан [MeshC]")
+                    } else {
+                        // NAK от нашей рации/ретранслятора — ноду не слышали
+                        let text = routingErrorText(errorReason)
+                        if var nodeObj = nodes[rxNode] {
+                            nodeObj.rxLevelError = text
+                            nodeObj.rxLevelPending = false
+                            nodes[rxNode] = nodeObj
+                        }
+                        statusText = "Уровень приёма не измерен: \(text)"
+                        Diagnostics.log("rx-level: NAK \(String(format: "!%08x", evt.pkt_from)) для пакета \(requestID): \(text) [MeshC]")
+                    }
+                } else if evt.pkt_from == rxNode {
+                    // ACK от ноды-получателя — запрос доставлен, уровень
+                    // измерен нашим радио при приёме ACK
+                    recordRxLevel(evt, node: rxNode)
+                } else {
+                    Diagnostics.log("rx-level: ACK пакета \(requestID) от \(String(format: "!%08x", evt.pkt_from)) (не цель запроса) — уровень не записан [MeshC]")
                 }
                 return
             }
@@ -1479,17 +1876,51 @@ public final class MeshSession: ObservableObject {
         case UInt32(MESHC_PORT_POSITION_APP):
             if evt.pkt_from == myNodeNum, myNodeNum != 0, manualPosition == nil,
                evt.has_pos_payload, var myNode = nodes[myNodeNum] {
-                myNode.latitude = Double(evt.pos_latitude_i) / 1e7
-                myNode.longitude = Double(evt.pos_longitude_i) / 1e7
-                if evt.has_pos_altitude { myNode.altitude = evt.pos_altitude }
-                myNode.lastHeard = Date()
+                let newLat = Double(evt.pos_latitude_i) / 1e7
+                let newLon = Double(evt.pos_longitude_i) / 1e7
+                myNode.lastHeard = Date() // ноду услышали — даже без GPS-фикса
+                if newLat == 0 && newLon == 0 {
+                    // (0,0) = GPS без фикса — координаты не затираем
+                    Diagnostics.log("position: own node POSITION_APP (0,0) — без фикса, координаты не обновляю [MeshC]")
+                } else {
+                    myNode.latitude = newLat
+                    myNode.longitude = newLon
+                    if evt.has_pos_altitude { myNode.altitude = evt.pos_altitude }
+                    Diagnostics.log(String(format: "position: own node updated from POSITION_APP → %.6f, %.6f [MeshC]",
+                                           newLat, newLon))
+                }
                 nodes[myNodeNum] = myNode
-                Diagnostics.log(String(format: "position: own node updated from POSITION_APP → %.6f, %.6f [MeshC]",
-                                       myNode.latitude ?? 0, myNode.longitude ?? 0))
             } else if evt.pkt_from != myNodeNum {
-                // Входящая геопозиция другой ноды — сообщение в чат
-                // (личный чат с отправителем или канал)
-                appendPositionMessage(evt)
+                // Уровень приёма — две стороны ping-обмена:
+                // 1) ответ-позиция НАШЕГО запроса (мы пинговали): корреляция
+                //    по request_id/reply_id == id нашего запроса;
+                // 2) входящий ping-запрос (пингуют нас): Data.want_response=true
+                //    (обычные сообщения «📍 геопозиция» его не несут — надёжный
+                //    признак запроса). В обоих случаях позиция-пакет — транспорт
+                //    запроса/измерения: позицию ноды обновляем, но в чат не
+                //    добавляем и не уведомляем (запрос/ответ не должен порождать
+                //    сообщение геопозиции ни у цели, ни у стороны запроса);
+                //    дедуп-трекер не трогаем — штатная рассылка позиции покажется
+                if let packetID = pendingRxLevels.first(where: {
+                    $0.value == evt.pkt_from &&
+                    ($0.key == evt.pkt_request_id || $0.key == evt.pkt_reply_id)
+                })?.key {
+                    pendingRxLevels.removeValue(forKey: packetID)
+                    rxLevelTimeoutTasks[evt.pkt_from]?.cancel()
+                    rxLevelTimeoutTasks[evt.pkt_from] = nil
+                    recordRxLevel(evt, node: evt.pkt_from)
+                    appendPositionMessage(evt, suppressChat: true)
+                    Diagnostics.log("rx-level: получен ответ-позиция на пакет \(packetID) от \(String(format: "!%08x", evt.pkt_from)) — уровень записан, в чат не добавлен [MeshC]")
+                } else if evt.pkt_want_response {
+                    // Входящий ping-запрос уровня приёма (другая нода пингует
+                    // нас): позиция в пакете — позиция просящей стороны
+                    appendPositionMessage(evt, suppressChat: true)
+                    Diagnostics.log("rx-level: входящий ping-запрос от \(String(format: "!%08x", evt.pkt_from)) — позиция ноды обновлена, в чат не добавлен [MeshC]")
+                } else {
+                    // Входящая геопозиция другой ноды — сообщение в чат
+                    // (личный чат с отправителем или канал)
+                    appendPositionMessage(evt)
+                }
             }
 
         case UInt32(MESHC_PORT_TELEMETRY):
@@ -1519,7 +1950,12 @@ public final class MeshSession: ObservableObject {
     /// Дедупликация: та же нода с теми же координатами в течение 5 минут
     /// пропускается — дублирующая доставка (MQTT+LoRa) не спамят чат.
     /// (0,0) = GPS без фикса — пропускается (единая проверка hasValidPosition)
-    private func appendPositionMessage(_ evt: MeshcFromRadioEvent) {
+    /// Входящая геопозиция. suppressChat — позиция-ответ на ping-запрос
+    /// уровня приёма: позиция ноды обновляется (как всегда), но сообщение в
+    /// чат не добавляется, непрочитанные/уведомления не начисляются и
+    /// дедуп-трекер не пишется (последующая штатная рассылка той же позиции
+    /// покажется в чате как обычное сообщение)
+    private func appendPositionMessage(_ evt: MeshcFromRadioEvent, suppressChat: Bool = false) {
         guard evt.has_pos_payload else { return }
         let lat = Double(evt.pos_latitude_i) / 1e7
         let lon = Double(evt.pos_longitude_i) / 1e7
@@ -1534,6 +1970,12 @@ public final class MeshSession: ObservableObject {
             if evt.has_pos_altitude { node.altitude = evt.pos_altitude }
             node.lastHeard = Date()
             nodes[evt.pkt_from] = node
+        }
+
+        // Позиция-ответ ping-запроса: позиция обновлена — в чат не идём
+        if suppressChat {
+            Diagnostics.log("position: ответ-позиция ping-запроса от \(evt.pkt_from) → позиция ноды обновлена, в чат не добавляется [MeshC]")
+            return
         }
 
         // Рассылки каналов: сообщение — только при включённой настройке
@@ -1577,7 +2019,11 @@ public final class MeshSession: ObservableObject {
         // muted/ignored-ноды не уведомляют (сообщения в истории остаются)
         if (!isConversationOpen(convKey) || !NSApp.isActive),
            !ignoredNodes.contains(msg.fromNode),
-           !mutedNodes.contains(msg.fromNode) {
+           !mutedNodes.contains(msg.fromNode),
+           // Заглушённые каналы не уведомляют (позиционные рассылки
+           // каналов — те же правила, что у текстовых сообщений)
+           !(evt.pkt_to == MESHC_BROADCAST_ADDR
+             && mutedChannels.contains(Int32(truncatingIfNeeded: evt.pkt_channel))) {
             let senderName = nodes[msg.fromNode]?.displayName
                 ?? String(format: "!%08x", msg.fromNode)
             let target: ChatSelection = evt.pkt_to == MESHC_BROADCAST_ADDR
@@ -1632,6 +2078,8 @@ public final class MeshSession: ObservableObject {
         }
         node.telemetry = tel
         nodes[nodeNum] = node
+        // Телеметрия смержена и закоммичена — проверить алерты батареи
+        evaluateNodeAlerts()
         Diagnostics.log(String(format: "telemetry: %@ kind=%d [MeshC]",
                                String(format: "!%08x", nodeNum), evt.tel_kind))
     }
@@ -1828,6 +2276,185 @@ public final class MeshSession: ObservableObject {
         return result
     }
 
+    // MARK: Уровень приёма ноды («ping» через POSITION_APP + want_response)
+
+    /// Таймаут ответа уровня приёма масштабируется размером сети (та же
+    /// формула, что у tracerouteTimeoutSeconds): в большой сети multi-hop
+    /// обмен с ретраями и duty-cycle-задержками идёт дольше (162 ноды →
+    /// ~70 с). Прямой (1-hop) цели отвечают за секунды — запас здесь
+    /// страховка, а не норма.
+    public static func rxLevelTimeoutSeconds(nodeCount: Int) -> Int {
+        min(90, max(30, Int((30.0 + Double(nodeCount) * 0.25).rounded())))
+    }
+
+    /// Текущий таймаут уровня приёма для нашей базы узлов (секунды)
+    public var rxLevelTimeoutSeconds: Int {
+        Self.rxLevelTimeoutSeconds(nodeCount: nodes.count)
+    }
+
+    /// Максимум попыток запроса уровня приёма (первая + один повтор): после
+    /// первого implicit ACK наша рация прекращает ретрансляции (прошивка:
+    /// «ретрансляция услышана = пакет пошёл в mesh»), поэтому волна,
+    /// погибшая на промежуточном хопе, автоматически не повторяется —
+    /// вторая попытка даёт второй flood-волне шанс дойти до multi-hop цели
+    /// (та же семантика, что у traceroute).
+    public static let rxLevelMaxAttempts = 2
+
+    /// Запрос уровня приёма ноды («ping»): отправляем ноде пакет POSITION_APP
+    /// с просьбой ответить (Data.want_response + MeshPacket.want_ack).
+    /// Нода отвечает (ACK и/или позиция — хук want_response «верни свою
+    /// позицию одноадресно»); наше радио измеряет rx_snr/rx_rssi пакета-
+    /// ответа при приёме (прошивка передаёт эти метрики клиенту «для
+    /// отображения»). Результат — в панели ноды; RSSI используется для
+    /// грубой оценки дальности (GeoMath.estimatedDistanceKmFromRssi).
+    /// В пакет включается наша позиция (effectivePosition — если есть):
+    /// протокольная семантика запроса позиции; без позиции пакет уходит
+    /// с (0,0) — в Meshtastic это «позиция не задана», измерение от этого
+    /// не зависит.
+    public func sendRxLevelRequest(to nodeNum: UInt32) {
+        guard state == .connected else {
+            lastError = "Уровень приёма: нет подключения к рации"
+            return
+        }
+        rxLevelAttempts[nodeNum] = 1
+        rxLevelPropagationSeen.remove(nodeNum)
+        dispatchRxLevelRequest(nodeNum, attempt: 1)
+    }
+
+    /// Одна отправка запроса уровня приёма (в т.ч. авто-повтор по таймауту)
+    private func dispatchRxLevelRequest(_ nodeNum: UInt32, attempt: Int) {
+        let channel = sendChannelFor(nodeNum: nodeNum)
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        // hop_limit: как у traceroute — настроенный в рации LoRa hop_limit
+        // (иначе дальние цели не достигаются), fallback 7; 0 означает
+        // «только прямым соседям» (см. комментарий в dispatchTraceroute)
+        let cfgHop = loraInfo?.hopLimit ?? 0
+        let hopLimit = cfgHop > 0 ? cfgHop : 7
+        var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+        let n = buf.withUnsafeMutableBufferPointer {
+            var msg = MeshcPositionMessage()
+            msg.packet_id = packetID
+            msg.to = nodeNum
+            msg.channel = channel
+            if let pos = effectivePosition {
+                msg.latitude_i = Int32((pos.lat * 1e7).rounded())
+                msg.longitude_i = Int32((pos.lon * 1e7).rounded())
+            }
+            if let alt = manualPosition?.altitude ?? nodes[myNodeNum]?.altitude {
+                msg.has_altitude = true
+                msg.altitude = alt
+            }
+            msg.time = UInt32(Date().timeIntervalSince1970)
+            msg.want_ack = true
+            msg.want_response = true
+            msg.hop_limit = hopLimit
+            return Int(meshc_enc_position_message($0.baseAddress!, $0.count, &msg))
+        }
+        guard n > 0 else {
+            lastError = "MeshC: ошибка кодирования запроса уровня приёма"
+            return
+        }
+        ble.send(Data(buf.prefix(n)))
+        pendingRxLevels[packetID] = nodeNum
+        if var nodeObj = nodes[nodeNum] {
+            nodeObj.rxLevelError = nil
+            nodeObj.rxLevelPending = true
+            nodes[nodeNum] = nodeObj
+        }
+        // Таймаут масштабируется размером сети (см. rxLevelTimeoutSeconds):
+        // в сети на 145–250 нод multi-hop обмен с ретраями идёт дольше 30 с
+        let waitSeconds = Self.rxLevelTimeoutSeconds(nodeCount: nodes.count)
+        rxLevelTimeoutTasks[nodeNum]?.cancel()
+        rxLevelTimeoutTasks[nodeNum] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(waitSeconds) * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.rxLevelTimeoutTasks[nodeNum] = nil
+                guard self.pendingRxLevels.contains(where: { $0.value == nodeNum }) else { return }
+                self.pendingRxLevels = self.pendingRxLevels.filter { $0.value != nodeNum }
+                // Авто-повтор: в загруженной mesh-сети запрос/ответ могли
+                // потеряться на промежуточном хопе (после первого implicit
+                // ACK рация больше не ретранслирует) — отправляем ещё раз
+                if attempt < Self.rxLevelMaxAttempts {
+                    self.rxLevelAttempts[nodeNum] = attempt + 1
+                    Diagnostics.log(String(format: "MeshSession: rx-level timeout %@ за %d с — авто-повтор %d/%d [MeshC]",
+                                           String(format: "!%08x", nodeNum), waitSeconds,
+                                           attempt + 1, Self.rxLevelMaxAttempts))
+                    self.dispatchRxLevelRequest(nodeNum, attempt: attempt + 1)
+                    self.statusText = "Повторяю запрос уровня приёма… (попытка \(attempt + 1)/\(Self.rxLevelMaxAttempts), ожидание до \(waitSeconds) с)"
+                    return
+                }
+                // Финальная неудача (все попытки исчерпаны)
+                // Диагностика: пакет ретранслировали в mesh (implicit ACK нашей
+                // рации), но цель не ответила — или тишина вообще (нода офлайн)
+                let propagated = self.rxLevelPropagationSeen.contains(nodeNum)
+                self.rxLevelPropagationSeen.remove(nodeNum)
+                self.rxLevelAttempts.removeValue(forKey: nodeNum)
+                let errText = propagated
+                    ? "Ответ не получен за \(waitSeconds) с — пакет ретранслирован в mesh, но нода не ответила"
+                    : "Ответ не получен за \(waitSeconds) с — нода, похоже, офлайн"
+                if var nodeObj = self.nodes[nodeNum] {
+                    nodeObj.rxLevelError = errText
+                    nodeObj.rxLevelPending = false
+                    self.nodes[nodeNum] = nodeObj
+                }
+                self.statusText = propagated
+                    ? "Уровень приёма не получен — нода не ответила"
+                    : "Уровень приёма не получен — нода, похоже, офлайн"
+                Diagnostics.log(String(format: "rx-level: timeout %@ за %d с (попыток: %d) [MeshC]",
+                                       String(format: "!%08x", nodeNum), waitSeconds, attempt))
+            }
+        }
+        statusText = "Запрашиваю уровень приёма \(String(format: "!%08x", nodeNum))… (ожидание до \(waitSeconds) с)"
+        Diagnostics.log(String(format: "MeshSession: rx-level-запрос до %@ (канал %u, hop %u, попытка %d/%d) [MeshC]",
+                               String(format: "!%08x", nodeNum), channel, hopLimit,
+                               attempt, Self.rxLevelMaxAttempts))
+    }
+
+    /// Записать уровень приёма ноды из пакета-ответа (rx_snr/rx_rssi —
+    /// метрики приёма пакета на нашем радио; прошивка заполняет их при
+    /// приёме «для отображения»). Заодно обновляем lastHeard — ноду только
+    /// что услышали. Пакет без метрик (старая прошивка/история) — время
+    /// запроса фиксируется, значения остаются прежними.
+    private func recordRxLevel(_ evt: MeshcFromRadioEvent, node nodeNum: UInt32) {
+        var nodeObj = nodes[nodeNum] ?? MeshNode(num: nodeNum, longName: "", shortName: "",
+                                                 userID: String(format: "!%08x", nodeNum),
+                                                 lastHeard: nil)
+        if evt.has_pkt_rx_snr { nodeObj.rxLevelSnr = evt.pkt_rx_snr }
+        if evt.has_pkt_rx_rssi { nodeObj.rxLevelRssi = Int(evt.pkt_rx_rssi) }
+        nodeObj.rxLevelAt = Date()
+        nodeObj.rxLevelError = nil
+        nodeObj.rxLevelPending = false
+        nodeObj.lastHeard = Date()
+        nodes[nodeNum] = nodeObj
+        rxLevelPropagationSeen.remove(nodeNum)
+        rxLevelAttempts.removeValue(forKey: nodeNum)
+        statusText = "Уровень приёма \(String(format: "!%08x", nodeNum)) получен"
+        Diagnostics.log(String(format: "rx-level: %@ — SNR=%@, RSSI=%@ [MeshC]",
+                               String(format: "!%08x", nodeNum),
+                               evt.has_pkt_rx_snr ? String(format: "%.1f dB", evt.pkt_rx_snr) : "—",
+                               evt.has_pkt_rx_rssi ? "\(evt.pkt_rx_rssi) dBm" : "—"))
+    }
+
+    /// Человекочитаемый текст уровня приёма ноды («-100 dBm · SNR 2.5 dB»);
+    /// nil — метрик ещё нет (запрос не выполнялся/не пришёл)
+    public func rxLevelText(for nodeNum: UInt32) -> String? {
+        guard let node = nodes[nodeNum] else { return nil }
+        var parts: [String] = []
+        if let rssi = node.rxLevelRssi { parts.append("\(rssi) dBm") }
+        if let snr = node.rxLevelSnr { parts.append(String(format: "SNR %.1f dB", snr)) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// Грубая оценка дальности ноды по измеренному RSSI (км; log-distance
+    /// модель затухания — см. GeoMath.estimatedDistanceKmFromRssi).
+    /// nil — RSSI ещё не измерен
+    public func rxLevelDistanceKm(for nodeNum: UInt32) -> Double? {
+        guard let rssi = nodes[nodeNum]?.rxLevelRssi else { return nil }
+        return GeoMath.estimatedDistanceKmFromRssi(rssiDbm: Double(rssi))
+    }
+
     private static func pairingModeLabel(_ raw: Int32) -> String {
         switch raw {
         case 0: return "Random PIN (показывается на экране рации)"
@@ -1899,13 +2526,55 @@ public final class MeshSession: ObservableObject {
         }
     }
 
+    /// Ошибка отправки сообщения канала (BLE-запись не удалась / пакет не
+    /// влез в лимит): оптимистичный «доставлено» для неотправленного пакета
+    /// — ложь, помечаем failed
+    private func markChannelSendFailed(_ packetID: UInt32, channel: Int32, reason: String) {
+        Task { @MainActor in
+            guard var list = channelMessages[channel],
+                  let idx = list.lastIndex(where: { $0.packetID == packetID && !$0.isIncoming }) else { return }
+            list[idx].status = .failed
+            channelMessages[channel] = list
+            persist()
+            Diagnostics.log("channel message \(packetID) failed: \(reason)")
+        }
+    }
+
+    /// Обрыв соединения: пакеты, ждавшие ACK, уже не дождутся его —
+    /// помечаем failed и чистим реестры корреляции (иначе утечки и
+    /// зависшие статусы реакций/админ-запросов/операций над нодами)
+    private func failPendingOnDisconnect() {
+        guard !pendingAcks.isEmpty || !reactionPackets.isEmpty
+            || !adminRequests.isEmpty || !nodeOps.isEmpty else { return }
+        Diagnostics.log("MeshSession: обрыв — \(pendingAcks.count) ждут ACK, \(reactionPackets.count) реакций, \(adminRequests.count) admin, \(nodeOps.count) nodeOps → failed")
+        for (packetID, nodeNum) in pendingAcks {
+            updateMessageStatus(packetID, to: nodeNum, status: .failed, note: "соединение разорвано до ACK")
+        }
+        pendingAcks.removeAll()
+        for (packetID, info) in reactionPackets {
+            updateReactionStatus(convKey: info.convKey, targetPacketID: info.targetID,
+                                 packetID: packetID, status: .failed)
+        }
+        reactionPackets.removeAll()
+        adminRequests.removeAll()
+        nodeOps.removeAll()
+    }
+
     private func persist() {
         store.save(direct: conversations, channels: channelMessages, reactions: reactions,
                    unread: unreadCounts,
                    prefs: NodePrefs(favorites: favoriteNodes, ignored: ignoredNodes, muted: mutedNodes,
                                     notes: nodeNotes),
                    manualPosition: manualPosition,
-                   showChannelPositions: showChannelPositions)
+                   showChannelPositions: showChannelPositions,
+                   channelMuted: mutedChannels,
+                   alertsEnabled: alertsEnabled,
+                   alertsFavoritesOnly: alertsFavoritesOnly,
+                   batteryAlertThreshold: batteryAlertThreshold,
+                   notHeardAlertHours: notHeardAlertHours,
+                   knownNodes: knownNodes,
+                   notifyAboutNewNodes: notifyAboutNewNodes,
+                   notHeardAlertEnabled: notHeardAlertEnabled)
     }
 
     // MARK: Непрочитанные
@@ -1969,7 +2638,10 @@ public final class MeshSession: ObservableObject {
             msg.channel = channel
             msg.text = bytes.baseAddress
             msg.text_len = bytes.count
-            msg.want_ack = true
+            // Канальные broadcast-реакции — без ACK: подтверждения от всех
+            // нод затопили бы канал (та же политика, что у текста/позиции
+            // канала); личные реакции — с ACK (отслеживаем доставку)
+            msg.want_ack = (to != MESHC_BROADCAST_ADDR)
             msg.hop_limit = 3
             msg.reply_id = targetPacketID
             msg.has_reply_id = true
@@ -1982,12 +2654,23 @@ public final class MeshSession: ObservableObject {
             lastError = "MeshC: ошибка кодирования реакции"
             return
         }
-        ble.send(Data(buf.prefix(n)))
-        reactionPackets[packetID] = (convKey, targetPacketID)
-        // Оптимистично добавляем свою реакцию
+        let isBroadcast = (to == MESHC_BROADCAST_ADDR)
+        // Реестр и реакция — ДО отправки: onFailure асинхронный
+        if !isBroadcast { reactionPackets[packetID] = (convKey, targetPacketID) }
+        // Broadcast-реакция оптимистично «доставлено» (ACK не ждём);
+        // личная — «⏳» до ACK/NAK
         addReaction(convKey: convKey, targetPacketID: targetPacketID,
                     Reaction(emoji: trimmed, fromNode: myNodeNum,
-                             packetID: packetID, date: Date(), status: .sending))
+                             packetID: packetID, date: Date(),
+                             status: isBroadcast ? .delivered : .sending))
+        ble.send(Data(buf.prefix(n)), onFailure: isBroadcast ? nil : { [weak self] reason in
+            Task { @MainActor in
+                self?.reactionPackets.removeValue(forKey: packetID)
+                self?.updateReactionStatus(convKey: convKey, targetPacketID: targetPacketID,
+                                           packetID: packetID, status: .failed)
+                Diagnostics.log("reaction: запись не удалась — \(reason)")
+            }
+        })
         Diagnostics.log("reaction: send \(trimmed) → target \(targetPacketID) (\(convKey))")
     }
 

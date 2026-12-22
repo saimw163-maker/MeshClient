@@ -1,0 +1,98 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Балун с информацией о ноде (osmdroid info-window по клику на маркер).
+     Кнопка «Открыть чат» — TextView с фоном (не зависит от темы активити).
+     Поля: имя, ID, расстояние, хопы, позиция.
+     Крестик «✕» в шапке закрывает балун (паритет macOS balloonCard:
+     xmark.circle.fill «Закрыть»). Строка имени — wrap_content без weight:
+     osmdroid меряет инфо-окно как wrap_content-дочерний MapView, и weight
+     внутри wrap_content растянул бы карточку на всю ширину экрана.
+     Заполняется NodeBalloonInfoWindow.onOpen под кликнутую ноду. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:background="@drawable/balloon_background"
+    android:minWidth="180dp"
+    android:orientation="vertical"
+    android:padding="12dp">
+
+    <LinearLayout
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/balloonName"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:textColor="#DE000000"
+            android:textSize="16sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/balloonClose"
+            android:layout_width="22dp"
+            android:layout_height="22dp"
+            android:layout_marginStart="8dp"
+            android:background="@drawable/balloon_close_background"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:text="✕"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/balloonId"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:fontFamily="monospace"
+        android:textColor="#8A000000"
+        android:textSize="12sp" />
+
+    <TextView
+        android:id="@+id/balloonDistance"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:textColor="#DE000000"
+        android:textSize="12sp" />
+
+    <TextView
+        android:id="@+id/balloonHops"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:textColor="#DE000000"
+        android:textSize="12sp" />
+
+    <TextView
+        android:id="@+id/balloonPosition"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="1dp"
+        android:fontFamily="monospace"
+        android:textColor="#8A000000"
+        android:textSize="11sp" />
+
+    <TextView
+        android:id="@+id/balloonOpenChat"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/balloon_button_background"
+        android:clickable="true"
+        android:focusable="true"
+        android:gravity="center"
+        android:paddingBottom="8dp"
+        android:paddingTop="8dp"
+        android:text="Открыть чат"
+        android:textColor="#FFFFFF"
+        android:textSize="14sp"
+        android:textStyle="bold" />
+</LinearLayout>

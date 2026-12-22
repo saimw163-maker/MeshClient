@@ -83,7 +83,9 @@ Java_org_meshtastic_meshc_MeshCBridge_nativeEncodePositionMessage(JNIEnv *env, j
                                                                   jint latI, jint lonI,
                                                                   jboolean hasAlt, jint alt,
                                                                   jint time,
-                                                                  jboolean wantAck, jint hopLimit) {
+                                                                  jboolean wantAck,
+                                                                  jboolean wantResponse,
+                                                                  jint hopLimit) {
     (void)cls;
     MeshcPositionMessage msg;
     memset(&msg, 0, sizeof(msg));
@@ -96,6 +98,7 @@ Java_org_meshtastic_meshc_MeshCBridge_nativeEncodePositionMessage(JNIEnv *env, j
     msg.altitude = (int32_t)alt;
     msg.time = (uint32_t)time;
     msg.want_ack = wantAck ? true : false;
+    msg.want_response = wantResponse ? true : false;
     msg.hop_limit = (uint32_t)hopLimit;
 
     uint8_t buf[MESHC_MAX_MSG_LEN];

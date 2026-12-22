@@ -112,7 +112,9 @@ fun SettingsScreen(version: Int) {
         PositionSection(session, version)
         PhoneGpsSection(session, version)
         ChatPositionsSection(session, version)
+        AlertsSection(session, version)
         DiagnosticsSection()
+        HelpSection()
         Spacer(Modifier.height(24.dp))
     }
 }
@@ -200,6 +202,73 @@ private fun DiagnosticsLogOverlay(onClose: () -> Unit) {
                     text,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
+                )
+            }
+        }
+    }
+}
+
+// ---- Секция: справка ----
+
+@Composable
+private fun HelpSection() {
+    var showHelp by remember { mutableStateOf(false) }
+    Card {
+        Column(
+            Modifier.fillMaxWidth().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text("Справка", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text(
+                "Описание всех возможностей приложения: подключение, чаты, карта, " +
+                    "управление нодами, трассировка маршрута, уровень приёма, " +
+                    "телеметрия и настройки.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.secondary,
+            )
+            OutlinedButton(onClick = { showHelp = true }) {
+                Text("Открыть справку", fontSize = 13.sp)
+            }
+        }
+    }
+    if (showHelp) {
+        HelpOverlay(onClose = { showHelp = false })
+    }
+}
+
+/** Полноэкранная справка: Markdown-документ (assets/help.md — зеркало
+    docs/HELP.md), отрисовка через MarkdownView (порт HelpView.swift macOS).
+    Скролл — на самой справке (документ длинный). */
+@Composable
+private fun HelpOverlay(onClose: () -> Unit) {
+    val context = LocalContext.current
+    val markdown = remember {
+        runCatching {
+            context.assets.open("help.md").bufferedReader().use { it.readText() }
+        }.getOrDefault("# Справка\n\nНе удалось загрузить документ справки.")
+    }
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background,
+        ) {
+            Column(
+                Modifier.fillMaxSize().padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onClose) { Text("← Назад", fontSize = 13.sp) }
+                    Text("Справка", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                }
+                MarkdownView(
+                    markdown = markdown,
                     modifier = Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
                 )
             }
@@ -690,6 +759,101 @@ private fun ChatPositionsSection(
                     session.setShowChannelPositions(on)
                 },
             )
+        }
+    }
+}
+
+@Composable
+private fun AlertsSection(
+    session: org.meshtastic.meshclient.MeshSession,
+    version: Int,
+) {
+    MeshtasticService.uiTick.value // подписка секции на тик (см. NodesScreen)
+
+    SectionCard("Алерты нод") {
+        Text(
+            "Уведомление, когда батарея ноды опускается ниже порога или " +
+                "нода не слышна N часов. Новая нода уведомляется при первом " +
+                "упоминании в сети после загрузки базы — вне зависимости от " +
+                "«только для избранных»; при переподключении дамп базы " +
+                "молчит. Учитываются только реальные проценты батареи: " +
+                "питание USB и неизвестный уровень игнорируются. Своя нода " +
+                "не алертится.",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.secondary,
+        )
+        Spacer(Modifier.height(8.dp))
+        // Включить алерты
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Включить алерты нод", fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Switch(
+                checked = session.alertsEnabled,
+                onCheckedChange = { on -> session.setAlertsEnabled(on) },
+            )
+        }
+        // Новая нода в сети
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Новая нода в сети", fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Switch(
+                checked = session.notifyAboutNewNodes,
+                onCheckedChange = { on -> session.setNotifyAboutNewNodes(on) },
+            )
+        }
+        // Нода пропала (не слышна N часов)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Нода пропала (не слышна N ч)", fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Switch(
+                checked = session.notHeardAlertEnabled,
+                onCheckedChange = { on -> session.setNotHeardAlertEnabled(on) },
+            )
+        }
+        // Только избранные
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Только для избранных нод", fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Switch(
+                checked = session.alertsFavoritesOnly,
+                onCheckedChange = { on -> session.setAlertsFavoritesOnly(on) },
+            )
+        }
+        // Порог батареи (5...50%, шаг 5)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Порог батареи", fontSize = 14.sp, modifier = Modifier.weight(1f))
+            TextButton(onClick = { session.setBatteryAlertThreshold(session.batteryAlertThreshold - 5) }) {
+                Text("−", fontSize = 16.sp)
+            }
+            Text("${session.batteryAlertThreshold}%", fontSize = 13.sp)
+            TextButton(onClick = { session.setBatteryAlertThreshold(session.batteryAlertThreshold + 5) }) {
+                Text("+", fontSize = 16.sp)
+            }
+        }
+        // Порог «не слышна» (1...168 ч, шаг 1)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Не слышна", fontSize = 14.sp, modifier = Modifier.weight(1f))
+            TextButton(onClick = { session.setNotHeardAlertHours(session.notHeardAlertHours - 1) }) {
+                Text("−", fontSize = 16.sp)
+            }
+            Text("${session.notHeardAlertHours} ч", fontSize = 13.sp)
+            TextButton(onClick = { session.setNotHeardAlertHours(session.notHeardAlertHours + 1) }) {
+                Text("+", fontSize = 16.sp)
+            }
         }
     }
 }

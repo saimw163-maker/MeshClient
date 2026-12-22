@@ -4,7 +4,8 @@
  * Номера полей соответствуют meshtastic/protobufs (firmware 2.7):
  *   ToRadio:      packet=1, want_config_id=3
  *   MeshPacket:   from=1(f32), to=2(f32), channel=3, decoded=4, id=6(f32),
- *                 hop_limit=9, want_ack=10, priority=11
+ *                 hop_limit=9, want_ack=10, priority=11,
+ *                 rx_snr=8(f32), rx_rssi=12 (int32 varint)
  *   Data:         portnum=1, payload=2, want_response=3, request_id=6(f32)
  *   FromRadio:    packet=2, my_info=3, node_info=4, config=5,
  *                 config_complete_id=7, channel=10, metadata=13
@@ -177,7 +178,7 @@ size_t meshc_enc_position_message(uint8_t *buf, size_t cap, const MeshcPositionM
     size_t data_len = enc_data(data_buf, sizeof(data_buf),
                                MESHC_PORT_POSITION_APP,
                                pos_buf, p.len,
-                               false, 0, false,
+                               msg->want_response, 0, false,
                                0, false, 0);
     if (data_len == 0) return 0;
 
@@ -814,6 +815,12 @@ static bool parse_data_msg(const uint8_t *msg, size_t len,
             if (wire != MESHC_WIRE_FIXED32) return false;
             evt->pkt_request_id = meshc_reader_read_fixed32(&r);
             break;
+        case 3: /* want_response (varint) — для POSITION_APP: true у
+                   входящего ping-запроса уровня приёма, false у обычного
+                   сообщения геопозиции */
+            if (wire != MESHC_WIRE_VARINT) return false;
+            evt->pkt_want_response = meshc_reader_read_varint(&r) != 0;
+            break;
         case 7: /* reply_id (fixed32) */
             if (wire != MESHC_WIRE_FIXED32) return false;
             evt->pkt_reply_id = meshc_reader_read_fixed32(&r);
@@ -889,6 +896,24 @@ static bool parse_mesh_packet(const uint8_t *msg, size_t len,
         case 6: /* id (fixed32) */
             if (wire != MESHC_WIRE_FIXED32) return false;
             evt->pkt_id = meshc_reader_read_fixed32(&r);
+            break;
+        case 8: /* rx_snr (fixed32 float) — SNR пакета на нашем радио
+                   (прошивка заполняет при приёме «для отображения») */
+            if (wire != MESHC_WIRE_FIXED32) return false;
+            {
+                uint32_t bits = meshc_reader_read_fixed32(&r);
+                float f;
+                memcpy(&f, &bits, sizeof(f));
+                evt->pkt_rx_snr = f;
+                evt->has_pkt_rx_snr = true;
+            }
+            break;
+        case 12: /* rx_rssi (int32 varint) — RSSI пакета на нашем радио;
+                    отрицательные — 64-битное знаковое расширение (proto3
+                    int32), 0 — валидное показание (explicit presence) */
+            if (wire != MESHC_WIRE_VARINT) return false;
+            evt->pkt_rx_rssi = (int32_t)meshc_reader_read_varint(&r);
+            evt->has_pkt_rx_rssi = true;
             break;
         default:
             if (!meshc_reader_skip_field(&r, wire)) return false;
@@ -1336,6 +1361,9 @@ bool meshc_dec_from_radio(const uint8_t *data, size_t len, MeshcFromRadioEvent *
 /* ---- Аксессоры ---- */
 
 static size_t copy_field(const char *src, char *out, size_t cap) {
+    /* cap=0: guard обязателен — иначе cap-1 переполняется до SIZE_MAX,
+       memcpy уводит всю строку в буфер нулевой ёмкости */
+    if (cap == 0 || out == NULL || src == NULL) return 0;
     size_t n = strlen(src);
     if (n > cap - 1) n = cap - 1;
     memcpy(out, src, n);
@@ -1400,6 +1428,8 @@ static void json_hex(MeshcJson *j, const char *key, const uint8_t *data, size_t 
 }
 
 size_t meshc_event_to_json(const MeshcFromRadioEvent *evt, char *out, size_t cap) {
+    /* cap=0: путь overflow пишет out[0]='\0' — запрещаем буфер нулевой ёмкости */
+    if (cap == 0 || out == NULL) return 0;
     MeshcJson j = { .buf = out, .cap = cap, .pos = 0, .overflow = false };
     json_append(&j, "{");
     json_append(&j, "\"type\":%d", (int)evt->type);
@@ -1516,7 +1546,10 @@ size_t meshc_event_to_json(const MeshcFromRadioEvent *evt, char *out, size_t cap
         if (evt->pkt_request_id != 0) json_append(&j, ",\"pkt_request_id\":%u", evt->pkt_request_id);
         if (evt->pkt_reply_id != 0) json_append(&j, ",\"pkt_reply_id\":%u", evt->pkt_reply_id);
         if (evt->pkt_emoji_flag != 0) json_append(&j, ",\"pkt_emoji_flag\":%u", evt->pkt_emoji_flag);
+        if (evt->pkt_want_response) json_append(&j, ",\"pkt_want_response\":true");
         if (evt->routing_error >= 0) json_append(&j, ",\"routing_error\":%d", evt->routing_error);
+        if (evt->has_pkt_rx_snr) json_append(&j, ",\"pkt_rx_snr\":%.2f", evt->pkt_rx_snr);
+        if (evt->has_pkt_rx_rssi) json_append(&j, ",\"pkt_rx_rssi\":%d", evt->pkt_rx_rssi);
         if (evt->is_admin_response) json_append(&j, ",\"is_admin_response\":true");
         if (evt->has_pos_payload) {
             json_append(&j, ",\"pos_latitude_i\":%d", evt->pos_latitude_i);
@@ -1627,6 +1660,8 @@ size_t meshc_evt_psk(const MeshcFromRadioEvent *evt, uint8_t *out, size_t cap) {
     return n;
 }
 size_t meshc_evt_device_id_hex(const MeshcFromRadioEvent *evt, char *out, size_t cap) {
+    /* cap=0: иначе out[0]='\0' — запись в буфер нулевой ёмкости */
+    if (cap == 0 || out == NULL) return 0;
     static const char digits[] = "0123456789abcdef";
     size_t n = 0;
     for (size_t i = 0; i < evt->device_id_len; i++) {

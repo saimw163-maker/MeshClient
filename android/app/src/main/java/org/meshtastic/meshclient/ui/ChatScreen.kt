@@ -23,6 +23,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Send
@@ -40,6 +42,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -68,6 +72,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.meshtastic.meshclient.ChatMessage
+import org.meshtastic.meshclient.GeoMath
 import org.meshtastic.meshclient.MeshtasticService
 import org.meshtastic.meshclient.MessageStatus
 import org.meshtastic.meshclient.MeshNode
@@ -82,7 +87,10 @@ import kotlin.math.sin
 /** Быстрые реакции (как в macOS-версии) */
 private val quickReactionEmojis = listOf("👍", "👎", "❤️", "😂", "🎉", "🔥", "✅", "❌", "❓", "🙏")
 
-private val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
+/// Дата и время сообщения (dd.MM.yyyy HH:mm): сообщение могло прийти в
+/// прошедший день (store-and-forward / отложенная доставка) — одного
+/// времени недостаточно; формат совпадает с MessageBubble macOS ChatView
+private val timeFormat = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault())
 
 // ---- Экраны-обёртки ----
 
@@ -193,6 +201,8 @@ fun GroupChatScreen(
         },
         onDeleteMessage = { session.deleteMessage(it, channelIndex) },
         onClearHistory = { session.clearConversation(channelIndex) },
+        isChannelMuted = session.isChannelMuted(channelIndex),
+        onToggleChannelMute = { session.toggleChannelMuted(channelIndex) },
         onBack = onBack,
         session = session,
         forwardDestinations = buildForwardDestinations(session),
@@ -239,6 +249,10 @@ private fun ChatScreenScaffold(
     nodeInfo: MeshNode? = null,
     nodeInfoManualLocked: Boolean = false,
     onShowOnMap: (() -> Unit)? = null,
+    /** Заглушено ли уведомление канала (порт GroupChatView macOS):
+        только групповой чат (в личном чате — null у onToggleChannelMute) */
+    isChannelMuted: Boolean = false,
+    onToggleChannelMute: (() -> Unit)? = null,
     session: MeshSession,
     forwardDestinations: List<ForwardDest>,
     onForwardSend: (ForwardDest, String) -> Unit,
@@ -261,6 +275,10 @@ private fun ChatScreenScaffold(
     var showClearConfirm by remember { mutableStateOf(false) }
     // Подтверждение отправки геопозиции (📍 в строке ввода)
     var showSendPositionConfirm by remember { mutableStateOf(false) }
+    // Вкладки личного чата: 0 = «Информация» (панель о ноде + кнопки),
+    // 1 = «Чат» (лента + ввод). Групповой канал (nodeInfo == null) — без
+    // вкладок, привычный единый экран
+    var selectedTab by remember { mutableStateOf(0) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
@@ -299,8 +317,18 @@ private fun ChatScreenScaffold(
                     IconButton(onClick = {
                         showSearch = !showSearch
                         if (!showSearch) searchQuery = ""
+                        // Поиск — по сообщениям: переключаемся на вкладку
+                        // «Чат» (в личном чате с вкладками)
+                        if (showSearch && nodeInfo != null) selectedTab = 1
                     }) {
                         Text(if (showSearch) "🔍✕" else "🔍", fontSize = 16.sp)
+                    }
+                    // Mute канала (порт кнопки GroupChatView macOS): локальная
+                    // настройка, персист в ChatStore; сообщения остаются в истории
+                    onToggleChannelMute?.let { toggleMute ->
+                        IconButton(onClick = toggleMute) {
+                            Text(if (isChannelMuted) "🔕" else "🔔", fontSize = 16.sp)
+                        }
                     }
                 },
             )
@@ -322,29 +350,51 @@ private fun ChatScreenScaffold(
                 .background(bgBase)
                 .drawBehind { drawTelegramPattern(motifColor) },
         ) {
-            // Панель информации о ноде (личный чат; порт macOS DisclosureGroup
-            // «Информация о ноде», по умолчанию развёрнута)
-            nodeInfo?.let { node ->
+            // Личный чат с нодой — две вкладки: «Информация» (панель о ноде
+            // и удобные кнопки) и «Чат» (лента + ввод). Групповой канал
+            // (nodeInfo == null) — без вкладок, привычный единый экран
+            val showTabs = nodeInfo != null
+            if (showTabs) {
+                TabRow(selectedTabIndex = selectedTab) {
+                    Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }) {
+                        Text("Информация", modifier = Modifier.padding(vertical = 12.dp))
+                    }
+                    Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }) {
+                        Text("Чат", modifier = Modifier.padding(vertical = 12.dp))
+                    }
+                }
+            }
+            if (showTabs && selectedTab == 0) {
+                // Вкладка «Информация»: панель о ноде + кнопки (скроллится;
+                // заголовок-сворачиватель не нужен — панель всегда развёрнута).
                 // Состояние ноды читается в scope родителя (подписанного на
-                // uiTick) и передаётся параметрами: NodeInfoPanel с неизменными
-                // параметрами пропускается Compose (strong skipping), и её
-                // внутренние чтения session не выполняются повторно — ярлыки
-                // кнопок «замерли» бы (тот же грабли, что описаны в
-                // комментарии NodesScreen про подписку на тик)
-                NodeInfoPanel(
-                    node = node,
-                    manualLocked = nodeInfoManualLocked,
-                    onShowOnMap = onShowOnMap,
-                    session = session,
-                    isFavorite = session.isFavorite(node.num),
-                    isMuted = session.isMuted(node.num),
-                    isIgnored = session.isIgnored(node.num),
-                )
-            }
-            // Баннер ответа
-            replyTarget?.let { target ->
-                ReplyBanner(target = target, onCancel = { replyTarget = null })
-            }
+                // uiTick) и передаётся параметрами: NodeInfoPanel с
+                // неизменными параметрами пропускается Compose (strong
+                // skipping), и её внутренние чтения session не выполняются
+                // повторно — ярлыки кнопок «замерли» бы (тот же грабли, что
+                // описаны в комментарии NodesScreen про подписку на тик)
+                Column(
+                    Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
+                ) {
+                    nodeInfo?.let { node ->
+                        NodeInfoPanel(
+                            node = node,
+                            manualLocked = nodeInfoManualLocked,
+                            onShowOnMap = onShowOnMap,
+                            session = session,
+                            isFavorite = session.isFavorite(node.num),
+                            isMuted = session.isMuted(node.num),
+                            isIgnored = session.isIgnored(node.num),
+                            collapsible = false,
+                        )
+                    }
+                }
+            } else {
+                // Вкладка «Чат» (или весь групповой канал)
+                // Баннер ответа
+                replyTarget?.let { target ->
+                    ReplyBanner(target = target, onCancel = { replyTarget = null })
+                }
 
             // Полоса поиска по сообщениям: фильтр + счётчик совпадений
             if (showSearch) {
@@ -395,7 +445,15 @@ private fun ChatScreenScaffold(
                             replyExcerpt = message.replyID?.let { rid ->
                                 messages.firstOrNull { it.packetID == rid }?.text?.take(60)
                             },
-                            hopsAway = if (message.isIncoming) hopsAwayFor(message.fromNode) else null,
+                            // Дистанция до второй стороны: входящие — от
+                            // отправителя; исходящие личного чата — до
+                            // получателя (nodeInfo); исходящие канала —
+                            // broadcast, без хопов
+                            hopsAway = when {
+                                message.isIncoming -> hopsAwayFor(message.fromNode)
+                                !groupMode -> nodeInfo?.let { hopsAwayFor(it.num) }
+                                else -> null
+                            },
                             chips = chipsFor(message.packetID),
                             onToggleMine = { emoji -> onToggleMine(message.packetID, emoji) },
                             // Тап и долгий тап — меню действий сообщения
@@ -428,6 +486,7 @@ private fun ChatScreenScaffold(
                     }
                 }
             }
+            } // закрытие вкладки «Чат» (else) — диалоги ниже общие для вкладок
 
             // Попап реакции (долгий тап по пузырю)
             reactTarget?.let { target ->
@@ -601,11 +660,13 @@ private fun ChatScreenScaffold(
                 )
             }
 
-            // Поле ввода
-            Row(
-                Modifier.fillMaxWidth().padding(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            // Поле ввода — только на вкладке «Чат» (или в групповом канале,
+            // где вкладок нет): на вкладке «Информация» ввод не нужен
+            if (!showTabs || selectedTab == 1) {
+                Row(
+                    Modifier.fillMaxWidth().padding(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                 // Отправить свою геопозицию сообщением (POSITION_APP)
                 // С подтверждением: «Вы хотите отправить своё местонахождение?»
                 // (без позиции диалог не показываем — ошибка в статусе)
@@ -642,6 +703,7 @@ private fun ChatScreenScaffold(
                     Icon(Icons.Default.Send, "Отправить")
                 }
             }
+            } // закрытие условия «поле ввода — только на вкладке Чат»
         }
     }
 
@@ -751,7 +813,7 @@ private fun MessageBubble(
                     }
                 }
 
-                // Мета-строка: время, хопы, статус
+                // Мета-строка: дата + время, хопы, статус
                 Row(
                     Modifier.padding(top = 2.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -762,7 +824,10 @@ private fun MessageBubble(
                         fontSize = 10.sp,
                         color = MaterialTheme.colorScheme.outline,
                     )
-                    if (incoming && hopsAway != null) {
+                    // Хопы: на всех сообщениях, где известна дистанция до
+                    // второй стороны (входящие — от отправителя, исходящие —
+                    // до получателя)
+                    if (hopsAway != null) {
                         Text(
                             "$hopsAway хоп.",
                             fontSize = 10.sp,
@@ -865,31 +930,36 @@ private fun NodeInfoPanel(
     isFavorite: Boolean = false,
     isMuted: Boolean = false,
     isIgnored: Boolean = false,
+    // Заголовок-сворачиватель «Информация о ноде»: в отдельной вкладке
+    // «Информация» он не нужен (панель и так развёрнута) — collapsible=false
+    collapsible: Boolean = true,
 ) {
     var expanded by remember { mutableStateOf(true) }
     var deleteConfirm by remember { mutableStateOf(false) }
     Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clickable { expanded = !expanded }
-                    .padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "Информация о ноде",
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 13.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    if (expanded) "▾" else "▸",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.secondary,
-                )
+            if (collapsible) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { expanded = !expanded }
+                        .padding(vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Информация о ноде",
+                        fontWeight = FontWeight.Medium,
+                        fontSize = 13.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        if (expanded) "▾" else "▸",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.secondary,
+                    )
+                }
             }
-            if (expanded) {
+            if (expanded || !collapsible) {
                 val nodeIdString = "!%08x".format(node.num.toLong())
                 InfoLine("ID узла", "$nodeIdString (${node.num})")
                 if (node.userID.isNotEmpty() && node.userID != nodeIdString) {
@@ -1003,7 +1073,58 @@ private fun NodeInfoPanel(
                         onClick = { session.sendTraceroute(node.num) },
                         enabled = session.connected && !node.traceroutePending,
                     ) {
-                        Text("Запросить маршрут", fontSize = 12.sp)
+                        Text("🧭 Запросить маршрут", fontSize = 12.sp)
+                    }
+                }
+                // Уровень приёма («ping»): rx_snr/rx_rssi пакета-ответа ноды,
+                // измеренные нашим радио (POSITION_APP + want_response/want_ack);
+                // RSSI → грубая оценка дальности. Не для своей ноды (ping к себе
+                // бессмысленен — рация не подтверждает эхом свои же пакеты)
+                if (session != null && node.num != session.myNodeNum) {
+                    if (node.rxLevelPending) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Text(
+                                "Запрашиваю уровень приёма…",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                        }
+                    }
+                    session.rxLevelText(node.num)?.let { level ->
+                        InfoLine("Уровень приёма", level)
+                        node.rxLevelAt?.let { at ->
+                            Text(
+                                "запрошено ${formatLastHeard(at)}",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.secondary,
+                            )
+                        }
+                    }
+                    session.rxLevelDistanceKm(node.num)?.let { km ->
+                        Text(
+                            "≈ ${GeoMath.distanceText(km)} по уровню приёма — грубая оценка " +
+                                "(модель затухания; точное расстояние — по GPS выше)",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
+                    node.rxLevelError?.let { err ->
+                        Text(
+                            err,
+                            fontSize = 11.sp,
+                            color = Color(0xFFE65100),
+                        )
+                    }
+                    TextButton(
+                        onClick = { session.sendRxLevelRequest(node.num) },
+                        enabled = session.connected && !node.rxLevelPending,
+                    ) {
+                        Text("📶 Запросить уровень приёма", fontSize = 12.sp)
                     }
                 }
                 if (node.viaMqtt) InfoLine("MQTT", "через MQTT-шлюз")

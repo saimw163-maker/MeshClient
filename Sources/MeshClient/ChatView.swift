@@ -58,6 +58,27 @@ struct ChatView: View {
         return messages.filter { $0.text.lowercased().contains(q) }
     }
 
+    /// Сообщение + цитата исходного для ответа. Словарь packetID→сообщение
+    /// строится ОДИН раз на рендер (вместо O(n)-поиска `first(where:)` на
+    /// каждый баллун с ответом — O(n·k) на рендер)
+    private struct MessageWithExcerpt: Identifiable {
+        let message: ChatMessage
+        let excerpt: String?
+        var id: String { message.id }
+    }
+
+    private var messagesWithExcerpts: [MessageWithExcerpt] {
+        let lookup = Dictionary(uniqueKeysWithValues: messages.map { ($0.packetID, $0) })
+        return displayedMessages.map { msg in
+            guard let replyID = msg.replyID, let original = lookup[replyID] else {
+                return MessageWithExcerpt(message: msg, excerpt: nil)
+            }
+            let head = String(original.text.prefix(80))
+            return MessageWithExcerpt(message: msg,
+                                      excerpt: original.text.count > 80 ? head + "…" : head)
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if let node {
@@ -85,13 +106,17 @@ struct ChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 8) {
-                        ForEach(displayedMessages) { message in
+                        ForEach(messagesWithExcerpts) { item in
+                            let message = item.message
                             MessageBubble(message: message,
-                                          replyExcerpt: replyExcerpt(for: message),
+                                          replyExcerpt: item.excerpt,
                                           onReply: { replyTarget = message },
-                                          hopsAway: message.isIncoming
-                                              ? session.nodes[message.fromNode]?.hopsAway
-                                              : nil,
+                                          // Дистанция до второй стороны сообщения:
+                                          // входящие — от отправителя, исходящие
+                                          // (личный чат) — до получателя (nodeNum)
+                                          hopsAway: session.nodes[message.isIncoming
+                                                                  ? message.fromNode
+                                                                  : nodeNum]?.hopsAway,
                                           chips: session.reactionChips(convKey: "node:\(nodeNum)",
                                                                        targetPacketID: message.packetID),
                                           onQuickReact: { emoji in
@@ -332,16 +357,6 @@ struct ChatView: View {
         session.selection = .map
     }
 
-    /// Цитата исходного сообщения для ответа (если исходник ещё в истории)
-    private func replyExcerpt(for message: ChatMessage) -> String? {
-        guard let replyID = message.replyID,
-              let original = messages.first(where: { $0.packetID == replyID }) else {
-            return nil
-        }
-        let head = String(original.text.prefix(80))
-        return original.text.count > 80 ? head + "…" : head
-    }
-
     @ViewBuilder
     private func replyBanner(_ reply: ChatMessage) -> some View {
         HStack(spacing: 8) {
@@ -379,7 +394,9 @@ struct MessageBubble: View {
     var replyExcerpt: String? = nil
     /// Колбэк «Ответить» (пункт контекст-меню пузыря)
     var onReply: (() -> Void)? = nil
-    /// Хопов от отправителя (NodeInfo.hopsAway; показывается у входящих)
+    /// Дистанция до второй стороны сообщения (NodeInfo.hopsAway): входящие —
+    /// от отправителя, исходящие личного чата — до получателя; показывается,
+    /// когда известна
     var hopsAway: UInt32? = nil
     /// Агрегированные реакции (tapback-чипы под пузырём)
     var chips: [ReactionChip] = []
@@ -397,6 +414,18 @@ struct MessageBubble: View {
     var onDelete: (() -> Void)? = nil
 
     static let quickReactionEmojis = ["👍", "👎", "❤️", "😂", "🎉", "🔥", "✅", "❌", "❓", "🙏"]
+
+    /// Дата и время сообщения (dd.MM.yyyy HH:mm): сообщение могло прийти
+    /// в прошедший день (store-and-forward / отложенная доставка) — одного
+    /// времени недостаточно. Формат совпадает с timeFormat Android
+    /// ChatScreen; en_US_POSIX — фиксированный григорианский календарь и
+    /// латинские цифры (стандарт для фиксированных форматов).
+    private static let messageDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "dd.MM.yyyy HH:mm"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f
+    }()
 
     private var bubbleTextColor: Color {
         message.isIncoming ? .primary : .white
@@ -448,8 +477,13 @@ struct MessageBubble: View {
                 }
 
                 HStack(spacing: 4) {
-                    Text(message.date, format: .dateTime.hour().minute())
-                    if message.isIncoming, let hopsAway {
+                    // Дата и время приёма сообщения (не только время —
+                    // формат совпадает с Android)
+                    Text(Self.messageDateFormatter.string(from: message.date))
+                    // Хопы: на всех сообщениях, где известна дистанция до
+                    // второй стороны (входящие — от отправителя, исходящие —
+                    // до получателя)
+                    if let hopsAway {
                         Image(systemName: "point.3.connected.trianglepath.dotted")
                         Text("\(hopsAway) хоп.")
                     }
@@ -709,6 +743,50 @@ struct NodeInfoPanel: View {
                 }
                 .font(.caption)
                 .disabled(session.state != .connected || node.traceroutePending)
+            }
+
+            // Уровень приёма («ping»): rx_snr/rx_rssi пакета-ответа ноды,
+            // измеренные нашим радио (POSITION_APP + want_response/want_ack);
+            // RSSI → грубая оценка дальности. Не для своей ноды (ping к себе
+            // бессмысленен — рация не подтверждает эхом свои же пакеты)
+            if node.num != session.myNodeNum {
+                VStack(alignment: .leading, spacing: 4) {
+                    if node.rxLevelPending {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Text("Запрашиваю уровень приёма…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if let level = session.rxLevelText(for: node.num) {
+                        HStack(spacing: 4) {
+                            Text("Уровень приёма").foregroundStyle(.secondary)
+                            Text(level)
+                        }
+                        .font(.callout)
+                        if let at = node.rxLevelAt {
+                            Text("запрошено \(at.formatted(.relative(presentation: .named)))")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    if let km = session.rxLevelDistanceKm(for: node.num) {
+                        Text("≈ \(GeoMath.distanceText(km)) по уровню приёма — грубая оценка (модель затухания; точное расстояние — по GPS выше)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let err = node.rxLevelError {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                    Button("Запросить уровень приёма") {
+                        session.sendRxLevelRequest(to: node.num)
+                    }
+                    .font(.caption)
+                    .disabled(session.state != .connected || node.rxLevelPending)
+                }
             }
 
             // Управление нодой — не для своей ноды

@@ -26,6 +26,23 @@ class TracerouteLogicTest {
     }
 
     @Test
+    fun testRxLevelTimeoutScalesWithNetworkSize() {
+        // Таймаут уровня приёма масштабируется той же формулой, что у
+        // traceroute: multi-hop цели в большой сети отвечают дольше
+        // (данный тест — регресс на «фиксированные 30 с», при которых
+        // multi-hop ping-запросы стабильно уходили в таймаут)
+        assertEquals(30_000L, MeshSession.rxLevelTimeoutMs(0))
+        assertEquals(40_000L, MeshSession.rxLevelTimeoutMs(40))
+        assertEquals(66_250L, MeshSession.rxLevelTimeoutMs(145))
+        assertEquals(70_500L, MeshSession.rxLevelTimeoutMs(162))
+        assertEquals(90_000L, MeshSession.rxLevelTimeoutMs(250))
+        assertEquals(90_000L, MeshSession.rxLevelTimeoutMs(1000))
+        // Одна попытка + один авто-повтор (вторая flood-волна — после
+        // первого implicit ACK рация больше не ретранслирует)
+        assertEquals(2, MeshSession.RX_LEVEL_MAX_ATTEMPTS)
+    }
+
+    @Test
     fun testLastHeardAgeText() {
         val now = Date()
         fun nodeAgo(seconds: Long) =

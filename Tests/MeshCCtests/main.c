@@ -975,6 +975,33 @@ static void test_position_message(void) {
     CHECK(!p2.want_ack, "position negative: want_ack опущено");
 }
 
+/*
+ * Аксессоры при cap=0: не должны ничего писать в буфер.
+ * Регрессия: copy_field при cap=0 переполнял cap-1 до SIZE_MAX и memcpy-ил
+ * всю строку в буфер нулевой ёмкости; meshc_evt_device_id_hex и
+ * meshc_event_to_json писали out[0]='\0' без проверки cap.
+ */
+static void test_cap_zero_accessors(void) {
+    MeshcFromRadioEvent evt;
+    memset(&evt, 0, sizeof(evt));
+    strcpy(evt.long_name, "test");
+    evt.device_id_len = 4;
+    evt.device_id[0] = 0xAB;
+
+    char guard_buf[1] = {'X'};
+    CHECK(meshc_evt_long_name(&evt, guard_buf, 0) == 0, "cap=0: long_name -> 0");
+    CHECK(guard_buf[0] == 'X', "cap=0: long_name не пишет в буфер");
+    CHECK(meshc_evt_device_id_hex(&evt, guard_buf, 0) == 0, "cap=0: device_id_hex -> 0");
+    CHECK(guard_buf[0] == 'X', "cap=0: device_id_hex не пишет в буфер");
+    CHECK(meshc_event_to_json(&evt, guard_buf, 0) == 0, "cap=0: event_to_json -> 0");
+    CHECK(guard_buf[0] == 'X', "cap=0: event_to_json не пишет в буфер");
+
+    /* cap=1: только NUL, без переполнения */
+    guard_buf[0] = 'X';
+    CHECK(meshc_evt_long_name(&evt, guard_buf, 1) == 0, "cap=1: long_name -> 0 (только NUL)");
+    CHECK(guard_buf[0] == '\0', "cap=1: long_name пишет NUL");
+}
+
 int main(void) {
     printf("MeshCCtests: pure-C прогон ядра MeshC (host/Android)\n");
     test_varint_golden();
@@ -987,6 +1014,7 @@ int main(void) {
     test_reaction_decode();
     test_routing_and_nodeinfo();
     test_event_to_json();
+    test_cap_zero_accessors();
     test_telemetry_decode();
     test_traceroute_decode();
     test_position_message();

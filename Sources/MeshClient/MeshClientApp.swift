@@ -7,7 +7,7 @@ struct MeshClientApp: App {
     /// Внешний вид: Настройки → «Внешний вид» (⌘,); зеркало Android
     /// AppThemeStore (SharedPreferences ↔ UserDefaults)
     @AppStorage("appTheme") private var appTheme: AppTheme = .system
-    /// Открытие окна настроек (команда меню ⌘, и палитра в тулбаре)
+    /// Открытие окна настроек (команда меню ⌘, и кнопка-слайдеры в тулбаре)
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
@@ -30,6 +30,11 @@ struct MeshClientApp: App {
                     openWindow(id: "app-settings")
                 }
                 .keyboardShortcut(",", modifiers: .command)
+                // «Справка» — всегда доступна из главного меню (строки меню
+                // macOS), не зависит от окна настроек
+                Button("Справка") {
+                    openWindow(id: "help")
+                }
             }
         }
 
@@ -39,6 +44,13 @@ struct MeshClientApp: App {
         Window("Настройки", id: "app-settings") {
             SettingsView()
                 .environmentObject(session)
+        }
+        .windowResizability(.contentSize)
+
+        // Окно справки: «MeshClient → Справка» в строке меню. Кнопка
+        // «Готово» не нужна — окно закрывается штатно (⌘W/красная кнопка).
+        Window("Справка", id: "help") {
+            HelpView(showsDoneButton: false)
         }
         .windowResizability(.contentSize)
     }

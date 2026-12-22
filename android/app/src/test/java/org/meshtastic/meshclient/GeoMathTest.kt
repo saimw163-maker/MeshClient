@@ -51,4 +51,24 @@ class GeoMathTest {
         // ≥1 км — всегда один знак после запятой (паритет со Swift)
         assertEquals("1.0 km", GeoMath.distanceText(1.0))
     }
+
+    @Test
+    fun testEstimatedDistanceKmFromRssi() {
+        // Грубая оценка дальности по RSSI (log-distance модель; порт
+        // testRxLevelDistanceEstimate MeshCTests). Параметры по умолчанию:
+        // Ptx=+17 дБм, n=3.0, f=869.5 МГц → FSPL(1 км) ≈ 91.2 дБ
+        val d1km = GeoMath.estimatedDistanceKmFromRssi(-74.0)
+        assertTrue("-74 дБм ≈ 1 км (получено $d1km)", kotlin.math.abs(d1km - 1.0) < 0.05)
+        val dWeak = GeoMath.estimatedDistanceKmFromRssi(-100.0)
+        val dStrong = GeoMath.estimatedDistanceKmFromRssi(-60.0)
+        // Монотонность: слабее сигнал — дальше, сильнее — ближе
+        assertTrue("слабее сигнал → дальше", dWeak > d1km)
+        assertTrue("сильнее сигнал → ближе", dStrong < d1km)
+        assertTrue("-100 дБм ≈ 7 км (получено $dWeak)", dWeak in 3.0..15.0)
+        assertTrue("-60 дБм ≈ 0.3 км (получено $dStrong)", dStrong in 0.1..0.7)
+        // Round-trip: d из RSSI → RSSI из d → d обратно (уравнение модели)
+        val rssi = 17.0 - (32.44 + 20 * kotlin.math.log10(869.5) + 30 * kotlin.math.log10(d1km))
+        val back = GeoMath.estimatedDistanceKmFromRssi(rssi)
+        assertEquals(d1km, back, 0.01)
+    }
 }

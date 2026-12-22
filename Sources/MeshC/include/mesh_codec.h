@@ -202,6 +202,12 @@ typedef struct {
     int32_t altitude;     /* высота, метры */
     uint32_t time;        /* время, epoch-секунды (0 = поле опускается) */
     bool want_ack;
+    /* Data.want_response: «если получена позиция — верни свою позицию
+       одноадресно» (семантика mesh.proto Data.want_response). Используется
+       запросом уровня приёма («ping»): ответ ноды (позиция и/или ACK)
+       возвращается с rx_snr/rx_rssi, которые наше радио измеряет при
+       приёме (см. MeshPacket.rx_snr/rx_rssi ниже). */
+    bool want_response;
     uint32_t hop_limit;
 } MeshcPositionMessage;
 
@@ -313,6 +319,21 @@ typedef struct {
     uint32_t pkt_emoji_flag;     /* Data.emoji (0 = обычный текст, !=0 — реакция) */
     int32_t routing_error;      /* -1 если не routing-пакет */
     bool is_admin_response;     /* portnum == ADMIN_APP */
+    /* Data.want_response (только true, если поле передано и != 0): для
+       POSITION_APP отличает входящий ping-запрос уровня приёма (запрос
+       «верни свою позицию одноадресно») от обычного сообщения геопозиции
+       (у него want_response=false — см. meshc_enc_position_message). */
+    bool pkt_want_response;
+
+    /* Метрики приёма MeshPacket (rx_snr=8 fixed32 float, rx_rssi=12 varint
+       int32): прошивка заполняет их при приёме пакета и передаёт клиенту
+       «для отображения» (семантика mesh.proto) — уровень приёма пакета на
+       НАШЕМ радио. has_* — поле действительно передано (rx_rssi 0 —
+       валидное показание, explicit presence). */
+    bool has_pkt_rx_snr;
+    float pkt_rx_snr;            /* dB, SNR пакета на нашем радио */
+    bool has_pkt_rx_rssi;
+    int32_t pkt_rx_rssi;         /* dBm, RSSI пакета на нашем радио */
 
     /* POSITION_APP payload (когда pkt_portnum == 3) */
     bool has_pos_payload;

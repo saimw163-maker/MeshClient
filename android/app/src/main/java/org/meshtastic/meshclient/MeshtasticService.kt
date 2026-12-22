@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.RemoteInput
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -51,8 +52,20 @@ class MeshtasticService : Service() {
         const val CHANNEL_MESSAGES = "meshtastic_messages"
         /** Канал уведомлений о завершении трассировки маршрута */
         const val CHANNEL_ROUTES = "meshtastic_routes"
+        /** Канал уведомлений об алертах нод (батарея / не слышна) */
+        const val CHANNEL_ALERTS = "meshtastic_alerts"
         const val NOTIF_ID_SERVICE = 1
         const val NOTIF_ID_TRACEROUTE = 2
+        const val NOTIF_ID_ALERT = 3
+
+        /** Действие «быстрый ответ из уведомления» (RemoteInput → onStartCommand) */
+        const val ACTION_QUICK_REPLY = "org.meshtastic.meshclient.QUICK_REPLY"
+        /** Ключ текста ответа в RemoteInput-результатах */
+        const val EXTRA_REPLY_TEXT = "reply_text"
+        /** Ключи разговора в интенте ответа: "node:N" / "chan:N" + состав */
+        const val EXTRA_CONV_KEY = "conv_key"
+        const val EXTRA_NODE_NUM = "node_num"
+        const val EXTRA_CHANNEL_INDEX = "channel_index"
 
         private const val PREFS = "meshtastic"
         private const val KEY_LAST_ADDRESS = "last_device_address"
@@ -86,6 +99,11 @@ class MeshtasticService : Service() {
             if (pollCount % 5 == 0) {
                 Diagnostics.log("poll: tick=$pollCount disc=${ble.discoveredSnapshot().size}")
             }
+            // Периодическая проверка алертов «не слышна N часов» (раз в
+            // минуту; алерты батареи срабатывают из событий батареи)
+            if (pollCount % 60 == 0) {
+                session.evaluateNodeAlerts()
+            }
             mainHandler.postDelayed(this, 1_000)
         }
     }
@@ -114,6 +132,7 @@ class MeshtasticService : Service() {
         // Уведомления о входящих сообщениях
         session.onIncomingMessage = { message, _ -> onIncomingMessage(message) }
         session.onTracerouteFinished = { name, body -> onTracerouteFinished(name, body) }
+        session.onAlert = { name, body, _ -> onNodeAlert(name, body) }
 
         // Мост UI: любое изменение сессии → bump версии для Compose +
         // обновление уведомления подключения (заряд рации приходит через
@@ -167,6 +186,7 @@ class MeshtasticService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundInternal()
+        intent?.let { handleQuickReply(it) }
         return START_STICKY
     }
 
@@ -185,6 +205,26 @@ class MeshtasticService : Service() {
     fun connectTo(address: String) {
         prefs.edit().putString(KEY_LAST_ADDRESS, address).apply()
         ble.connectByAddress(address)
+    }
+
+    /** Быстрый ответ из уведомления (RemoteInput): отправить текст в чат
+        уведомления и сбросить непрочитанные — пользователь ответил, значит
+        сообщение прочитано (порт quickReply macOS UNTextInputNotificationAction) */
+    private fun handleQuickReply(intent: Intent) {
+        if (intent.action != ACTION_QUICK_REPLY) return
+        val results = RemoteInput.getResultsFromIntent(intent) ?: return
+        val text = results.getCharSequence(EXTRA_REPLY_TEXT)?.toString()?.trim()
+        if (text.isNullOrEmpty()) return
+        val convKey = intent.getStringExtra(EXTRA_CONV_KEY) ?: return
+        val channelIndex = intent.getIntExtra(EXTRA_CHANNEL_INDEX, -1)
+        val nodeNum = intent.getLongExtra(EXTRA_NODE_NUM, -1L)
+        when {
+            channelIndex >= 0 -> session.sendText(channelIndex, text)
+            nodeNum >= 0 -> session.sendText(nodeNum.toUInt(), text)
+            else -> return
+        }
+        session.markConversationRead(convKey)
+        Diagnostics.log("service: quick reply → $convKey (${text.length} chars)")
     }
 
     // MARK: GPS телефона для своей ноды
@@ -239,6 +279,13 @@ class MeshtasticService : Service() {
                 NotificationChannel(
                     CHANNEL_ROUTES,
                     "Маршруты",
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                )
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ALERTS,
+                    "Алерты нод",
                     NotificationManager.IMPORTANCE_DEFAULT,
                 )
             )
@@ -321,6 +368,9 @@ class MeshtasticService : Service() {
         // заглушённые/игнорируемые ноды не уведомляют (как в macOS-версии);
         // сообщения при этом остаются в истории чата
         if (session.isMuted(message.fromNode) || session.isIgnored(message.fromNode)) return
+        // заглушённые каналы не уведомляют (порт mutedNodes macOS):
+        // сообщения и непрочитанные остаются в истории
+        if (message.channelIndex > 0 && session.isChannelMuted(message.channelIndex)) return
         try {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !nm.areNotificationsEnabled()) {
@@ -329,12 +379,34 @@ class MeshtasticService : Service() {
             val senderName = session.node(message.fromNode)?.displayName
                 ?: ("!%08x".format(message.fromNode.toLong()))
             val channelText = if (message.channelIndex > 0) "канал ${message.channelIndex}" else "личный чат"
+            // Инлайн-поле «Ответить» (порт UNTextInputNotificationAction
+            // macOS): ответ уходит в onStartCommand сервиса → handleQuickReply
+            val convKey = if (message.channelIndex > 0) "chan:${message.channelIndex}"
+                          else "node:${message.fromNode}"
+            val replyIntent = Intent(this, MeshtasticService::class.java).apply {
+                action = ACTION_QUICK_REPLY
+                putExtra(EXTRA_CONV_KEY, convKey)
+                putExtra(EXTRA_NODE_NUM, message.fromNode.toLong())
+                putExtra(EXTRA_CHANNEL_INDEX, message.channelIndex)
+            }
+            val remoteInput = RemoteInput.Builder(EXTRA_REPLY_TEXT)
+                .setLabel("Ответить")
+                .build()
+            val replyAction = Notification.Action.Builder(
+                android.R.drawable.stat_notify_chat,
+                "Ответить",
+                PendingIntent.getService(
+                    this, message.packetID.toInt(), replyIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                ),
+            ).addRemoteInput(remoteInput).build()
             val notification = Notification.Builder(this, CHANNEL_MESSAGES)
                 .setContentTitle("Meshtastic · $senderName ($channelText)")
                 .setContentText(message.text.take(120))
                 .setAutoCancel(true)
                 .setSmallIcon(android.R.drawable.stat_notify_chat)
                 .setContentIntent(mainActivityPendingIntent())
+                .addAction(replyAction)
                 .build()
             nm.notify(message.packetID.toInt(), notification)
             Diagnostics.log("service: notification for message from $senderName")
@@ -362,6 +434,28 @@ class MeshtasticService : Service() {
             Diagnostics.log("service: traceroute notification for $nodeName")
         } catch (e: Exception) {
             Diagnostics.log("service: traceroute notification error: ${e.message}")
+        }
+    }
+
+    /** Алерт ноды (батарея ниже порога / нода не слышна N часов):
+        порт Notifier.notifyAlert macOS */
+    private fun onNodeAlert(nodeName: String, body: String) {
+        try {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !nm.areNotificationsEnabled()) {
+                return // разрешения на уведомления нет — молча пропускаем
+            }
+            val notification = Notification.Builder(this, CHANNEL_ALERTS)
+                .setContentTitle("Meshtastic · $nodeName")
+                .setContentText(body.take(120))
+                .setAutoCancel(true)
+                .setSmallIcon(android.R.drawable.stat_notify_chat)
+                .setContentIntent(mainActivityPendingIntent())
+                .build()
+            nm.notify(NOTIF_ID_ALERT, notification)
+            Diagnostics.log("service: alert notification for $nodeName")
+        } catch (e: Exception) {
+            Diagnostics.log("service: alert notification error: ${e.message}")
         }
     }
 }

@@ -8,6 +8,10 @@ struct MapView: View {
     @EnvironmentObject var session: MeshSession
     @State private var cameraPosition: MapCameraPosition = .automatic
     @State private var hasCentered = false
+    /// Нода, для которой показан балун с информацией (клик по точке).
+    /// Клик по точке больше не открывает чат напрямую — чат открывается
+    /// кнопкой в балуне (запрос пользователя)
+    @State private var balloonNodeNum: UInt32?
 
     private struct PositionedNode: Identifiable {
         /// id включает координаты — аннотация пересоздаётся при смене позиции
@@ -132,6 +136,11 @@ struct MapView: View {
     @ViewBuilder
     private func annotationView(_ node: PositionedNode) -> some View {
         VStack(spacing: 2) {
+            // Балун с информацией о ноде — над точкой (клик по точке
+            // переключает балун вместо открытия чата)
+            if balloonNodeNum == node.nodeNum {
+                balloonCard(node)
+            }
             Circle()
                 .fill(dotColor(node))
                 .frame(width: node.isSelected ? 16 : 12,
@@ -139,10 +148,11 @@ struct MapView: View {
                 .overlay(Circle().strokeBorder(Color.white, lineWidth: node.isSelected ? 2 : 1.5))
                 .shadow(radius: 1)
                 .onTapGesture {
-                    // Фокус на ноде снимает фокус точки геопозиции
+                    // Фокус на ноде снимает фокус точки геопозиции;
+                    // клик по точке переключает балун (чат — кнопка в балуне)
                     session.mapFocusPoint = nil
                     session.mapFocusNodeNum = node.nodeNum
-                    session.selection = .node(node.nodeNum)
+                    balloonNodeNum = (balloonNodeNum == node.nodeNum) ? nil : node.nodeNum
                 }
             Text(node.name)
                 .font(.caption2.weight(node.isSelected ? .bold : .medium))
@@ -150,6 +160,64 @@ struct MapView: View {
                 .padding(.vertical, 2)
                 .background(Capsule().fill(.thinMaterial))
         }
+    }
+
+    /// Балун с информацией о ноде (клик по точке на карте): имя, ID,
+    /// расстояние/пеленг, хопы, позиция + кнопка «Открыть чат» и закрытие.
+    @ViewBuilder
+    private func balloonCard(_ node: PositionedNode) -> some View {
+        let meshNode = session.nodes[node.nodeNum]
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(node.name)
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button {
+                    balloonNodeNum = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Закрыть")
+            }
+            if let meshNode {
+                Text(meshNode.nodeIDString)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                if let dist = session.distanceText(to: node.nodeNum) {
+                    Label(dist, systemImage: "ruler")
+                        .font(.caption)
+                }
+                // Хопы до ноды (NodeInfo.hops_away; 0 — слышим напрямую).
+                // Текст и иконка — как у хопов в пузырях сообщений
+                // (ChatView) и в списке нод (ContentView)
+                if let hops = meshNode.hopsAway {
+                    Label("\(hops) хоп.",
+                          systemImage: "point.3.connected.trianglepath.dotted")
+                        .font(.caption)
+                }
+                if meshNode.hasValidPosition, let lat = meshNode.latitude,
+                   let lon = meshNode.longitude {
+                    Text(String(format: "%.5f, %.5f", lat, lon))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Button {
+                session.selection = .node(node.nodeNum)
+                balloonNodeNum = nil
+            } label: {
+                Label("Открыть чат", systemImage: "bubble.left")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(10)
+        .frame(maxWidth: 230, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .shadow(radius: 4)
     }
 
     /// Выбранная нода — красная (отличается от соседних), своя — зелёная

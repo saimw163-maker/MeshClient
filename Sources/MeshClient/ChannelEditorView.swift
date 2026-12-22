@@ -102,9 +102,25 @@ struct ChannelEditorView: View {
         let pskInput = pskText.trimmingCharacters(in: .whitespacesAndNewlines)
         var psk = Data()
         if !pskInput.isEmpty {
-            if let decoded = Data(base64Encoded: pskInput) {
+            // Приоритет — интерпретация стандартного размера (16/32/1 байт).
+            // Hex-строка (32/64 символа) валидна и как base64 (даёт 24/48
+            // байт), поэтому наивный «base64 первым» сохранял hex-ключ
+            // неверной длины. Base64 — канонический формат (prefill его),
+            // но стандартный размер важнее: сначала base64→стандартный,
+            // затем hex→стандартный, затем «как есть» с предупреждением.
+            let asBase64 = Data(base64Encoded: pskInput)
+            let asHex = Self.dataFromHex(pskInput)
+            func isStandardSize(_ d: Data?) -> Bool {
+                guard let d else { return false }
+                return d.count == 16 || d.count == 32 || d.count == 1
+            }
+            if let decoded = asBase64, isStandardSize(decoded) {
                 psk = decoded
-            } else if let decoded = Self.dataFromHex(pskInput) {
+            } else if let decoded = asHex, isStandardSize(decoded) {
+                psk = decoded
+            } else if let decoded = asBase64 {
+                psk = decoded
+            } else if let decoded = asHex {
                 psk = decoded
             } else {
                 errorMsg = "Не удалось декодировать PSK — ожидается base64 или hex"

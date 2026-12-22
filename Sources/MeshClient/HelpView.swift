@@ -1,0 +1,32 @@
+import SwiftUI
+
+/// Экран справки: Markdown-документ `HelpContent` (зеркало docs/HELP.md
+/// и Android assets/help.md), отрисовка через `MarkdownText` (порт Android
+/// MarkdownView.kt). Используется в двух контекстах:
+/// - sheet из настроек приложения (`showsDoneButton = true` — кнопка
+///   «Готово» закрывает sheet через dismiss);
+/// - отдельное окно из строки меню «MeshClient → Справка»
+///   (`showsDoneButton = false` — окно закрывается штатно, ⌘W/красная кнопка).
+struct HelpView: View {
+    @Environment(\.dismiss) private var dismiss
+    var showsDoneButton: Bool = true
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                MarkdownText(markdown: HelpContent.markdown)
+                    .padding(20)
+            }
+            .navigationTitle("Справка")
+            .toolbar {
+                if showsDoneButton {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Готово") { dismiss() }
+                            .keyboardShortcut(.defaultAction)
+                    }
+                }
+            }
+        }
+        .frame(minWidth: 560, minHeight: 640)
+    }
+}

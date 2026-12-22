@@ -3,7 +3,7 @@ import MeshClientCore
 
 struct ContentView: View {
     @EnvironmentObject var session: MeshSession
-    /// Открытие окна настроек (палитра в тулбаре)
+    /// Открытие окна настроек (кнопка-слайдеры в тулбаре)
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -36,14 +36,26 @@ struct ContentView: View {
         .toolbar {
             // Быстрый вход в настройки приложения (тема/внешний вид):
             // дублирует меню «MeshClient → Настройки…» и ⌘, — шестерёнка
-            // в sidebar открывает настройки РАЦИИ, их не путать
+            // в sidebar открывает настройки РАЦИИ, их не путать. Иконка —
+            // ползунки (slider.horizontal.3): общепринятый символ «настройки/
+            // параметры», в отличие от paintpalette (казалась «темой/цветами»)
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     openWindow(id: "app-settings")
                 } label: {
-                    Label("Настройки приложения", systemImage: "paintpalette")
+                    Label("Настройки приложения", systemImage: "slider.horizontal.3")
                 }
-                .help("Настройки приложения (⌘,): внешний вид / тема")
+                .help("Настройки приложения (⌘,): внешний вид, чаты, алерты, диагностика")
+            }
+            // Справка — отдельная кнопка тулбара (на уровне палитры), со своей
+            // иконкой; дублирует «MeshClient → Справка» в строке меню
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    openWindow(id: "help")
+                } label: {
+                    Label("Справка", systemImage: "questionmark.circle")
+                }
+                .help("Справка по всем возможностям приложения")
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -190,7 +202,21 @@ struct SidebarView: View {
                     .help("Сортировать ноды по расстоянию от нашей позиции")
                 }
 
-                if filteredNodes.isEmpty {
+                if session.nodesSyncInProgress {
+                    // Идёт загрузка/обновление базы узлов (старт
+                    // приложения / «Обновить ноды»): надпись + крутящийся
+                    // индикатор. Строка видна и при пустом списке —
+                    // процесс виден сразу; по завершении — обычная сводка
+                    // «Слышу за час».
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Идет обновление")
+                        Spacer()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                } else if filteredNodes.isEmpty {
                     Text(emptyNodesText)
                         .font(.caption)
                         .foregroundStyle(.tertiary)
@@ -203,13 +229,13 @@ struct SidebarView: View {
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                }
 
-                    ForEach(sortedNodes, id: \.num) { node in
-                        ConversationRow(nodeNum: node.num,
-                                        node: node,
-                                        lastMessage: session.conversations[node.num]?.last)
-                            .tag(ChatSelection.node(node.num))
-                    }
+                ForEach(sortedNodes, id: \.num) { node in
+                    ConversationRow(nodeNum: node.num,
+                                    node: node,
+                                    lastMessage: session.conversations[node.num]?.last)
+                        .tag(ChatSelection.node(node.num))
                 }
 
             } header: {
@@ -399,6 +425,14 @@ struct ChannelRow: View {
                         .padding(.horizontal, 4)
                         .background(Capsule().fill(Color.secondary.opacity(0.15)))
                 }
+                // Индикатор заглушённого канала (порт mutedNodes-бейджей
+                // ConversationRow): уведомления не шлются, история полная
+                if session.isChannelMuted(info.index) {
+                    Image(systemName: "bell.slash")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .help("Уведомления канала заглушены")
+                }
                 Spacer()
                 if unread > 0 {
                     UnreadBadge(count: unread)
@@ -431,6 +465,16 @@ struct ChannelRow: View {
             RoundedRectangle(cornerRadius: 8)
                 .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.clear)
         )
+        // Контекст-меню канала: mute — локальная настройка (у каналов нет
+        // admin-mute на рации); сообщения и непрочитанные остаются
+        .contextMenu {
+            Button {
+                session.toggleChannelMuted(info.index)
+            } label: {
+                Label(session.isChannelMuted(info.index) ? "Включить уведомления" : "Заглушить уведомления",
+                      systemImage: session.isChannelMuted(info.index) ? "bell" : "bell.slash")
+            }
+        }
     }
 }
 
@@ -594,11 +638,13 @@ struct ConversationRow: View {
                     }
                     // Географическое расстояние до ноды (haversine; полный
                     // текст с пеленгом — в тултипе и в панели ноды)
-                    if let dist = session.distanceShortText(to: nodeNum) {
-                        Text(dist)
+                    // Один расчёт haversine/bearing на строку (ранее — два:
+                    // distanceShortText + distanceText для тултипа)
+                    if let detail = session.distanceDetail(to: nodeNum) {
+                        Text(detail.short)
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
-                            .help(session.distanceText(to: nodeNum) ?? dist)
+                            .help(detail.full)
                     }
                     if isFavorite {
                         Image(systemName: "star.fill")

@@ -12,17 +12,21 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
@@ -33,6 +37,7 @@ import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.meshtastic.meshclient.Diagnostics
 import org.meshtastic.meshclient.MeshtasticService
@@ -49,6 +54,7 @@ private enum class Tab { Nodes, Channels, Map, Settings }
  * Корневой экран: нижняя навигация (Узлы/Каналы/Карта/Настройки) +
  * стек чатов поверх вкладок (как sidebar→деталь в macOS-версии).
  */
+@OptIn(ExperimentalMaterial3Api::class) // TopAppBar в шапке вкладок
 @Composable
 fun MeshClientApp() {
     // Мост состояния: тик сервиса — Compose snapshot state (MeshtasticService.uiTick),
@@ -161,7 +167,46 @@ fun MeshClientApp() {
         return
     }
 
+    // Имя владельца своей ноды для шапки вкладок — вычисляется в теле
+    // (пересобирается каждый тик через uiTick в начале MeshClientApp) и
+    // ПЕРЕХВАТЫВАЕТ topBar-lambda: при изменении имени экземпляр lambda
+    // становится новым, и Compose (strong skipping) гарантированно
+    // перекомпоновывает шапку. Чтение session только внутри lambda давало
+    // singleton-lambda без подписок — имя не появлялось после подключения.
+    val session = MeshtasticService.instance?.session
+    val ownerName = session?.takeIf { it.connected }?.let { s ->
+        val my = s.node(s.myNodeNum)
+        my?.longName?.takeIf { it.isNotBlank() }
+            ?: my?.shortName?.takeIf { it.isNotBlank() }
+    }
+
     Scaffold(
+        // Шапка вкладок: «MeshClient» + имя владельца своей ноды справа
+        // (после подключения; тот же источник, что у секции «Имя владельца
+        // (set_owner)» в настройках — база узлов). Системный ActionBar
+        // скрыт (NoActionBar-тема) — у чатов своя шапка с именем ноды.
+        topBar = {
+            TopAppBar(
+                title = { Text("MeshClient") },
+                actions = {
+                    ownerName?.let { name ->
+                        // Заголовок «MeshClient» рендерится стилем titleTextStyle
+                        // самого TopAppBar (по умолчанию titleLarge — провайдер
+                        // LocalTextStyle вокруг title-слота). Слот actions этот
+                        // провайдер не получает, поэтому обычному Text здесь
+                        // шрифт мельче — задаём тот же titleLarge, чтобы шрифт
+                        // имени совпадал с заголовком
+                        Text(
+                            name,
+                            style = MaterialTheme.typography.titleLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(end = 16.dp).widthIn(max = 160.dp),
+                        )
+                    }
+                },
+            )
+        },
         bottomBar = {
             NavigationBar {
                 NavigationBarItem(

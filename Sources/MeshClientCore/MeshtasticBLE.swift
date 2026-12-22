@@ -66,11 +66,15 @@ final class MeshtasticBLE: NSObject {
         didSet { if state != oldValue { onStateChanged?(state) } }
     }
 
-    // Очередь записи ToRadio: данные режутся на чанки <= MTU-3,
-    // один чанк за раз (writeWithResponse), следующий — в didWriteValue.
-    private var writeQueue: [Data] = []
-    private var pendingChunks: [Data] = []
+    // Очередь записи ToRadio: один пакет за раз (writeWithResponse),
+    // следующий — в didWriteValue. Пишем ЦЕЛИКОМ: прошивка трактует каждый
+    // GATT write как отдельный ToRadio и не склеивает фрагменты (PhoneAPI:
+    // «ignore malformed toradio»), поэтому фрагментация пакета больше лимита
+    // молча теряла бы его — вместо этого сообщаем об ошибке (onFailure).
+    private var writeQueue: [(data: Data, onFailure: ((String) -> Void)?)] = []
     private var isWriting = false
+    /// onFailure пакета, который пишется сейчас (для didWriteValueFor)
+    private var inFlightWriteFailure: ((String) -> Void)?
 
     // Цикл чтения FromRadio: читаем, пока не получим пустой ответ.
     private var wantDrain = false
@@ -138,9 +142,9 @@ final class MeshtasticBLE: NSObject {
             central.stopScan()
             self.peripheral = device.peripheral
             device.peripheral.delegate = self
-            self.writeQueue.removeAll()
-            self.pendingChunks.removeAll()
+            self.failQueuedWrites("Новое подключение — очередь записи сброшена")
             self.isWriting = false
+            self.inFlightWriteFailure = nil
             self.wantDrain = false
             self.state = .connecting
             central.connect(device.peripheral,
@@ -155,15 +159,19 @@ final class MeshtasticBLE: NSObject {
         }
     }
 
-    /// Отправка сериализованного ToRadio
-    func send(_ data: Data) {
+    /// Отправка сериализованного ToRadio.
+    /// `onFailure` (вызывается на bleQueue) — пакет не помещается в лимит
+    /// BLE или запись не удалась; сессия помечает сообщение «ошибка»
+    /// вместо вечного «⏳».
+    func send(_ data: Data, onFailure: ((String) -> Void)? = nil) {
         bleQueue.async { [weak self] in
             guard let self, self.toRadioChar != nil else {
                 Diagnostics.log("MeshClient: ToRadio dropped (toRadioChar == nil), \(data.count) bytes")
+                onFailure?("Рация не подключена (BLE)")
                 return
             }
             Diagnostics.log("MeshClient: ToRadio queued, \(data.count) bytes")
-            self.writeQueue.append(data)
+            self.writeQueue.append((data, onFailure))
             self.pumpWriteQueue()
             self.kickReadLoop()
         }
@@ -173,35 +181,46 @@ final class MeshtasticBLE: NSObject {
 
     private func pumpWriteQueue() {
         guard !isWriting, !writeQueue.isEmpty,
-              let p = peripheral, toRadioChar != nil else { return }
+              peripheral != nil, toRadioChar != nil else { return }
         isWriting = true
-        let chunkSize = max(20, p.maximumWriteValueLength(for: .withResponse) - 3)
-        while !writeQueue.isEmpty {
-            let next = writeQueue.removeFirst()
-            var offset = 0
-            while offset < next.count {
-                let end = min(offset + chunkSize, next.count)
-                pendingChunks.append(next.subdata(in: offset..<end))
-                offset = end
-            }
-        }
-        writePendingChunk()
+        writeNext()
     }
 
-    private func writePendingChunk() {
+    private func writeNext() {
         guard isWriting else { return }
         guard let p = peripheral, let char = toRadioChar else {
             isWriting = false
-            pendingChunks.removeAll()
+            inFlightWriteFailure = nil
+            failQueuedWrites("BLE-соединение закрыто")
             return
         }
-        guard !pendingChunks.isEmpty else {
+        guard !writeQueue.isEmpty else {
             isWriting = false
-            if !writeQueue.isEmpty { pumpWriteQueue() }
+            inFlightWriteFailure = nil
             return
         }
-        let chunk = pendingChunks.removeFirst()
-        p.writeValue(chunk, for: char, type: .withResponse)
+        let item = writeQueue.removeFirst()
+        let limit = p.maximumWriteValueLength(for: .withResponse)
+        guard item.data.count <= limit else {
+            // Фрагментация запрещена (прошивка не склеивает write'ы) —
+            // пакет не влезает: честная ошибка вместо тихой потери
+            let reason = "Сообщение не помещается в BLE-пакет (\(item.data.count) > \(limit) байт) — уменьшите текст или подключитесь при большем MTU"
+            Diagnostics.log("MeshClient: ToRadio rejected by size limit: \(reason)")
+            emitError(reason)
+            item.onFailure?(reason)
+            writeNext() // остальные пакеты очереди пробуем дальше
+            return
+        }
+        inFlightWriteFailure = item.onFailure
+        p.writeValue(item.data, for: char, type: .withResponse)
+    }
+
+    /// Сообщить владельцам всех пакетов очереди (не отправленных) о сбое
+    private func failQueuedWrites(_ reason: String) {
+        let queued = writeQueue
+        writeQueue.removeAll()
+        inFlightWriteFailure = nil
+        for item in queued { item.onFailure?(reason) }
     }
 
     // MARK: Read path
@@ -267,6 +286,11 @@ final class MeshtasticBLE: NSObject {
         if pairingIssue {
             message += ". Похоже на ошибку спаривания: удалите устройство в настройках Bluetooth и подключитесь заново"
         }
+        emitError(message)
+    }
+
+    /// единая точка сообщений об ошибках транспорта (лог + onError)
+    private func emitError(_ message: String) {
         Diagnostics.log("MeshClient BLE error — \(message)")
         onError?(message)
     }
@@ -325,8 +349,11 @@ extension MeshtasticBLE: CBCentralManagerDelegate {
         readInFlight = false
         readStartedAt = nil
         isWriting = false
-        writeQueue.removeAll()
-        pendingChunks.removeAll()
+        if let cb = inFlightWriteFailure {
+            inFlightWriteFailure = nil
+            cb("Соединение разорвано до подтверждения записи ToRadio")
+        }
+        failQueuedWrites("Соединение разорвано")
         toRadioChar = nil
         fromRadioChar = nil
         fromNumChar = nil
@@ -440,12 +467,16 @@ extension MeshtasticBLE: CBPeripheralDelegate {
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         if error == nil, characteristic.uuid == Self.toRadioUUID {
-            Diagnostics.log("MeshClient: ToRadio chunk written OK")
-            writePendingChunk()
+            Diagnostics.log("MeshClient: ToRadio written OK")
+            inFlightWriteFailure = nil
+            writeNext()
         } else {
             if let error { reportError(error, context: "Ошибка записи ToRadio") }
+            let cb = inFlightWriteFailure
+            inFlightWriteFailure = nil
             isWriting = false
-            pendingChunks.removeAll()
+            cb?("Запись ToRadio не удалась — сообщение не отправлено")
+            failQueuedWrites("Очередь записи сброшена после ошибки")
         }
     }
 }

@@ -42,4 +42,34 @@ public enum GeoMath {
         if km < 1 { return "\(Int((km * 1000).rounded())) m" }
         return String(format: "%.1f km", km)
     }
+
+    // MARK: Оценка дальности по уровню приёма (RSSI)
+
+    /// Грубая оценка дальности ноды по RSSI её пакета (логарифмическая
+    /// модель затухания, log-distance path loss).
+    ///
+    /// Модель: PL(d) = PL(d₀) + 10·n·log10(d/d₀), где d₀ = 1 км, а
+    /// PL(1 км) — потери в свободном пространстве FSPL(1 км) =
+    /// 32.44 + 20·log10(f_MHz) дБ. Отсюда:
+    ///   d(км) = 10^((Ptx − RSSI − 32.44 − 20·log10(f)) / (10·n)).
+    ///
+    /// Допущения (известных точно нет — оценка намеренно грубая):
+    /// - txPowerDbm — мощность передатчика ноды. Типичное значение по
+    ///   умолчанию Meshtastic (+17 дБм); у реальной ноды может отличаться
+    ///   (настройка tx_power LoRa) — ошибка мощности прямо сдвигает оценку;
+    /// - pathLossExponent n — показатель затухания среды: 2 = свободное
+    ///   пространство, 2.7–3.5 = реальная местность для LoRa (город/лес);
+    /// - frequencyMhz — частота канала (EU_868 ≈ 869.5 по умолчанию).
+    ///
+    /// Точность порядка ±50–100% — для оценки дальности «на глаз»
+    /// (паритет с GeoMath.kt; используется в панели ноды вместе с точным
+    /// GPS-расстоянием haversine).
+    public static func estimatedDistanceKmFromRssi(rssiDbm: Double,
+                                                   txPowerDbm: Double = 17,
+                                                   pathLossExponent: Double = 3.0,
+                                                   frequencyMhz: Double = 869.5) -> Double {
+        let exponent = (txPowerDbm - rssiDbm - 32.44 - 20 * log10(frequencyMhz))
+            / (10 * pathLossExponent)
+        return pow(10, exponent)
+    }
 }

@@ -45,6 +45,18 @@ data class MeshNode(
     var tracerouteError: String? = null,
     /** Идёт построение маршрута (запрос отправлен, ответ ещё не пришёл) */
     var traceroutePending: Boolean = false,
+    /** Уровень приёма ноды: SNR пакета-ответа ноды (rx_snr), измеренный
+        нашим радио при приёме («ping»: POSITION_APP + want_response/want_ack) */
+    var rxLevelSnr: Float? = null,
+    /** Уровень приёма ноды: RSSI пакета-ответа ноды (rx_rssi), дБм,
+        измеренный нашим радио (основа грубой оценки дальности) */
+    var rxLevelRssi: Int? = null,
+    /** Когда в последний раз запрошен/измерен уровень приёма */
+    var rxLevelAt: Date? = null,
+    /** Причина, по которой уровень приёма не измерен (таймаут/локальный NAK) */
+    var rxLevelError: String? = null,
+    /** Идёт запрос уровня приёма (запрос отправлен, ответ ещё не пришёл) */
+    var rxLevelPending: Boolean = false,
     var hwModelText: String? = null,
     var roleText: String? = null,
     var viaMqtt: Boolean = false,

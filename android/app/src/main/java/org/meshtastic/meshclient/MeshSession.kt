@@ -115,6 +115,10 @@ class MeshSession(
         финальном таймауте (все попытки исчерпаны) и NAK */
     var onTracerouteFinished: ((nodeName: String, body: String) -> Unit)? = null
 
+    /** Колбэк алерта ноды (батарея ниже порога / нода не слышна N часов):
+        уведомление через MeshtasticService (порт Notifier.notifyAlert macOS) */
+    var onAlert: ((nodeName: String, body: String, nodeNum: UInt) -> Unit)? = null
+
     /** Разговор, открытый в UI сейчас (null — не открыт): входящие в него
          не считаются непрочитанными. Ставится/снимается экранами чата. */
     @Volatile
@@ -138,6 +142,18 @@ class MeshSession(
     private var nodeDbRefreshCancel: (() -> Unit)? = null
     /** Идущие traceroute-запросы: packetID → номер ноды */
     private val pendingTraceroutes = mutableMapOf<UInt, UInt>()
+    /** Идущие запросы уровня приёма («ping»): packetID → номер ноды */
+    private val pendingRxLevels = mutableMapOf<UInt, UInt>()
+    /** Таймауты запросов уровня приёма: нода → canceller */
+    private val rxLevelTimeouts = mutableMapOf<UInt, () -> Unit>()
+    /** Попытки запроса уровня приёма на ноду (авто-повтор при таймауте):
+        в загруженной mesh-сети запрос/ответ могут потеряться на промежуточном
+        хопе — вторая волна flooding повышает шанс доставки multi-hop цели */
+    private val rxLevelAttempts = mutableMapOf<UInt, Int>()
+    /** Ноды, чей ping-пакет засвидетельствован в эфире (implicit ACK нашей
+        рации — пакет ретранслирован): для диагностики сообщения таймаута
+        («пакет пошёл, но нода не ответила» vs «нода, похоже, офлайн») */
+    private val rxLevelPropagationSeen = mutableSetOf<UInt>()
     /** Попытки отправки traceroute на ноду (авто-повтор при таймауте):
         в загруженной mesh-сети однократная доставка ненадёжна — implicit
         ACK рации останавливает её ретрансляции после первого ретранслированного
@@ -158,6 +174,40 @@ class MeshSession(
     private val favoriteNodes = mutableSetOf<UInt>()
     private val ignoredNodes = mutableSetOf<UInt>()
     private val mutedNodes = mutableSetOf<UInt>()
+    /** Заглушённые каналы (локальная настройка + персист в ChatStore):
+        без уведомлений, сообщения остаются в истории и непрочитанных.
+        У каналов нет admin-mute на рации — в отличие от mutedNodes
+        (порт mutedChannels macOS) */
+    private val mutedChannels = mutableSetOf<Int>()
+    /** Настройки алертов нод (Настройки → Алерты): батарея ниже порога /
+        нода не слышна N часов; персистятся в ChatStore (порт macOS) */
+    @Volatile var alertsEnabled: Boolean = true
+        private set
+    @Volatile var alertsFavoritesOnly: Boolean = true
+        private set
+    @Volatile var batteryAlertThreshold: Int = 20
+        private set
+    @Volatile var notHeardAlertHours: Int = 24
+        private set
+    /** Уведомлять о новых нодах в сети («появилась»): первый NodeInfo после
+        завершения загрузки базы. knownNodes персистится между сессиями —
+        дамп базы при переподключении молчит, шторма уведомлений нет
+        (порт macOS) */
+    @Volatile var notifyAboutNewNodes: Boolean = true
+        private set
+    /** Уведомлять о пропавших нодах («не слышна N часов»): отдельный
+        переключатель алерта «не слышна» (батарея — под общим вкл/выкл) */
+    @Volatile var notHeardAlertEnabled: Boolean = true
+        private set
+    /** Ноды с активным алертом (батарея / не слышна): дедупликация,
+        перезарядка при восстановлении условия */
+    private val alertedBattery = mutableSetOf<UInt>()
+    private val alertedNotHeard = mutableSetOf<UInt>()
+    /** Номера нод, замеченные за все сессии (дедупликация «появилась») */
+    private val knownNodes = mutableSetOf<UInt>()
+    /** За дамп базы добавлены незнакомые ноды — персистить knownNodes
+        на config_complete (одна запись на дамп) */
+    private var knownNodesDirty = false
     /** Локальные заметки нод (номер → текст): метки «чья это нода» в сети
         на сотни нод; персистятся в ChatStore (порт nodeNotes macOS) */
     private val nodeNotes = mutableMapOf<UInt, String>()
@@ -187,6 +237,14 @@ class MeshSession(
                 favoriteNodes.addAll(archive.favorites)
                 ignoredNodes.addAll(archive.ignored)
                 mutedNodes.addAll(archive.muted)
+                mutedChannels.addAll(archive.channelMuted)
+                alertsEnabled = archive.alertsEnabled
+                alertsFavoritesOnly = archive.alertsFavoritesOnly
+                batteryAlertThreshold = archive.batteryAlertThreshold
+                notHeardAlertHours = archive.notHeardAlertHours
+                notifyAboutNewNodes = archive.notifyAboutNewNodes
+                notHeardAlertEnabled = archive.notHeardAlertEnabled
+                knownNodes.addAll(archive.knownNodes)
                 nodeNotes.putAll(archive.notes)
                 // Ручная позиция переживает перезапуск приложения/сервиса:
                 // координаты из настроек остаются в силе (жёсткая фиксация
@@ -453,6 +511,12 @@ class MeshSession(
                 } else {
                     statusText = "Готов к работе"
                 }
+                // Незнакомые ноды во время дампа — персист knownNodes одной
+                // записью (первая загрузка/переподключение)
+                if (knownNodesDirty) {
+                    knownNodesDirty = false
+                    persist()
+                }
                 lastError = null
             }
 
@@ -534,6 +598,22 @@ class MeshSession(
         }
         info.role?.let { if (it >= 0) node.roleText = roleLabel(it) }
         nodes[info.nodeNum] = node
+        // База нод обновлена — проверить алерты (батарея / «не слышна»):
+        // после коммита в карту, иначе evaluateNodeAlerts видит старую ноду
+        evaluateNodeAlerts()
+        // «Появилась»: первый NodeInfo ноды за все сессии (knownNodes
+        // персистится). Во время дампа базы — молча (шторма уведомлений
+        // нет; персист на config_complete); после — уведомление + немедленный
+        // персист. Новые ноды уведомляются вне зависимости от «только
+        // избранные» — новая нода ещё не может быть избранной (порт macOS)
+        if (knownNodes.add(node.num)) {
+            if (configReady && alertsEnabled && notifyAboutNewNodes && node.num != myNodeNum) {
+                fireAlert(node, "Новая нода в сети")
+                persist()
+            } else {
+                knownNodesDirty = true
+            }
+        }
     }
 
     private fun applyConfig(config: MeshEvent.ConfigEvent) {
@@ -665,6 +745,59 @@ class MeshSession(
                     return
                 }
 
+                // Уровень приёма: ACK/NAK на ping-запрос. Ответ ноды —
+                // измерение уровня приёма её пакета нашим радио (rx_snr/rx_rssi
+                // заполняет прошивка при приёме «для отображения»)
+                pendingRxLevels[requestID]?.let { rxNode ->
+                    // Implicit ACK от своей же рации (прошивка услышала
+                    // ретрансляцию нашего пакета — пакет распространяется по
+                    // mesh; from = наша нода или 0). Это НЕ ответ цели: ждём
+                    // настоящий ACK/позицию от ноды — pending и таймаут НЕ
+                    // снимаем (та же семантика, что у traceroute: «ACK —
+                    // pending не снимаем»). Отмечаем распространение для
+                    // диагностики таймаута
+                    if ((errorReason == null || errorReason == 0) &&
+                        (pkt.from == 0u || (myNodeNum != 0u && pkt.from == myNodeNum))
+                    ) {
+                        rxLevelPropagationSeen.add(rxNode)
+                        Diagnostics.log("rx-level: implicit ACK от своей рации (пакет $requestID, from=!%08x) — пакет распространяется, ждём ответ цели [MeshC]"
+                            .format(pkt.from.toLong()))
+                        return
+                    }
+                    pendingRxLevels.remove(requestID)
+                    rxLevelTimeouts[rxNode]?.invoke()
+                    rxLevelTimeouts.remove(rxNode)
+                    if (errorReason != null && errorReason != 0) {
+                        if (pkt.from == rxNode) {
+                            // NAK от самой ноды (например, NO_RESPONSE — «нет
+                            // сервиса отвечать»): ноду УСЛЫШАЛИ — её ответ и
+                            // есть измерение; для запроса уровня приёма это
+                            // не ошибка
+                            recordRxLevel(pkt, rxNode)
+                            Diagnostics.log("rx-level: NAK от ноды !%08x (%s) — уровень записан [MeshC]"
+                                .format(rxNode.toLong(), routingErrorText(errorReason)))
+                        } else {
+                            // NAK от нашей рации/ретранслятора — ноду не слышали
+                            val text = routingErrorText(errorReason)
+                            nodes[rxNode]?.let {
+                                nodes[rxNode] = it.copy(rxLevelError = text, rxLevelPending = false)
+                            }
+                            lastError = "Уровень приёма не измерен: $text"
+                            statusText = "Уровень приёма не измерен"
+                            Diagnostics.log("rx-level: NAK !%08x для пакета $requestID: $text [MeshC]"
+                                .format(pkt.from.toLong()))
+                        }
+                    } else if (pkt.from == rxNode) {
+                        // ACK от ноды-получателя — запрос доставлен, уровень
+                        // измерен нашим радио при приёме ACK
+                        recordRxLevel(pkt, rxNode)
+                    } else {
+                        Diagnostics.log("rx-level: ACK пакета $requestID от !%08x (не цель запроса) — уровень не записан [MeshC]"
+                            .format(pkt.from.toLong()))
+                    }
+                    return
+                }
+
                 // Трассировка: NAK на traceroute-запрос — причина в панель ноды
                 pendingTraceroutes[requestID]?.let { trNode ->
                     if (errorReason != null && errorReason != 0) {
@@ -736,9 +869,39 @@ class MeshSession(
                         Diagnostics.log("position: own node updated from POSITION_APP → $lat, $lon [MeshC]")
                     }
                 } else if (pkt.from != myNodeNum) {
-                    // Входящая геопозиция другой ноды — сообщение в чат
-                    // (личный чат с отправителем или канал)
-                    appendPositionMessage(pkt)
+                    // Уровень приёма — две стороны ping-обмена:
+                    // 1) ответ-позиция НАШЕГО запроса (мы пинговали): корреляция
+                    //    по request_id/reply_id == id нашего запроса;
+                    // 2) входящий ping-запрос (пингуют нас): Data.want_response=true
+                    //    (обычные сообщения «📍 геопозиция» его не несут — надёжный
+                    //    признак запроса). В обоих случаях позиция-пакет — транспорт
+                    //    запроса/измерения: позицию ноды обновляем, но в чат не
+                    //    добавляем и не уведомляем (запрос/ответ не должен порождать
+                    //    сообщение геопозиции ни у цели, ни у стороны запроса);
+                    //    дедуп-трекер не трогаем — штатная рассылка позиции покажется
+                    val rxPacketID = pendingRxLevels.entries.firstOrNull {
+                        it.value == pkt.from &&
+                            (it.key == pkt.requestID || it.key == pkt.replyID)
+                    }?.key
+                    if (rxPacketID != null) {
+                        pendingRxLevels.remove(rxPacketID)
+                        rxLevelTimeouts[pkt.from]?.invoke()
+                        rxLevelTimeouts.remove(pkt.from)
+                        recordRxLevel(pkt, pkt.from)
+                        appendPositionMessage(pkt, suppressChat = true)
+                        Diagnostics.log("rx-level: получен ответ-позиция на пакет $rxPacketID от !%08x — уровень записан, в чат не добавлен [MeshC]"
+                            .format(pkt.from.toLong()))
+                    } else if (pkt.wantResponse) {
+                        // Входящий ping-запрос уровня приёма (другая нода пингует
+                        // нас): позиция в пакете — позиция просящей стороны
+                        appendPositionMessage(pkt, suppressChat = true)
+                        Diagnostics.log("rx-level: входящий ping-запрос от !%08x — позиция ноды обновлена, в чат не добавлен [MeshC]"
+                            .format(pkt.from.toLong()))
+                    } else {
+                        // Входящая геопозиция другой ноды — сообщение в чат
+                        // (личный чат с отправителем или канал)
+                        appendPositionMessage(pkt)
+                    }
                 }
             }
 
@@ -804,6 +967,8 @@ class MeshSession(
         }
         node.telemetry = tel
         nodes[nodeNum] = node
+        // Телеметрия смержена и закоммичена — проверить алерты батареи
+        evaluateNodeAlerts()
         // Диагностика масштаба телеметрии: сырые значения из пакета (прошивка
         // шлёт channel_utilization/air_util_tx в процентах 0–100 — сверено
         // с официальным клиентом 20.12: chUtil=1.6–7.9 при 7.9% в эталоне)
@@ -958,6 +1123,157 @@ class MeshSession(
         onTracerouteFinished?.invoke(node.displayName, "Маршрут построен — ${hopsText(route.size)}")
     }
 
+    // MARK: Уровень приёма ноды («ping» через POSITION_APP + want_response)
+
+    /** Запрос уровня приёма ноды («ping») — порт sendRxLevelRequest Swift.
+        Отправляем ноде пакет POSITION_APP с просьбой ответить (Data.want_response
+        + MeshPacket.want_ack). Нода отвечает (ACK и/или позиция — хук
+        want_response «верни свою позицию одноадресно»); наше радио измеряет
+        rx_snr/rx_rssi пакета-ответа при приёме (прошивка передаёт эти метрики
+        клиенту «для отображения»). Результат — в панели ноды; RSSI
+        используется для грубой оценки дальности
+        (GeoMath.estimatedDistanceKmFromRssi).
+        В пакет включается наша позиция (effectivePosition — если есть):
+        протокольная семантика запроса позиции; без позиции пакет уходит
+        с (0,0) — в Meshtastic это «позиция не задана», измерение от этого
+        не зависит. */
+    fun sendRxLevelRequest(nodeNum: UInt) {
+        if (!connected) {
+            lastError = "Уровень приёма: нет подключения к рации"
+            return
+        }
+        rxLevelAttempts[nodeNum] = 1
+        rxLevelPropagationSeen.remove(nodeNum)
+        dispatchRxLevelRequest(nodeNum, 1)
+    }
+
+    /** Одна отправка запроса уровня приёма (в т.ч. авто-повтор по таймауту;
+        порт dispatchRxLevelRequest Swift) */
+    private fun dispatchRxLevelRequest(nodeNum: UInt, attempt: Int) {
+        val channel = sendChannelFor(nodeNum)
+        val packetID = randomPacketID()
+        // hop_limit: как у traceroute — настроенный в рации LoRa hop_limit
+        // (иначе дальние цели не достигаются), fallback 7; 0 означает
+        // «только прямым соседям» (см. комментарий в dispatchTraceroute)
+        val cfgHop = loraInfo?.hopLimit ?: 0u
+        val hopLimit = if (cfgHop > 0u) cfgHop else 7u
+        val pos = effectivePosition()
+        val alt = manualPosition?.altitude ?: nodes[myNodeNum]?.altitude
+        val encoded = encodePosition(
+            packetID, nodeNum, channel,
+            pos?.first ?: 0.0, pos?.second ?: 0.0, alt,
+            wantAck = true, wantResponse = true,
+            hopLimit = hopLimit.toInt(),
+        )
+        if (encoded == null) {
+            lastError = "MeshC: ошибка кодирования запроса уровня приёма"
+            return
+        }
+        transport.send(encoded)
+        pendingRxLevels[packetID] = nodeNum
+        // Новый экземпляр (copy) — см. комментарий в обработчике traceroute NAK:
+        // иначе спиннер «Запрашиваю уровень приёма…» не отобразится
+        nodes[nodeNum]?.let {
+            nodes[nodeNum] = it.copy(rxLevelError = null, rxLevelPending = true)
+        }
+        // Таймаут масштабируется размером сети (см. rxLevelTimeoutMs): в сети
+        // на 145–250 нод multi-hop обмен с ретраями и duty-cycle-задержками
+        // идёт дольше 30 с
+        val waitMs = synchronized(this) { rxLevelTimeoutMs(nodes.size) }
+        rxLevelTimeouts[nodeNum]?.invoke()
+        rxLevelTimeouts[nodeNum] = scheduler.schedule(waitMs) {
+            synchronized(this) {
+                rxLevelTimeouts.remove(nodeNum)
+                if (pendingRxLevels.values.none { it == nodeNum }) return@synchronized
+                pendingRxLevels.entries.removeAll { it.value == nodeNum }
+                // Авто-повтор: в загруженной mesh-сети запрос/ответ могли
+                // потеряться на промежуточном хопе (после первого implicit
+                // ACK рация больше не ретранслирует) — отправляем ещё раз
+                if (attempt < RX_LEVEL_MAX_ATTEMPTS) {
+                    rxLevelAttempts[nodeNum] = attempt + 1
+                    Diagnostics.log("MeshSession: rx-level timeout !%08x за %d с — авто-повтор %d/%d [MeshC]"
+                        .format(nodeNum.toLong(), waitMs / 1000, attempt + 1, RX_LEVEL_MAX_ATTEMPTS))
+                    dispatchRxLevelRequest(nodeNum, attempt + 1)
+                    statusText = "Повторяю запрос уровня приёма… (попытка ${attempt + 1}/$RX_LEVEL_MAX_ATTEMPTS, ожидание до ${waitMs / 1000} с)"
+                    return@synchronized
+                }
+                // Финальная неудача (все попытки исчерпаны)
+                // Диагностика: пакет ретранслировали в mesh (implicit ACK нашей
+                // рации), но цель не ответила — или тишина вообще (нода офлайн)
+                val propagated = rxLevelPropagationSeen.contains(nodeNum)
+                rxLevelPropagationSeen.remove(nodeNum)
+                rxLevelAttempts.remove(nodeNum)
+                val errText = if (propagated) {
+                    "Ответ не получен за ${waitMs / 1000} с — пакет ретранслирован в mesh, но нода не ответила"
+                } else {
+                    "Ответ не получен за ${waitMs / 1000} с — нода, похоже, офлайн"
+                }
+                nodes[nodeNum]?.let {
+                    nodes[nodeNum] = it.copy(rxLevelError = errText, rxLevelPending = false)
+                }
+                statusText = if (propagated) "Уровень приёма не получен — нода не ответила"
+                    else "Уровень приёма не получен — нода, похоже, офлайн"
+                Diagnostics.log("rx-level: timeout !%08x за %d с (попыток: %d) [MeshC]"
+                    .format(nodeNum.toLong(), waitMs / 1000, attempt))
+            }
+        }
+        statusText = "Запрашиваю уровень приёма !%08x… (ожидание до %d с)"
+            .format(nodeNum.toLong(), waitMs / 1000)
+        Diagnostics.log("MeshSession: rx-level-запрос до !%08x (канал %s, hop %s, попытка %d/%d) [MeshC]"
+            .format(nodeNum.toLong(), channel.toString(), hopLimit.toString(),
+                attempt, RX_LEVEL_MAX_ATTEMPTS))
+        notifyChanged()
+    }
+
+    /** Записать уровень приёма ноды из пакета-ответа (rx_snr/rx_rssi —
+        метрики приёма пакета на нашем радио; прошивка заполняет их при
+        приёме «для отображения»). Заодно обновляем lastHeard — ноду только
+        что услышали. Пакет без метрик (старая прошивка/история) — время
+        запроса фиксируется, значения остаются прежними.
+        Новый экземпляр (copy) — Compose strong skipping (см. applyNodeInfo). */
+    private fun recordRxLevel(pkt: MeshEvent.MeshPacketEvent, nodeNum: UInt) {
+        val node = nodes[nodeNum] ?: MeshNode(
+            num = nodeNum,
+            userID = "!%08x".format(nodeNum.toLong()),
+        )
+        nodes[nodeNum] = node.copy(
+            rxLevelSnr = pkt.rxSnr ?: node.rxLevelSnr,
+            rxLevelRssi = pkt.rxRssi ?: node.rxLevelRssi,
+            rxLevelAt = Date(),
+            rxLevelError = null,
+            rxLevelPending = false,
+            lastHeard = Date(),
+        )
+        rxLevelPropagationSeen.remove(nodeNum)
+        rxLevelAttempts.remove(nodeNum)
+        statusText = "Уровень приёма !%08x получен".format(nodeNum.toLong())
+        Diagnostics.log("rx-level: !%08x — SNR=%s, RSSI=%s [MeshC]".format(
+            nodeNum.toLong(),
+            pkt.rxSnr?.let { "%.1f dB".format(it) } ?: "—",
+            pkt.rxRssi?.let { "$it dBm" } ?: "—",
+        ))
+        notifyChanged()
+    }
+
+    /** Человекочитаемый текст уровня приёма ноды («-100 dBm · SNR 2.5 dB»);
+        null — метрик ещё нет (запрос не выполнялся/не пришёл). Locale.US —
+        десятичная точка (паритет со Swift String(format:)) */
+    fun rxLevelText(nodeNum: UInt): String? = synchronized(this) {
+        val node = nodes[nodeNum] ?: return@synchronized null
+        buildList {
+            node.rxLevelRssi?.let { add("$it dBm") }
+            node.rxLevelSnr?.let { add("SNR %.1f dB".format(java.util.Locale.US, it)) }
+        }.ifEmpty { null }?.joinToString(" · ")
+    }
+
+    /** Грубая оценка дальности ноды по измеренному RSSI (км; log-distance
+        модель затухания — см. GeoMath.estimatedDistanceKmFromRssi).
+        null — RSSI ещё не измерен */
+    fun rxLevelDistanceKm(nodeNum: UInt): Double? = synchronized(this) {
+        val rssi = nodes[nodeNum]?.rxLevelRssi ?: return@synchronized null
+        return GeoMath.estimatedDistanceKmFromRssi(rssiDbm = rssi.toDouble())
+    }
+
     /** «1 хоп», «2 хопа», «5 хопов» (русское склонение; порт hopsText Swift) */
     private fun hopsText(n: Int): String {
         val mod10 = n % 10
@@ -1043,18 +1359,19 @@ class MeshSession(
         notifyChanged()
     }
 
-    /** Кодирование POSITION_APP-пакета через MeshC (общее для личного чата
-        и канала): Data{POSITION_APP, Position{lat, lon, alt, time}}.
-        null — ошибка кодирования */
+    /** Кодирование POSITION_APP-пакета через MeshC (общее для личного чата,
+        канала и запроса уровня приёма): Data{POSITION_APP, Position{lat, lon,
+        alt, time}}. null — ошибка кодирования */
     private fun encodePosition(packetID: UInt, to: UInt, channel: UInt,
                                lat: Double, lon: Double, alt: Int?,
-                               wantAck: Boolean): ByteArray? =
+                               wantAck: Boolean, wantResponse: Boolean = false,
+                               hopLimit: Int = 3): ByteArray? =
         MeshCBridge.nativeEncodePositionMessage(
             packetID.toInt(), to.toInt(), channel.toInt(),
             (lat * 1e7).roundToInt(), (lon * 1e7).roundToInt(),
             alt != null, alt ?: 0,
             (System.currentTimeMillis() / 1000).toInt(),
-            wantAck, 3,
+            wantAck, wantResponse, hopLimit,
         )
 
     /** Отправить свою геопозицию сообщением (POSITION_APP) в личный чат
@@ -1532,6 +1849,102 @@ class MeshSession(
         notifyChanged()
     }
 
+    // MARK: - Алерты нод (Настройки → Алерты)
+
+    /** Включить/выключить алерты нод; персистится в ChatStore
+        (порт setAlertsEnabled macOS) */
+    fun setAlertsEnabled(enabled: Boolean) {
+        synchronized(this) { alertsEnabled = enabled }
+        persist()
+        Diagnostics.log("alerts: enabled=$enabled")
+        notifyChanged()
+    }
+
+    /** Ограничить алерты избранными нодами (иначе — все, кроме своей) */
+    fun setAlertsFavoritesOnly(favoritesOnly: Boolean) {
+        synchronized(this) { alertsFavoritesOnly = favoritesOnly }
+        persist()
+        notifyChanged()
+    }
+
+    /** Порог батареи для алерта, % (5...50; сеттер клампит) */
+    fun setBatteryAlertThreshold(percent: Int) {
+        synchronized(this) { batteryAlertThreshold = percent.coerceIn(5, 50) }
+        persist()
+        notifyChanged()
+    }
+
+    /** Порог «не слышна», часов (1...168; сеттер клампит) */
+    fun setNotHeardAlertHours(hours: Int) {
+        synchronized(this) { notHeardAlertHours = hours.coerceIn(1, 168) }
+        persist()
+        notifyChanged()
+    }
+
+    /** Переключатель «новая нода в сети»: уведомление о первом NodeInfo
+        незнакомой ноды после загрузки базы; персистится в ChatStore */
+    fun setNotifyAboutNewNodes(enabled: Boolean) {
+        synchronized(this) { notifyAboutNewNodes = enabled }
+        persist()
+        notifyChanged()
+    }
+
+    /** Переключатель «нода пропала (не слышна N часов)»: отдельный
+        вкл/выкл алерта «не слышна»; персистится в ChatStore */
+    fun setNotHeardAlertEnabled(enabled: Boolean) {
+        synchronized(this) { notHeardAlertEnabled = enabled }
+        persist()
+        notifyChanged()
+    }
+
+    /** Оценить алерты нод: батарея ≤ порога / не слышна ≥ N часов
+        (порт evaluateNodeAlerts macOS). Вызывается при изменении батареи
+        (nodeinfo/telemetry) и таймером сервиса (раз в минуту).
+        Дедупликация: каждое условие срабатывает один раз, перезаряжается
+        при восстановлении. Своя нода не алертится; «только избранные» —
+        лишь favoriteNodes. Спец-значения батареи прошивки (101 = USB,
+        1001 = неизвестно) пропускаются — только реальные проценты 0...100. */
+    fun evaluateNodeAlerts(now: Date = Date()) {
+        val alerts = mutableListOf<Pair<MeshNode, String>>()
+        synchronized(this) {
+            if (!alertsEnabled || !connected) return
+            for ((num, node) in nodes) {
+                if (num == myNodeNum) continue
+                if (alertsFavoritesOnly && !favoriteNodes.contains(num)) continue
+                node.batteryLevel?.let { lvl ->
+                    if (lvl <= 100u) {
+                        if (lvl <= batteryAlertThreshold.toUInt()) {
+                            if (alertedBattery.add(num)) {
+                                alerts.add(node to "Батарея $lvl% — ниже порога $batteryAlertThreshold%")
+                            }
+                        } else {
+                            alertedBattery.remove(num) // восстановилась — перезарядка
+                        }
+                    }
+                }
+                // «Нода пропала» — отдельный переключатель (батарея — под общим)
+                if (notHeardAlertEnabled) {
+                    node.lastHeard?.let { last ->
+                        val hours = (now.time - last.time) / 3_600_000.0
+                        if (hours >= notHeardAlertHours) {
+                            if (alertedNotHeard.add(num)) {
+                                alerts.add(node to "Не слышна ${hours.toLong()} ч — порог $notHeardAlertHours ч")
+                            }
+                        } else {
+                            alertedNotHeard.remove(num) // снова слышна — перезарядка
+                        }
+                    }
+                }
+            }
+        }
+        alerts.forEach { fireAlert(it.first, it.second) }
+    }
+
+    private fun fireAlert(node: MeshNode, body: String) {
+        Diagnostics.log("alert: ${node.displayName} — $body")
+        onAlert?.invoke(node.displayName, body, node.num)
+    }
+
     // MARK: GPS телефона для своей ноды
 
     /** Включить/выключить использование GPS телефона для позиции своей ноды
@@ -1616,6 +2029,18 @@ class MeshSession(
     fun isFavorite(nodeNum: UInt): Boolean = synchronized(this) { favoriteNodes.contains(nodeNum) }
     fun isIgnored(nodeNum: UInt): Boolean = synchronized(this) { ignoredNodes.contains(nodeNum) }
     fun isMuted(nodeNum: UInt): Boolean = synchronized(this) { mutedNodes.contains(nodeNum) }
+    fun isChannelMuted(channelIndex: Int): Boolean = synchronized(this) { mutedChannels.contains(channelIndex) }
+
+    /** Заглушить/включить уведомления канала: локальная настройка (у
+        каналов нет admin-mute на рации), персист в ChatStore; сообщения
+        остаются в истории и в счётчике непрочитанных — как у muted-нод */
+    fun toggleChannelMuted(channelIndex: Int) {
+        synchronized(this) {
+            if (!mutedChannels.add(channelIndex)) mutedChannels.remove(channelIndex)
+        }
+        persist()
+        notifyChanged()
+    }
 
     /** Добавить/убрать ноду из избранного (избранные — первыми в списке) */
     fun toggleFavorite(nodeNum: UInt) {
@@ -1718,7 +2143,13 @@ class MeshSession(
         Дедупликация: та же нода с теми же координатами в течение 5 минут
         пропускается — дублирующая доставка (MQTT+LoRa) не спамят чат.
         (0,0) = GPS без фикса — пропускается (единая проверка hasValidPosition) */
-    private fun appendPositionMessage(pkt: MeshEvent.MeshPacketEvent) {
+    /** Входящая геопозиция. suppressChat — позиция-ответ на ping-запрос
+        уровня приёма: позиция ноды обновляется (как всегда), но сообщение в
+        чат не добавляется, непрочитанные/уведомления не начисляются и
+        дедуп-трекер не пишется (последующая штатная рассылка той же позиции
+        покажется в чате как обычное сообщение; порт appendPositionMessage
+        Swift) */
+    private fun appendPositionMessage(pkt: MeshEvent.MeshPacketEvent, suppressChat: Boolean = false) {
         val latI = pkt.posLatitudeI ?: return
         val lonI = pkt.posLongitudeI ?: return
         val lat = latI / 1e7
@@ -1739,6 +2170,12 @@ class MeshSession(
                     lastHeard = Date(),
                 )
             }
+        }
+
+        // Позиция-ответ ping-запроса: позиция обновлена — в чат не идём
+        if (suppressChat) {
+            Diagnostics.log("position: ответ-позиция ping-запроса от ${pkt.from} → позиция ноды обновлена, в чат не добавляется [MeshC]")
+            return
         }
 
         // Рассылки каналов: сообщение — только при включённой настройке
@@ -1821,6 +2258,14 @@ class MeshSession(
                 archive.favorites.addAll(favoriteNodes)
                 archive.ignored.addAll(ignoredNodes)
                 archive.muted.addAll(mutedNodes)
+                archive.channelMuted.addAll(mutedChannels)
+                archive.alertsEnabled = alertsEnabled
+                archive.alertsFavoritesOnly = alertsFavoritesOnly
+                archive.batteryAlertThreshold = batteryAlertThreshold
+                archive.notHeardAlertHours = notHeardAlertHours
+                archive.notifyAboutNewNodes = notifyAboutNewNodes
+                archive.notHeardAlertEnabled = notHeardAlertEnabled
+                archive.knownNodes.addAll(knownNodes)
                 archive.notes.putAll(nodeNotes)
                 archive.manualPosition = manualPosition
                 archive.phoneGpsEnabled = phoneGpsEnabled
@@ -1958,5 +2403,21 @@ class MeshSession(
 
         /** Максимум попыток построения маршрута (первая + повторы) */
         const val TRACEROUTE_MAX_ATTEMPTS = 2
+
+        /** Таймаут ответа уровня приёма масштабируется размером сети (порт
+            rxLevelTimeoutSeconds macOS; та же формула, что у
+            tracerouteTimeoutMs): в большой сети multi-hop обмен с ретраями
+            и duty-cycle-задержками идёт дольше (162 ноды → ~70 с). Прямой
+            (1-hop) цели отвечают за секунды — запас здесь страховка. */
+        fun rxLevelTimeoutMs(nodeCount: Int): Long =
+            (30_000L + nodeCount.toLong() * 250L).coerceIn(30_000L, 90_000L)
+
+        /** Максимум попыток запроса уровня приёма (первая + один повтор):
+            после первого implicit ACK наша рация прекращает ретрансляции
+            (прошивка: «ретрансляция услышана = пакет пошёл в mesh»),
+            поэтому волна, погибшая на промежуточном хопе, автоматически не
+            повторяется — вторая попытка даёт второй flood-волне шанс дойти
+            до multi-hop цели (та же семантика, что у traceroute) */
+        const val RX_LEVEL_MAX_ATTEMPTS = 2
     }
 }

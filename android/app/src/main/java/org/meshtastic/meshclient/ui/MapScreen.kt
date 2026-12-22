@@ -41,6 +41,11 @@ import org.meshtastic.meshclient.Diagnostics
 import org.meshtastic.meshclient.MeshNode
 import org.meshtastic.meshclient.MeshSession
 import org.meshtastic.meshclient.MeshtasticService
+import org.meshtastic.meshclient.R
+import org.osmdroid.views.overlay.infowindow.MarkerInfoWindow
+import android.view.View
+import android.widget.TextView
+import java.util.Locale
 import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.BoundingBox
@@ -144,6 +149,9 @@ fun MapScreen(
         mapView.overlays.clear()
         // Трасса между своей нодой и выбранной (фокусной) — под маркерами
         addRouteLine(mapView, session, context, focusNodeNum)
+        // Балун с информацией о ноде — один экземпляр на все маркеры:
+        // showInfoWindow передаёт маркер в onOpen, NodeMarker несёт nodeNum
+        val balloonWindow = NodeBalloonInfoWindow(session, onOpenChat, mapView)
         nodesWithGeo.forEach { node ->
             val isOwn = session.myNodeNum != 0u && node.num == session.myNodeNum
             val isFocus = focusNodeNum != null && node.num == focusNodeNum
@@ -154,7 +162,7 @@ fun MapScreen(
                 isOwn -> COLOR_MARKER_OWN
                 else -> COLOR_MARKER_OTHER
             }
-            val marker = Marker(mapView)
+            val marker = NodeMarker(mapView, node.num)
             // У каждой ноды — точка с именем в капсуле (паритет с macOS
             // Annotation: подпись видна всегда, а не только у фокуса)
             val (icon, anchorV) =
@@ -170,10 +178,11 @@ fun MapScreen(
                     append("$it м")
                 }
             }
-            // Тап по маркеру → подсветить ноду + открыть личный чат
-            // (паритет с macOS: тап по аннотации → mapFocusNodeNum + selection)
-            marker.setOnMarkerClickListener { _, _ ->
-                onOpenChat(node.num)
+            marker.setInfoWindow(balloonWindow)
+            // Тап по маркеру → балун с информацией о ноде (чат — кнопка в
+            // балуне; порт macOS MapView: клик по точке переключает балун)
+            marker.setOnMarkerClickListener { m, _ ->
+                m.showInfoWindow()
                 true
             }
             mapView.overlays.add(marker)
@@ -560,4 +569,64 @@ private fun makeNodeIcon(
     // Якорь: центр точки на гео-позиции
     val anchorV = (dotTop + r) / bmpHeight
     return BitmapDrawable(resources, bmp) to anchorV
+}
+
+// ---- Балун с информацией о ноде (клик по маркеру карты) ----
+
+/** Маркер с номером ноды — [NodeBalloonInfoWindow] достаёт ноду по нему. */
+private class NodeMarker(mapView: MapView, val nodeNum: UInt) : Marker(mapView)
+
+/**
+ * Кастомное info-window osmdroid: балун с информацией о ноде (имя, ID,
+ * расстояние/пеленг, хопы, позиция) + кнопка «Открыть чат» и крестик закрытия.
+ * Один экземпляр на все маркеры: [Marker.showInfoWindow] передаёт маркер в
+ * [onOpen], из [NodeMarker] берём nodeNum и заполняем балун под кликнутую
+ * ноду; osmdroid позиционирует балун над маркером и закрывает по тапу по
+ * карте. Порт балуна macOS MapView.balloonCard (крестик — паритет с
+ * xmark.circle.fill macOS).
+ */
+private class NodeBalloonInfoWindow(
+    private val session: MeshSession,
+    private val onOpenChat: (UInt) -> Unit,
+    mapView: MapView,
+) : MarkerInfoWindow(R.layout.map_node_balloon, mapView) {
+    override fun onOpen(relatedObject: Any) {
+        val marker = relatedObject as? Marker ?: return
+        val nodeNum = (marker as? NodeMarker)?.nodeNum ?: return
+        val node = session.node(nodeNum) ?: return
+        val view = getView() ?: return
+        view.findViewById<TextView>(R.id.balloonName).text = node.displayName
+        view.findViewById<TextView>(R.id.balloonId).text =
+            "!%08x".format(nodeNum.toLong())
+        val distView = view.findViewById<TextView>(R.id.balloonDistance)
+        val dist = session.distanceText(nodeNum)
+        distView.text = dist ?: ""
+        distView.visibility = if (dist != null) View.VISIBLE else View.GONE
+        // Хопы до ноды (NodeInfo.hops_away; 0 — слышим напрямую; паритет
+        // с macOS MapView.balloonCard и с хоп-подписью в чате)
+        val hopsView = view.findViewById<TextView>(R.id.balloonHops)
+        val hops = node.hopsAway
+        hopsView.text = hops?.let { "$it хоп." } ?: ""
+        hopsView.visibility = if (hops != null) View.VISIBLE else View.GONE
+        val posView = view.findViewById<TextView>(R.id.balloonPosition)
+        val lat = node.latitude
+        val lon = node.longitude
+        if (node.hasValidPosition && lat != null && lon != null) {
+            posView.text = String.format(Locale.US, "%.5f, %.5f", lat, lon)
+            posView.visibility = View.VISIBLE
+        } else {
+            posView.visibility = View.GONE
+        }
+        view.findViewById<View>(R.id.balloonOpenChat).setOnClickListener {
+            onOpenChat(nodeNum)
+            close()
+        }
+        // Крестик в шапке балуна — закрыть балун (паритет macOS: кнопка
+        // xmark.circle.fill «Закрыть»; фокус ноды остаётся, как на macOS)
+        view.findViewById<View>(R.id.balloonClose).setOnClickListener {
+            close()
+        }
+    }
+
+    override fun onClose() {}
 }

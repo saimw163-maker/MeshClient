@@ -106,6 +106,15 @@ sealed class MeshEvent {
         val telCh3Current: Float?,
         // TRACEROUTE_APP (pkt_portnum == 70): RouteDiscovery.route
         val routeDiscovery: List<UInt>?,
+        // Метрики приёма MeshPacket (rx_snr/rx_rssi): прошивка-радио
+        // заполняет их при приёме пакета и передаёт клиенту «для
+        // отображения» — уровень приёма пакета на НАШЕМ радио. null —
+        // поле не передано (rx_rssi 0 — валидное показание)
+        val rxSnr: Float?,
+        val rxRssi: Int?,
+        // Data.want_response: для POSITION_APP отличает входящий ping-запрос
+        // уровня приёма (true) от обычного сообщения геопозиции (false)
+        val wantResponse: Boolean,
     ) : MeshEvent() {
         override fun equals(other: Any?) =
             this === other || (other is MeshPacketEvent && id == other.id &&
@@ -273,6 +282,9 @@ object MeshEventParser {
                         val arr = o.getJSONArray("route_discovery")
                         (0 until arr.length()).map { arr.getLong(it).toUInt() }
                     } else null,
+                    rxSnr = if (o.has("pkt_rx_snr")) o.getDouble("pkt_rx_snr").toFloat() else null,
+                    rxRssi = if (o.has("pkt_rx_rssi")) o.getInt("pkt_rx_rssi") else null,
+                    wantResponse = o.optBoolean("pkt_want_response", false),
                 )
 
                 else -> MeshEvent.Unknown

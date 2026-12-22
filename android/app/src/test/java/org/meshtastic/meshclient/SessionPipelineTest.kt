@@ -256,6 +256,170 @@ class SessionPipelineTest {
     }
 
     @Test
+    fun testChannelMuteToggleAndPersistence() {
+        // Mute канала: локальная настройка (у каналов нет admin-mute на
+        // рации), персистится в ChatStore — переживает перезапуск
+        // приложения/сервиса (порт mutedChannels macOS)
+        val storeFile = File.createTempFile("meshclient-chanmute-test", ".json")
+        storeFile.deleteOnExit()
+        val store = ChatStore(storeFile)
+        val session1 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        session1.handleConnectionChanged(true)
+        assertFalse(session1.isChannelMuted(0))
+        // Включить → выключить → снова включить (итог: канал 0 заглушён)
+        session1.toggleChannelMuted(0)
+        assertTrue(session1.isChannelMuted(0))
+        session1.toggleChannelMuted(0)
+        assertFalse(session1.isChannelMuted(0))
+        session1.toggleChannelMuted(2)
+        assertTrue(session1.isChannelMuted(2))
+
+        // «Рестарт»: новая сессия на том же файле — состояние из ChatStore
+        val session2 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        assertTrue(session2.isChannelMuted(2))
+        assertFalse(session2.isChannelMuted(0))
+        assertFalse(session2.isChannelMuted(1)) // нетронутые каналы не задеты
+    }
+
+    @Test
+    fun testQuickReplySendsTextAndClearsUnread() {
+        // Быстрый ответ из уведомления (сторона сессии): входящее сообщение
+        // стало непрочитанным → ответ отправляется sendText, непрочитанные
+        // сбрасываются markConversationRead — ровно эти два API вызывают
+        // из обвязки RemoteInput (Android) / onQuickReply (macOS)
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        // Входящее в личный чат (разговор не открыт → непрочитанное)
+        session.handleFromRadioBytes(textPacket(from = 777u, to = 7u, id = 200u, channel = 0u, text = "привет"))
+        assertEquals(1, session.unreadCount("node:777"))
+
+        // Ответ: что делает handleQuickReply (Android) / quickReply (macOS)
+        sent.clear()
+        session.sendText(777u, "и тебе")
+        session.markConversationRead("node:777")
+        assertEquals(0, session.unreadCount("node:777"))
+
+        // Ответ ушёл на рацию и лёг в историю чата (входящее «привет» + ответ)
+        val pkt = decodeSentPacket()
+        assertEquals(777u, pkt.to)
+        assertEquals(2, session.conversation(777u).size)
+        assertEquals("и тебе", session.conversation(777u).last().text)
+    }
+
+    @Test
+    fun testBatteryAlertFiresOnceAndRearms() {
+        // Алерт батареи ноды: срабатывает один раз на условие, перезаряжается
+        // после восстановления; спец-значения прошивки (101 = USB) игнорируются
+        var alerts = 0
+        session.onAlert = { _, _, _ -> alerts++ }
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        session.setAlertsFavoritesOnly(false) // охват: все ноды кроме своей
+        fun batteryPacket(level: UInt) = telemetryPacket(
+            from = 999u,
+            telemetry = WireWriter().apply {
+                // Telemetry.variant = DeviceMetrics; battery_level = 1
+                bytes(2, WireWriter().apply { u32(1, level.toLong()) }.toByteArray())
+            }.toByteArray(),
+        )
+        // 15% < порога 20% — алерт
+        session.handleFromRadioBytes(batteryPacket(15u))
+        assertEquals(1, alerts)
+        // Та же низкая батарея снова — без дубля (дедупликация)
+        session.handleFromRadioBytes(batteryPacket(15u))
+        assertEquals(1, alerts)
+        // Восстановление выше порога — перезарядка; 10% снова — новый алерт
+        session.handleFromRadioBytes(batteryPacket(80u))
+        session.handleFromRadioBytes(batteryPacket(10u))
+        assertEquals(2, alerts)
+        // Спец-значение прошивки (101 = USB) — не алерт
+        session.handleFromRadioBytes(batteryPacket(101u))
+        assertEquals(2, alerts)
+    }
+
+    @Test
+    fun testNotHeardAlertFiresOnceAndRearms() {
+        // Алерт «не слышна N часов»: нода со старым last_heard срабатывает
+        // один раз, после нового пакета (свежий last_heard) — перезарядка
+        var alerts = 0
+        session.onAlert = { _, _, _ -> alerts++ }
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        session.setAlertsFavoritesOnly(false)
+        // Нода, последний раз услышанная 30 ч назад (порог 24 ч)
+        val oldEpoch = (System.currentTimeMillis() / 1000 - 30 * 3600).toUInt()
+        session.handleFromRadioBytes(nodeInfoPacket(num = 999u, latI = 0, lonI = 0, lastHeardEpoch = oldEpoch))
+        session.evaluateNodeAlerts()
+        assertEquals(1, alerts)
+        // Повторная оценка — без дубля (дедупликация)
+        session.evaluateNodeAlerts()
+        assertEquals(1, alerts)
+        // Слышна снова (свежий last_heard) — перезарядка; оценка — без алерта
+        session.handleFromRadioBytes(nodeInfoPacket(num = 999u, latI = 0, lonI = 0))
+        session.evaluateNodeAlerts()
+        assertEquals(1, alerts)
+    }
+
+    @Test
+    fun testNewNodeAppearedAlertAndPersistence() {
+        // Алерт «новая нода в сети»: первый NodeInfo ноды за все сессии.
+        // Дамп базы при подключении молчит (шторма уведомлений нет); после
+        // config_complete — уведомление с дедупликацией; knownNodes
+        // персистится в ChatStore — при «рестарте» повторного уведомления нет
+        val storeFile = File.createTempFile("meshclient-newnode-test", ".json")
+        storeFile.deleteOnExit()
+        val store = ChatStore(storeFile)
+        var alerts = 0
+        var lastBody: String? = null
+        val session1 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        session1.onAlert = { _, body, _ -> alerts++; lastBody = body }
+        session1.handleConnectionChanged(true)
+        session1.handleFromRadioBytes(myInfoPacket(7u))
+        // Дамп базы: незнакомая нода приходит молча
+        session1.handleFromRadioBytes(nodeInfoPacket(num = 999u, latI = 0, lonI = 0))
+        val cfgComplete = WireWriter().apply { u32(7, 777) }.toByteArray() // FromRadio.config_complete_id
+        session1.handleFromRadioBytes(cfgComplete)
+        assertTrue(session1.configReady)
+        assertEquals(0, alerts) // дамп — молча
+        // Новая нода после загрузки базы — «появилась»
+        session1.handleFromRadioBytes(nodeInfoPacket(num = 555u, latI = 0, lonI = 0))
+        assertEquals(1, alerts)
+        assertEquals("Новая нода в сети", lastBody)
+        // Повторный nodeinfo той же ноды — без дубля
+        session1.handleFromRadioBytes(nodeInfoPacket(num = 555u, latI = 0, lonI = 0))
+        assertEquals(1, alerts)
+        // «Рестарт»: knownNodes из ChatStore — 555 уже не новая
+        val session2 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        var alerts2 = 0
+        session2.onAlert = { _, _, _ -> alerts2++ }
+        session2.handleConnectionChanged(true)
+        session2.handleFromRadioBytes(myInfoPacket(7u))
+        session2.handleFromRadioBytes(cfgComplete)
+        // Известная из ChatStore нода после config_ready — молчит
+        session2.handleFromRadioBytes(nodeInfoPacket(num = 555u, latI = 0, lonI = 0))
+        assertEquals(0, alerts2)
+        // Действительно новая нода — уведомление
+        session2.handleFromRadioBytes(nodeInfoPacket(num = 123u, latI = 0, lonI = 0))
+        assertEquals(1, alerts2)
+    }
+
+    @Test
     fun testRemoveFixedPositionClearsPersistence() {
         // Сброс координат тоже персистится: после рестарта фиксации нет
         val storeFile = File.createTempFile("meshclient-manualpos-clear-test", ".json")
@@ -409,6 +573,123 @@ class SessionPipelineTest {
         val ack = routingPacket(requestID = msg.packetID, errorReason = null)
         session.handleFromRadioBytes(ack)
         assertEquals(MessageStatus.Delivered, session.conversation(1234u)[0].status)
+    }
+
+    @Test
+    fun testRxLevelRequestViaJni() {
+        // Запрос уровня приёма («ping»): POSITION_APP + want_response/want_ack
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        session.handleFromRadioBytes(nodeInfoPacket(num = 1234u, latI = 557558000, lonI = 376173000))
+        // Ручная позиция (включается в ping-пакет — протокольная семантика
+        // запроса позиции; та же приоритетная цепочка, что у sendPosition)
+        session.setFixedPosition(latitude = 55.7558, longitude = 37.6173, altitude = null)
+        sent.clear()
+        session.sendRxLevelRequest(1234u)
+        assertEquals(1, sent.size)
+
+        // ToRadio → FromRadio → JNI decode → проверка полей запроса
+        val fromRadio = wrapToRadioAsFromRadio(sent[0])
+        val json = MeshCBridge.nativeDecodeFromRadio(fromRadio)
+        assertNotNull(json)
+        val req = MeshEventParser.parse(json!!) as MeshEvent.MeshPacketEvent
+        assertEquals(1234u, req.to)
+        assertEquals(3u, req.portnum) // POSITION_APP
+        assertTrue(req.hasPosPayload)
+        assertEquals(557558000, req.posLatitudeI!!)
+        assertEquals(376173000, req.posLongitudeI!!)
+        // Состояние сессии: запрос уровня приёма идёт
+        val nodePending = session.node(1234u)
+        assertNotNull(nodePending)
+        assertTrue(nodePending!!.rxLevelPending)
+        assertNull(nodePending.rxLevelError)
+
+        // Implicit ACK от своей же рации (from = myNodeNum; прошивка услышала
+        // ретрансляцию пакета — пакет распространяется, но это НЕ ответ цели):
+        // запрос НЕ завершается — pending остаётся, ждём настоящий ответ ноды
+        val implicitAck = routingPacket(requestID = req.id, errorReason = null, from = 7u)
+        session.handleFromRadioBytes(implicitAck)
+        val nodePropagating = session.node(1234u)
+        assertNotNull(nodePropagating)
+        assertTrue("implicit ACK не должен завершать запрос", nodePropagating!!.rxLevelPending)
+        assertNull(nodePropagating.rxLevelSnr)
+        assertNull(nodePropagating.rxLevelRssi)
+
+        // ACK от ноды с метриками приёма → уровень записан (rx_snr/rx_rssi
+        // заполняет прошивка при приёме «для отображения»)
+        val ack = routingPacket(requestID = req.id, errorReason = null, from = 1234u,
+                                rxSnr = 7.5f, rxRssi = -85)
+        session.handleFromRadioBytes(ack)
+        val node = session.node(1234u)
+        assertNotNull(node)
+        assertFalse(node!!.rxLevelPending)
+        assertNull(node.rxLevelError)
+        assertEquals(7.5f, node.rxLevelSnr!!, 1e-3f)
+        assertEquals(-85, node.rxLevelRssi)
+        assertNotNull(node.rxLevelAt)
+        // Текст уровня и грубая оценка дальности (-85 дБм ≈ 2.3 км по модели)
+        assertEquals("-85 dBm · SNR 7.5 dB", session.rxLevelText(1234u))
+        val km = session.rxLevelDistanceKm(1234u)
+        assertNotNull(km)
+        assertTrue(km!! in 1.0..5.0)
+
+        // NAK от самой ноды (например, NO_RESPONSE — «нет сервиса отвечать»):
+        // ноду услышали — уровень записывается, ошибка не ставится
+        sent.clear()
+        session.sendRxLevelRequest(1234u)
+        assertEquals(1, sent.size)
+        val req2 = wrapToRadioAsFromRadio(sent[0]).let {
+            MeshEventParser.parse(MeshCBridge.nativeDecodeFromRadio(it)!!) as MeshEvent.MeshPacketEvent
+        }
+        val nak = routingPacket(requestID = req2.id, errorReason = 8, from = 1234u,
+                                rxSnr = 6.0f, rxRssi = -90)
+        session.handleFromRadioBytes(nak)
+        val node2 = session.node(1234u)
+        assertNotNull(node2)
+        assertFalse(node2!!.rxLevelPending)
+        assertNull("NAK от ноды — не ошибка уровня приёма", node2.rxLevelError)
+        assertEquals(6.0f, node2.rxLevelSnr!!, 1e-3f)
+        assertEquals(-90, node2.rxLevelRssi)
+
+        // Позиция-ответ на ping (хук want_response): уровень записан, но в
+        // чат НЕ добавлен (ответ на запрос не засоряет переписку), позиция
+        // ноды обновлена; дедуп-трекер не тронут — штатная рассылка той же
+        // позиции позже всё равно попадёт в чат
+        sent.clear()
+        session.sendRxLevelRequest(1234u)
+        assertEquals(1, sent.size)
+        val req3 = wrapToRadioAsFromRadio(sent[0]).let {
+            MeshEventParser.parse(MeshCBridge.nativeDecodeFromRadio(it)!!) as MeshEvent.MeshPacketEvent
+        }
+        val posResponse = positionResponsePacket(requestID = req3.id, from = 1234u,
+                                                 latI = 532000000, lonI = 501000000,
+                                                 rxSnr = 5.0f, rxRssi = -95)
+        session.handleFromRadioBytes(posResponse)
+        val node3 = session.node(1234u)
+        assertNotNull(node3)
+        assertFalse(node3!!.rxLevelPending)
+        assertNull(node3.rxLevelError)
+        assertEquals(5.0f, node3.rxLevelSnr!!, 1e-3f)
+        assertEquals(-95, node3.rxLevelRssi)
+        assertTrue("позиция-ответ ping-запроса не должна попадать в чат",
+                   session.conversation(1234u).isEmpty())
+        assertEquals(53.2, node3.latitude!!, 1e-9) // позиция ноды обновлена
+        assertEquals(50.1, node3.longitude!!, 1e-9)
+
+        // Входящий ping-запрос (мы — цель): другая нода пингует нас. Позиция
+        // в пакете — позиция просящей стороны: позиция ноды обновляется, но
+        // в чат не добавляется и не уведомляет (регресс: ping-запрос с другой
+        // станции ронял 📍-сообщение в чат цели как обычную позицию)
+        session.handleFromRadioBytes(nodeInfoPacket(num = 555u, latI = 550000000, lonI = 370000000))
+        session.handleFromRadioBytes(
+            incomingPingRequestPacket(from = 555u, to = 7u, latI = 557000000, lonI = 377000000),
+        )
+        val node555 = session.node(555u)
+        assertNotNull(node555)
+        assertEquals(55.7, node555!!.latitude!!, 1e-9) // позиция обновлена
+        assertEquals(37.7, node555.longitude!!, 1e-9)
+        assertTrue("входящий ping-запрос не должен попадать в чат",
+                   session.conversation(555u).isEmpty())
     }
 
     @Test
@@ -657,14 +938,14 @@ class SessionPipelineTest {
     }
 
     /** NodeInfo-пакет (FromRadio.node_info) для произвольной сессии */
-    private fun nodeInfoPacket(num: UInt, latI: Int, lonI: Int): ByteArray {
+    private fun nodeInfoPacket(num: UInt, latI: Int, lonI: Int, lastHeardEpoch: UInt? = null): ByteArray {
         val ni = WireWriter()
         ni.u32(1, num.toLong()) // NodeInfo.num
         val pos = WireWriter()
         pos.fixed32Field(1, latI.toUInt()) // latitude_i (sfixed32)
         pos.fixed32Field(2, lonI.toUInt()) // longitude_i (sfixed32)
         ni.bytes(3, pos.toByteArray()) // NodeInfo.position
-        ni.fixed32Field(5, (System.currentTimeMillis() / 1000).toUInt()) // last_heard
+        ni.fixed32Field(5, lastHeardEpoch ?: (System.currentTimeMillis() / 1000).toUInt()) // last_heard
         return WireWriter().apply { bytes(4, ni.toByteArray()) }.toByteArray()
     }
 
@@ -1101,7 +1382,8 @@ class SessionPipelineTest {
         return WireWriter().apply { bytes(2, pkt.toByteArray()) }.toByteArray()
     }
 
-    private fun routingPacket(requestID: UInt, errorReason: Int?, from: UInt = 0u): ByteArray {
+    private fun routingPacket(requestID: UInt, errorReason: Int?, from: UInt = 0u,
+                              rxSnr: Float? = null, rxRssi: Int? = null): ByteArray {
         val routing = WireWriter()
         errorReason?.let { routing.u32(3, it.toLong()) } // Routing.error_reason
         val data = WireWriter().apply {
@@ -1112,6 +1394,54 @@ class SessionPipelineTest {
         val pkt = WireWriter()
         pkt.fixed32Field(1, from)
         pkt.fixed32Field(6, 999u) // id routing-пакета (не requestID!)
+        pkt.bytes(4, data)
+        // Метрики приёма MeshPacket (прошивка заполняет при приёме
+        // «для отображения»): rx_snr=8 (fixed32 float), rx_rssi=12
+        // (int32 varint — отрицательные как 64-битное знаковое расширение)
+        rxSnr?.let { pkt.fixed32Field(8, it.toRawBits().toUInt()) }
+        rxRssi?.let { pkt.u64(12, it.toULong()) }
+        return WireWriter().apply { bytes(2, pkt.toByteArray()) }.toByteArray()
+    }
+
+    /** FromRadio{packet{decoded{portnum=POSITION_APP, payload=Position,
+        request_id}}} с метриками приёма — позиция-ответ на ping-запрос
+        уровня приёма (хук Data.want_response) */
+    private fun positionResponsePacket(requestID: UInt, from: UInt, latI: Int, lonI: Int,
+                                       rxSnr: Float?, rxRssi: Int?): ByteArray {
+        val pos = WireWriter()
+        pos.fixed32Field(1, latI.toUInt()) // latitude_i (sfixed32)
+        pos.fixed32Field(2, lonI.toUInt()) // longitude_i (sfixed32)
+        val data = WireWriter().apply {
+            u32(1, 3) // Data.portnum = POSITION_APP
+            bytes(2, pos.toByteArray())
+            fixed32Field(6, requestID) // Data.request_id
+        }.toByteArray()
+        val pkt = WireWriter()
+        pkt.fixed32Field(1, from)
+        pkt.fixed32Field(2, 7u) // to (наша нода)
+        pkt.fixed32Field(6, 998u)
+        pkt.bytes(4, data)
+        rxSnr?.let { pkt.fixed32Field(8, it.toRawBits().toUInt()) }
+        rxRssi?.let { pkt.u64(12, it.toULong()) }
+        return WireWriter().apply { bytes(2, pkt.toByteArray()) }.toByteArray()
+    }
+
+    /** FromRadio{packet{decoded{portnum=POSITION_APP, payload=Position,
+        want_response=true}}} — входящий ping-запрос уровня приёма (другая
+        нода пингует нас; позиция в пакете — позиция просящей стороны) */
+    private fun incomingPingRequestPacket(from: UInt, to: UInt, latI: Int, lonI: Int): ByteArray {
+        val pos = WireWriter()
+        pos.fixed32Field(1, latI.toUInt()) // latitude_i (sfixed32)
+        pos.fixed32Field(2, lonI.toUInt()) // longitude_i (sfixed32)
+        val data = WireWriter().apply {
+            u32(1, 3) // Data.portnum = POSITION_APP
+            bytes(2, pos.toByteArray())
+            u32(3, 1) // Data.want_response = true
+        }.toByteArray()
+        val pkt = WireWriter()
+        pkt.fixed32Field(1, from)
+        pkt.fixed32Field(2, to)
+        pkt.fixed32Field(6, 997u)
         pkt.bytes(4, data)
         return WireWriter().apply { bytes(2, pkt.toByteArray()) }.toByteArray()
     }
@@ -1152,6 +1482,24 @@ class SessionPipelineTest {
         fun u32(field: Int, value: Int) = u32(field, value.toLong())
 
         fun i32(field: Int, value: Int) = u32(field, value.toLong())
+
+        /** varint беззнакового 64-битного значения (логический сдвиг):
+            для отрицательных int32 (proto3 знаковое расширение в 64 бита,
+            например rx_rssi=-85 → 10 байт). Каноническая форма: бит
+            продолжения ставится, пока остались значащие биты выше
+            младших семи (как в writeVarInt) — 11-байтовый varint
+            C-декодер отклоняет (shift > 63) */
+        fun u64(field: Int, value: ULong) {
+            writeVarInt(((field shl 3) or 0).toLong())
+            val mask7 = 0x7F.toULong()
+            val zero = 0.toULong()
+            var v = value
+            while (v and mask7.inv() != zero) {
+                out.write(((v and mask7) or 0x80.toULong()).toLong().toInt())
+                v = v shr 7
+            }
+            out.write(v.toLong().toInt())
+        }
 
         fun fixed32Field(field: Int, value: UInt) {
             writeVarInt(((field shl 3) or 5).toLong())

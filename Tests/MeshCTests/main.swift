@@ -926,6 +926,174 @@ func testPositionMessageCrossValidation() throws {
     expectEqual(evt2.pos_altitude, Int32(-40), "position negative: altitude")
 }
 
+// ---- Уровень приёма ноды («ping»): запрос + метрики приёма пакетов ----
+
+func testRxLevelRequestCrossValidation() throws {
+    // Запрос уровня приёма: MeshC-кодирование POSITION_APP c want_response
+    // → разбор SwiftProtobuf (ToRadio → MeshPacket → Data → Position)
+    var buf = [UInt8](repeating: 0, count: 128)
+    let n = buf.withUnsafeMutableBufferPointer { b -> Int in
+        var msg = MeshcPositionMessage()
+        msg.packet_id = 42
+        msg.to = 777
+        msg.channel = 1
+        msg.latitude_i = 532443100
+        msg.longitude_i = 501858300
+        msg.time = 1735000000
+        msg.want_ack = true
+        msg.want_response = true
+        msg.hop_limit = 7
+        return Int(meshc_enc_position_message(b.baseAddress!, b.count, &msg))
+    }
+    check(n > 0, "rx-level request encoded")
+    let toRadio = try ToRadio(serializedBytes: Array(buf.prefix(Int(n))))
+    guard case .some(.packet(let pkt))? = toRadio.payloadVariant else {
+        failures.append("rx-level: ожидали packet")
+        return
+    }
+    expectEqual(pkt.to, UInt32(777), "rx-level: to")
+    expectEqual(pkt.id, UInt32(42), "rx-level: id")
+    check(pkt.wantAck, "rx-level: want_ack (гарантия ответа — измерение по ACK)")
+    guard case .some(.decoded(let data))? = pkt.payloadVariant else {
+        failures.append("rx-level: ожидали decoded")
+        return
+    }
+    expectEqual(data.portnum, PortNum.positionApp, "rx-level: portnum")
+    // Хук протокола: «получил позицию — верни свою одноадресно»
+    check(data.wantResponse, "rx-level: want_response (запрос ответа ноды)")
+    let pos = try Position(serializedBytes: [UInt8](data.payload))
+    expectEqual(pos.latitudeI, Int32(532443100), "rx-level: latitude_i")
+    expectEqual(pos.longitudeI, Int32(501858300), "rx-level: longitude_i")
+    expectEqual(pos.time, UInt32(1735000000), "rx-level: time")
+
+    // Регресс: обычные сообщения геопозиции НЕ несут want_response
+    // (иначе каждое сообщение позиции получало бы ответ от каждой ноды)
+    var buf2 = [UInt8](repeating: 0, count: 128)
+    let n2 = buf2.withUnsafeMutableBufferPointer { b -> Int in
+        var msg = MeshcPositionMessage()
+        msg.packet_id = 43
+        msg.to = MESHC_BROADCAST_ADDR
+        msg.channel = 0
+        msg.latitude_i = 1
+        msg.longitude_i = 2
+        msg.want_ack = false
+        msg.hop_limit = 3
+        return Int(meshc_enc_position_message(b.baseAddress!, b.count, &msg))
+    }
+    check(n2 > 0, "plain position encoded")
+    let toRadio2 = try ToRadio(serializedBytes: Array(buf2.prefix(Int(n2))))
+    guard case .some(.packet(let pkt2))? = toRadio2.payloadVariant,
+          case .some(.decoded(let data2))? = pkt2.payloadVariant else {
+        failures.append("rx-level: plain position — ожидали packet/decoded")
+        return
+    }
+    check(!data2.wantResponse, "rx-level: обычная позиция — want_response отсутствует")
+}
+
+func testWantResponseDecoding() throws {
+    // Data.want_response (SwiftProtobuf → MeshC): для POSITION_APP отличает
+    // входящий ping-запрос уровня приёма от обычного сообщения геопозиции
+    func decodeWantResponse(wantResponse: Bool?) throws -> Bool {
+        var data = DataMessage()
+        data.portnum = .positionApp
+        if let wr = wantResponse { data.wantResponse = wr }
+        var pkt = MeshPacket()
+        pkt.id = 41
+        pkt.from = 777
+        pkt.to = 42
+        pkt.decoded = data
+        var fr = FromRadio()
+        fr.payloadVariant = .packet(pkt)
+        let bytes = [UInt8](try fr.serializedData())
+        var evt = MeshcFromRadioEvent()
+        let ok = bytes.withUnsafeBufferPointer {
+            meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+        }
+        check(ok, "want_response: decode ok")
+        return evt.pkt_want_response
+    }
+    check(try decodeWantResponse(wantResponse: true), "want_response: true передан — true")
+    check(try !decodeWantResponse(wantResponse: false), "want_response: false передан — false")
+    check(try !decodeWantResponse(wantResponse: nil), "want_response: поле не передано — false")
+}
+
+func testPacketRxMetricsDecoding() throws {
+    // Метрики приёма MeshPacket (rx_snr=8 f32, rx_rssi=12 varint):
+    // SwiftProtobuf → MeshC. rx_rssi отрицательный (типичный: -85 dBm) —
+    // proto3 int32 кодируется 64-битным знаковым расширением (10 байт)
+    var data = DataMessage()
+    data.portnum = .textMessageApp
+    var pkt = MeshPacket()
+    pkt.id = 31
+    pkt.from = 777
+    pkt.to = 42
+    pkt.decoded = data
+    pkt.rxSnr = 7.25
+    pkt.rxRssi = -85
+    var fr = FromRadio()
+    fr.payloadVariant = .packet(pkt)
+    let bytes = [UInt8](try fr.serializedData())
+    var evt = MeshcFromRadioEvent()
+    let ok = bytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+    }
+    check(ok, "rx metrics: decode ok")
+    check(evt.has_pkt_rx_snr, "rx metrics: has_pkt_rx_snr")
+    check(abs(evt.pkt_rx_snr - 7.25) < 1e-3, "rx metrics: pkt_rx_snr ≈ 7.25 (получено \(evt.pkt_rx_snr))")
+    check(evt.has_pkt_rx_rssi, "rx metrics: has_pkt_rx_rssi")
+    expectEqual(evt.pkt_rx_rssi, Int32(-85), "rx metrics: pkt_rx_rssi = -85")
+
+    // rx_rssi = 0 — валидное показание (SX126x): explicit presence
+    var pkt0 = MeshPacket()
+    pkt0.id = 32
+    pkt0.from = 777
+    pkt0.rxRssi = 0
+    var fr0 = FromRadio()
+    fr0.payloadVariant = .packet(pkt0)
+    let bytes0 = [UInt8](try fr0.serializedData())
+    var evt0 = MeshcFromRadioEvent()
+    let ok0 = bytes0.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytes0.count, &evt0)
+    }
+    check(ok0, "rx metrics zero: decode ok")
+    check(evt0.has_pkt_rx_rssi, "rx metrics zero: has_pkt_rx_rssi (0 — валидное показание)")
+    expectEqual(evt0.pkt_rx_rssi, Int32(0), "rx metrics zero: pkt_rx_rssi = 0")
+    check(!evt0.has_pkt_rx_snr, "rx metrics zero: rx_snr не передавался")
+
+    // Пакет без метрик приёма (история/старая прошивка) — has_* = false
+    var pktNone = MeshPacket()
+    pktNone.id = 33
+    pktNone.from = 777
+    var frNone = FromRadio()
+    frNone.payloadVariant = .packet(pktNone)
+    let bytesNone = [UInt8](try frNone.serializedData())
+    var evtNone = MeshcFromRadioEvent()
+    let okNone = bytesNone.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytesNone.count, &evtNone)
+    }
+    check(okNone, "rx metrics none: decode ok")
+    check(!evtNone.has_pkt_rx_snr, "rx metrics none: has_pkt_rx_snr = false")
+    check(!evtNone.has_pkt_rx_rssi, "rx metrics none: has_pkt_rx_rssi = false")
+}
+
+func testRxLevelDistanceEstimate() {
+    // Грубая оценка дальности по RSSI (log-distance модель, параметры по
+    // умолчанию: Ptx=+17 дБм, n=3.0, f=869.5 МГц → FSPL(1 км) ≈ 91.2 дБ):
+    // RSSI ≈ -74 дБм на 1 км; слабее — дальше, сильнее — ближе
+    let d1km = GeoMath.estimatedDistanceKmFromRssi(rssiDbm: -74)
+    check(abs(d1km - 1.0) < 0.05, "rx-level оценка: -74 дБм ≈ 1 км (получено \(d1km))")
+    let dWeak = GeoMath.estimatedDistanceKmFromRssi(rssiDbm: -100)
+    let dStrong = GeoMath.estimatedDistanceKmFromRssi(rssiDbm: -60)
+    check(dWeak > d1km, "rx-level оценка: монотонность (слабее сигнал → дальше)")
+    check(dStrong < d1km, "rx-level оценка: монотонность (сильнее сигнал → ближе)")
+    check(dWeak > 3 && dWeak < 15, "rx-level оценка: -100 дБм ≈ 7 км (получено \(dWeak))")
+    check(dStrong > 0.1 && dStrong < 0.7, "rx-level оценка: -60 дБм ≈ 0.3 км (получено \(dStrong))")
+    // Собственное уравнение модели: d из RSSI → RSSI из d (round-trip)
+    let rssi = 17.0 - (32.44 + 20 * log10(869.5) + 30 * log10(d1km))
+    let back = GeoMath.estimatedDistanceKmFromRssi(rssiDbm: rssi)
+    check(abs(back - d1km) < 0.01, "rx-level оценка: round-trip RSSI→d→RSSI→d")
+}
+
 func testReactionCodecRoundTrip() throws {
     // Кодируем: MeshC → SwiftProtobuf
     let emoji = "❤️"
@@ -1328,6 +1496,92 @@ func testChatStoreShowChannelPositionsPersistence() throws {
     check(store.load().showChannelPositions == false, "ChatStore: выключенная настройка")
 }
 
+func testChatStoreChannelMutedPersistence() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("MeshClientTests-\(UUID().uuidString)", isDirectory: true)
+    let store = ChatStore(fileURL: dir.appendingPathComponent("chats.json"))
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Файла нет / старый формат без поля — заглушённых каналов нет по умолчанию
+    check(store.load().mutedChannels.isEmpty, "ChatStore: по умолчанию нет заглушённых каналов")
+
+    // Заглушить → переживает «перезапуск» (новая загрузка из файла)
+    store.save(direct: [:], channels: [:], reactions: [:], unread: [:],
+               prefs: NodePrefs(), channelMuted: [0, 2])
+    let reloaded = store.load()
+    check(reloaded.mutedChannels == Set([Int32(0), Int32(2)]), "ChatStore: заглушённые каналы восстановлены")
+
+    // Снять заглушение → после перезапуска снова не заглушено
+    store.save(direct: [:], channels: [:], reactions: [:], unread: [:],
+               prefs: NodePrefs(), channelMuted: [])
+    check(store.load().mutedChannels.isEmpty, "ChatStore: снятие заглушения переживает перезапуск")
+}
+
+func testChatStoreAlertSettingsPersistence() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("MeshClientTests-\(UUID().uuidString)", isDirectory: true)
+    let store = ChatStore(fileURL: dir.appendingPathComponent("chats.json"))
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Файла нет / старый формат без поля — дефолты: включено, только
+    // избранные, 20%, 24 ч
+    let def = store.load()
+    check(def.alertsEnabled && def.alertsFavoritesOnly
+          && def.batteryAlertThreshold == 20 && def.notHeardAlertHours == 24,
+          "ChatStore: дефолты алертов")
+
+    // Изменить → переживает «перезапуск» (новая загрузка из файла)
+    store.save(direct: [:], channels: [:], reactions: [:], unread: [:],
+               prefs: NodePrefs(),
+               alertsEnabled: false, alertsFavoritesOnly: false,
+               batteryAlertThreshold: 30, notHeardAlertHours: 48)
+    let reloaded = store.load()
+    check(!reloaded.alertsEnabled && !reloaded.alertsFavoritesOnly,
+          "ChatStore: переключатели алертов восстановлены")
+    check(reloaded.batteryAlertThreshold == 30 && reloaded.notHeardAlertHours == 48,
+          "ChatStore: пороги алертов восстановлены")
+}
+
+func testChatStoreKnownNodesPersistence() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("MeshClientTests-\(UUID().uuidString)", isDirectory: true)
+    let store = ChatStore(fileURL: dir.appendingPathComponent("chats.json"))
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    // Файла нет / старый формат без поля — известных нод нет по умолчанию
+    check(store.load().knownNodes.isEmpty, "ChatStore: известных нод нет по умолчанию")
+
+    // Записать → переживает «перезапуск» (новая загрузка из файла)
+    store.save(direct: [:], channels: [:], reactions: [:], unread: [:],
+               prefs: NodePrefs(), knownNodes: [42, 999])
+    check(store.load().knownNodes == Set([UInt32(42), UInt32(999)]),
+          "ChatStore: известные ноды восстановлены")
+}
+
+func testChatStoreDebouncedSave() throws {
+    // Debounce записи: несколько save() в окне интервала объединяются
+    // (побеждает последнее состояние); load()/flushNow() видят его всегда
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("MeshClientTests-\(UUID().uuidString)", isDirectory: true)
+    let fileURL = dir.appendingPathComponent("chats.json")
+    let store = ChatStore(fileURL: fileURL)
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    func snap(_ count: Int) {
+        store.save(direct: [:], channels: [:], reactions: [:], unread: ["node:1": count],
+                   prefs: NodePrefs())
+    }
+    snap(5)
+    snap(7) // второе сохранение в окне debounce заменяет первое
+    // load() автоматически сбрасывает отложенную запись
+    check(store.load().unread["node:1"] == 7, "ChatStore: debounce — load() видит последнее состояние")
+
+    snap(9)
+    store.flushNow() // принудительная запись без load()
+    let fresh = ChatStore(fileURL: fileURL)
+    check(fresh.load().unread["node:1"] == 9, "ChatStore: flushNow() записывает на диск")
+}
+
 // ---- main ----
 
 print("MeshCTests: прогон C-ядра протокола")
@@ -1349,16 +1603,24 @@ runTest("decode: POSITION_APP payload") { try testDecodePositionApp() }
 runTest("decode: TELEMETRY_APP ↔ SwiftProtobuf (device/env/power)") { try testTelemetryCrossValidation() }
 runTest("decode: TRACEROUTE_APP ↔ SwiftProtobuf (запрос/маршрут)") { try testTracerouteCrossValidation() }
 runTest("encode/decode: POSITION_APP геопозиция ↔ SwiftProtobuf") { try testPositionMessageCrossValidation() }
+runTest("encode: уровень приёма (POSITION_APP + want_response) ↔ SwiftProtobuf") { try testRxLevelRequestCrossValidation() }
+runTest("decode: Data.want_response (ping-запрос vs позиция) ↔ SwiftProtobuf") { try testWantResponseDecoding() }
+runTest("decode: метрики приёма пакета (rx_snr/rx_rssi) ↔ SwiftProtobuf") { try testPacketRxMetricsDecoding() }
 runTest("decode: reply_id Swift→MeshC") { try testDecodeReplyId() }
 runTest("codec: tapback reaction round-trip") { try testReactionCodecRoundTrip() }
 runTest("codec: admin encoders ↔ SwiftProtobuf (этап 2)") { try testAdminEncodersCrossValidation() }
 runTest("decode: captured failing packets (regression)") { try testDecodeCapturedFailingPackets() }
 runTest("decode: unknown LEN fields (pio_env, public_key)") { try testDecodeUnknownLenFields() }
 runTest("GeoMath: расстояния/пеленги/роза ветров") { testGeoMath() }
+runTest("GeoMath: оценка дальности по RSSI (уровень приёма)") { testRxLevelDistanceEstimate() }
 runTest("MeshNode.hasValidPosition: (0,0)/nil/реальные координаты") { testNodeHasValidPosition() }
 runTest("ManualPosition: Codable round-trip") { try testManualPositionCodableRoundTrip() }
 runTest("ChatStore: персист ручной позиции (рестартоустойчивость)") { try testChatStoreManualPositionPersistence() }
 runTest("ChatStore: персист настройки показа позиционных рассылок каналов") { try testChatStoreShowChannelPositionsPersistence() }
+runTest("ChatStore: персист заглушённых каналов") { try testChatStoreChannelMutedPersistence() }
+runTest("ChatStore: персист настроек алертов нод") { try testChatStoreAlertSettingsPersistence() }
+runTest("ChatStore: персист известных нод (алерт «появилась»)") { try testChatStoreKnownNodesPersistence() }
+runTest("ChatStore: debounce save + flushNow") { try testChatStoreDebouncedSave() }
 
 print("")
 print("Проверок выполнено: \(checksRun)")

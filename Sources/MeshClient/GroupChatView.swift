@@ -136,6 +136,17 @@ struct GroupChatView: View {
             }
             .help("Удалить всю историю канала на этом устройстве (локально)")
             .disabled(messages.isEmpty)
+            // Mute канала (порт кнопки mute в шапке личного чата): локальная
+            // настройка, персист в ChatStore; сообщения остаются в истории
+            Button {
+                session.toggleChannelMuted(channelIndex)
+            } label: {
+                Label(session.isChannelMuted(channelIndex) ? "Включить уведомления канала" : "Заглушить уведомления канала",
+                      systemImage: session.isChannelMuted(channelIndex) ? "bell" : "bell.slash")
+            }
+            .help(session.isChannelMuted(channelIndex)
+                  ? "Уведомлять о сообщениях этого канала"
+                  : "Не уведомлять о сообщениях этого канала (сообщения остаются в истории)")
             Button {
                 showEditor = true
             } label: {

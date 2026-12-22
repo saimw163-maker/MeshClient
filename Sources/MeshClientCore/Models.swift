@@ -31,6 +31,18 @@ public struct MeshNode: Identifiable, Hashable {
     public var tracerouteError: String?
     /// Идёт построение маршрута (запрос отправлен, ответ ещё не пришёл)
     public var traceroutePending = false
+    /// Уровень приёма ноды: SNR пакета-ответа ноды (rx_snr), измеренный
+    /// нашим радио при приёме («ping»: POSITION_APP + want_response/want_ack)
+    public var rxLevelSnr: Float?
+    /// Уровень приёма ноды: RSSI пакета-ответа ноды (rx_rssi), дБм,
+    /// измеренный нашим радио (основа грубой оценки дальности)
+    public var rxLevelRssi: Int?
+    /// Когда в последний раз запрошен/измерен уровень приёма
+    public var rxLevelAt: Date?
+    /// Причина, по которой уровень приёма не измерен (таймаут/локальный NAK)
+    public var rxLevelError: String?
+    /// Идёт запрос уровня приёма (запрос отправлен, ответ ещё не пришёл)
+    public var rxLevelPending = false
     public var hwModelText: String?
     public var roleText: String?
     public var viaMqtt = false

@@ -23,6 +23,23 @@ class ChatStore(private val file: File) {
         val favorites = mutableSetOf<UInt>()
         val ignored = mutableSetOf<UInt>()
         val muted = mutableSetOf<UInt>()
+        /** Заглушённые каналы (индексы): без уведомлений, сообщения
+            остаются в истории (порт mutedChannels macOS) */
+        val channelMuted = mutableSetOf<Int>()
+        /** Настройки алертов нод (Настройки → Алерты): батарея ниже
+            порога / нода не слышна N часов (порт macOS) */
+        var alertsEnabled = true
+        var alertsFavoritesOnly = true
+        var batteryAlertThreshold = 20
+        var notHeardAlertHours = 24
+        /** Переключатели уведомлений «новая нода в сети» и «нода пропала
+            (не слышна N часов)» (порт macOS) */
+        var notifyAboutNewNodes = true
+        var notHeardAlertEnabled = true
+        /** Номера нод, замеченные за все сессии (дедупликация алерта
+            «нода появилась»): при переподключении база льётся молча —
+            шторма уведомлений нет (порт macOS) */
+        val knownNodes = mutableSetOf<UInt>()
         /** Локальные заметки нод (номер → текст): метки «чья это нода» */
         val notes = mutableMapOf<UInt, String>()
         /** Ручная (фиксированная) позиция своей ноды: персистится, чтобы
@@ -80,6 +97,22 @@ class ChatStore(private val file: File) {
                     arr.optLong(i).toString().toUIntOrNull()?.let { archive.muted.add(it) }
                 }
             }
+            root.optJSONArray("channelMuted")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    archive.channelMuted.add(arr.optInt(i))
+                }
+            }
+            archive.alertsEnabled = root.optBoolean("alertsEnabled", true)
+            archive.alertsFavoritesOnly = root.optBoolean("alertsFavoritesOnly", true)
+            archive.batteryAlertThreshold = root.optInt("batteryAlertThreshold", 20)
+            archive.notHeardAlertHours = root.optInt("notHeardAlertHours", 24)
+            archive.notifyAboutNewNodes = root.optBoolean("notifyAboutNewNodes", true)
+            archive.notHeardAlertEnabled = root.optBoolean("notHeardAlertEnabled", true)
+            root.optJSONArray("knownNodes")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    arr.optLong(i).toString().toUIntOrNull()?.let { archive.knownNodes.add(it) }
+                }
+            }
             root.optJSONObject("nodeNotes")?.let { notesObj ->
                 for (key in notesObj.keys()) {
                     val num = key.toUIntOrNull() ?: continue
@@ -131,6 +164,14 @@ class ChatStore(private val file: File) {
             root.put("nodeFavorites", JSONArray(archive.favorites.map { it.toLong() }))
             root.put("nodeIgnored", JSONArray(archive.ignored.map { it.toLong() }))
             root.put("nodeMuted", JSONArray(archive.muted.map { it.toLong() }))
+            root.put("channelMuted", JSONArray(archive.channelMuted.map { it.toLong() }))
+            root.put("alertsEnabled", archive.alertsEnabled)
+            root.put("alertsFavoritesOnly", archive.alertsFavoritesOnly)
+            root.put("batteryAlertThreshold", archive.batteryAlertThreshold)
+            root.put("notHeardAlertHours", archive.notHeardAlertHours)
+            root.put("notifyAboutNewNodes", archive.notifyAboutNewNodes)
+            root.put("notHeardAlertEnabled", archive.notHeardAlertEnabled)
+            root.put("knownNodes", JSONArray(archive.knownNodes.map { it.toLong() }))
             if (archive.notes.isNotEmpty()) {
                 val notesObj = JSONObject()
                 for ((num, text) in archive.notes) {

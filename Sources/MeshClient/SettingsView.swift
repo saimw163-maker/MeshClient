@@ -36,6 +36,7 @@ struct SettingsView: View {
     @EnvironmentObject var session: MeshSession
     @AppStorage("appTheme") private var appTheme: AppTheme = .system
     @State private var showDiagnostics = false
+    @State private var showHelp = false
 
     var body: some View {
         Form {
@@ -70,6 +71,46 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            Section("Алерты") {
+                Toggle("Включить алерты нод", isOn: Binding(
+                    get: { session.alertsEnabled },
+                    set: { session.setAlertsEnabled($0) }
+                ))
+                Toggle("Новая нода в сети", isOn: Binding(
+                    get: { session.notifyAboutNewNodes },
+                    set: { session.setNotifyAboutNewNodes($0) }
+                ))
+                Toggle("Нода пропала (не слышна N часов)", isOn: Binding(
+                    get: { session.notHeardAlertEnabled },
+                    set: { session.setNotHeardAlertEnabled($0) }
+                ))
+                Toggle("Только для избранных нод", isOn: Binding(
+                    get: { session.alertsFavoritesOnly },
+                    set: { session.setAlertsFavoritesOnly($0) }
+                ))
+                Stepper("Порог батареи: \(session.batteryAlertThreshold)%",
+                        value: Binding(
+                            get: { session.batteryAlertThreshold },
+                            set: { session.setBatteryAlertThreshold($0) }
+                        ), in: 5...50, step: 5)
+                Stepper("Не слышна: \(session.notHeardAlertHours) ч",
+                        value: Binding(
+                            get: { session.notHeardAlertHours },
+                            set: { session.setNotHeardAlertHours($0) }
+                        ), in: 1...168, step: 1)
+                Text("Уведомление, когда батарея ноды опускается ниже порога "
+                   + "или нода не слышна N часов (сообщения в истории не "
+                   + "погибают). Учитываются только реальные проценты батареи: "
+                   + "питание USB и неизвестный уровень игнорируются. Своя "
+                   + "нода не алертится. Новая нода уведомляется при первом "
+                   + "упоминании в сети после загрузки базы — вне зависимости "
+                   + "от «только для избранных»; при переподключении дамп "
+                   + "базы молчит, чтобы не заспамить уведомлениями.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Section("Диагностика") {
                 Button("Открыть журнал диагностики…") {
                     showDiagnostics = true
@@ -80,12 +121,27 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+
+            Section("Справка") {
+                Button("Открыть справку…") {
+                    showHelp = true
+                }
+                Text("Описание всех возможностей приложения: подключение, чаты, "
+                   + "карта, управление нодами, трассировка маршрута, уровень "
+                   + "приёма, телеметрия и настройки.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .formStyle(.grouped)
         .frame(width: 440)
         .padding()
         .sheet(isPresented: $showDiagnostics) {
             DiagnosticsLogView()
+        }
+        .sheet(isPresented: $showHelp) {
+            HelpView()
         }
     }
 }

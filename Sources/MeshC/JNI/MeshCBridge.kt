@@ -57,13 +57,15 @@ object MeshCBridge {
         @param hasAlt писать ли поле altitude (иначе поле опускается)
         @param time epoch-секунды (0 — поле опускается)
         @param wantAck личное сообщение (ACK-статус доставки); broadcast — false
+        @param wantResponse Data.want_response: «верни свою позицию одноадресно»
+            (запрос уровня приёма; у обычных сообщений — false)
         @param hopLimit 3 (как у текстовых сообщений) */
     @JvmStatic external fun nativeEncodePositionMessage(
         packetId: Int, to: Int, channel: Int,
         latI: Int, lonI: Int,
         hasAlt: Boolean, alt: Int,
         time: Int,
-        wantAck: Boolean, hopLimit: Int
+        wantAck: Boolean, wantResponse: Boolean, hopLimit: Int
     ): ByteArray?
 
     /** AdminMessage{set_channel} — установка канала. psk/name — null для defaults. */

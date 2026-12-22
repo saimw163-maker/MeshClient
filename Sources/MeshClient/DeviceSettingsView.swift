@@ -31,6 +31,16 @@ struct DeviceSettingsView: View {
         (9, "Россия (RU 868)"), (10, "Индия (IN 865)"), (11, "Новая Зеландия 865"),
         (12, "Таиланд (TH 920)"), (13, "2.4 ГГц (LORA_24)"),
         (14, "Украина 433 (UA_433)"), (15, "Украина 868 (UA_868)"),
+        (16, "Малайзия 433 (MY_433)"), (17, "Малайзия 919 (MY_919)"),
+        (18, "Сингапур 923 (SG_923)"), (19, "Филиппины 433 (PH_433)"),
+        (20, "Филиппины 868 (PH_868)"), (21, "Филиппины 915 (PH_915)"),
+        (22, "ANZ 433 (ANZ_433)"), (23, "Казахстан 433 (KZ_433)"),
+        (24, "Казахстан 863 (KZ_863)"), (25, "Непал 865 (NP_865)"),
+        (26, "Бразилия 902 (BR_902)"), (27, "ITU 1 / amateur 2m (ITU1_2M)"),
+        (28, "ITU 2 / amateur 2m (ITU2_2M)"), (29, "Евросоюз 866 (EU_866)"),
+        (30, "Евросоюз 874 (EU_874)"), (31, "Евросоюз 917 (EU_917)"),
+        (32, "Евросоюз 868 narrow (EU_N_868)"), (33, "ITU 3 / amateur 2m (ITU3_2M)"),
+        (34, "ITU 1 / amateur 70cm (ITU1_70CM)"), (35, "ITU 2 / amateur 70cm (ITU2_70CM)"),
     ]
 
     /// Modem-пресеты (raw value из proto ModemPreset)
@@ -39,7 +49,27 @@ struct DeviceSettingsView: View {
         (4, "MediumFast"), (5, "ShortSlow"), (6, "ShortFast"), (7, "LongModerate"),
         (8, "ShortTurbo"), (9, "LongTurbo"), (10, "LiteFast"), (11, "LiteSlow"),
         (12, "NarrowFast"), (13, "NarrowSlow"),
+        (14, "TinyFast"), (15, "TinySlow"), (16, "MediumTurbo"),
     ]
+
+    /// Подстановка неизвестного значения в список опций: новая прошивка
+    /// может репортить регион/preset, отсутствующего в статическом списке —
+    /// пикер не должен быть пустым, а текущее значение — теряться при сохранении
+    static func regionOptionsWithCurrent(_ current: Int32) -> [(Int32, String)] {
+        optionsWithFallback(regionOptions, current, prefix: "Регион")
+    }
+
+    static func presetOptionsWithCurrent(_ current: Int32) -> [(Int32, String)] {
+        optionsWithFallback(presetOptions, current, prefix: "Preset")
+    }
+
+    private static func optionsWithFallback(_ options: [(Int32, String)],
+                                            _ current: Int32,
+                                            prefix: String) -> [(Int32, String)] {
+        options.contains(where: { $0.0 == current })
+            ? options
+            : options + [(current, "\(prefix) \(current)")]
+    }
 
     private var longNameInvalid: Bool {
         longName.trimmingCharacters(in: .whitespaces).count > 40
@@ -130,12 +160,12 @@ struct DeviceSettingsView: View {
 
             Section("LoRa") {
                 Picker("Регион", selection: $loraRegionRaw) {
-                    ForEach(DeviceSettingsView.regionOptions, id: \.0) { option in
+                    ForEach(DeviceSettingsView.regionOptionsWithCurrent(loraRegionRaw), id: \.0) { option in
                         Text(option.1).tag(option.0)
                     }
                 }
                 Picker("Modem preset", selection: $modemPresetRaw) {
-                    ForEach(DeviceSettingsView.presetOptions, id: \.0) { option in
+                    ForEach(DeviceSettingsView.presetOptionsWithCurrent(modemPresetRaw), id: \.0) { option in
                         Text(option.1).tag(option.0)
                     }
                 }

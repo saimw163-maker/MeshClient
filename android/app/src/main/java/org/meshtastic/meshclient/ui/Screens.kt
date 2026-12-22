@@ -488,6 +488,8 @@ fun ChannelsScreen(version: Int, onOpenChat: (Int) -> Unit) {
                         },
                         lastMessage = session.channelConversation(channel.index).lastOrNull(),
                         unread = session.unreadCount("chan:${channel.index}"),
+                        muted = session.isChannelMuted(channel.index),
+                        onToggleMute = { session.toggleChannelMuted(channel.index) },
                         onClick = { if (channel.roleRaw != 0) onOpenChat(channel.index) },
                         // Долгий тап — редактирование канала (порт macOS
                         // ChannelEditorView через pencil в GroupChatView)
@@ -534,6 +536,8 @@ private fun ChannelRow(
     roleLabel: String,
     lastMessage: ChatMessage?,
     unread: Int,
+    muted: Boolean,
+    onToggleMute: () -> Unit,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -553,6 +557,12 @@ private fun ChannelRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        // Mute канала: локальная настройка (порт контекст-меню ChannelRow
+        // macOS); сообщения остаются в истории и непрочитанных. Долгий тап —
+        // редактирование канала
+        IconButton(onClick = onToggleMute) {
+            Text(if (muted) "🔕" else "🔔", fontSize = 14.sp)
         }
         Column(horizontalAlignment = Alignment.End) {
             // Бейдж непрочитанных (порт UnreadBadge macOS)

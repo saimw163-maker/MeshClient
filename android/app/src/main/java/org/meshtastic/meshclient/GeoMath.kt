@@ -3,6 +3,7 @@ package org.meshtastic.meshclient
 import java.util.Locale
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -48,5 +49,36 @@ object GeoMath {
     fun distanceText(km: Double): String {
         if (km < 1) return "${Math.round(km * 1000)} m"
         return String.format(Locale.US, "%.1f km", km)
+    }
+
+    /**
+     * Грубая оценка дальности ноды по RSSI её пакета (логарифмическая
+     * модель затухания, log-distance path loss; порт GeoMath.swift).
+     *
+     * Модель: PL(d) = PL(d₀) + 10·n·log10(d/d₀), где d₀ = 1 км, а
+     * PL(1 км) — потери в свободном пространстве FSPL(1 км) =
+     * 32.44 + 20·log10(f_MHz) дБ. Отсюда:
+     *   d(км) = 10^((Ptx − RSSI − 32.44 − 20·log10(f)) / (10·n)).
+     *
+     * Допущения (известных точно нет — оценка намеренно грубая):
+     * - txPowerDbm — мощность передатчика ноды. Типичное значение по
+     *   умолчанию Meshtastic (+17 дБм); у реальной ноды может отличаться
+     *   (настройка tx_power LoRa) — ошибка мощности прямо сдвигает оценку;
+     * - pathLossExponent n — показатель затухания среды: 2 = свободное
+     *   пространство, 2.7–3.5 = реальная местность для LoRa (город/лес);
+     * - frequencyMhz — частота канала (EU_868 ≈ 869.5 по умолчанию).
+     *
+     * Точность порядка ±50–100% — для оценки дальности «на глаз»
+     * (используется в панели ноды вместе с точным GPS-расстоянием haversine).
+     */
+    fun estimatedDistanceKmFromRssi(
+        rssiDbm: Double,
+        txPowerDbm: Double = 17.0,
+        pathLossExponent: Double = 3.0,
+        frequencyMhz: Double = 869.5,
+    ): Double {
+        val exponent = (txPowerDbm - rssiDbm - 32.44 - 20 * log10(frequencyMhz)) /
+            (10 * pathLossExponent)
+        return 10.0.pow(exponent)
     }
 }

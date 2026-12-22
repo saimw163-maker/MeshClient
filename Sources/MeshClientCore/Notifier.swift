@@ -7,19 +7,43 @@ import UserNotifications
 /// Политика: MeshSession вызывает notifyIncoming, когда разговор не открыт
 /// или приложение не в фокусе; muted/ignored-ноды отсеиваются на стороне
 /// сессии. Тап по уведомлению → onOpenConversation (активация приложения
-/// и выбор чата в sidebar).
+/// и выбор чата в sidebar). Инлайн-поле «Ответить» (категория MESSAGE) →
+/// onQuickReply: отправить текст в чат уведомления, не открывая приложение
+/// (порт Android RemoteInput).
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     static let shared = Notifier()
 
+    /// Идентификатор инлайн-действия «Ответить» (категория MESSAGE)
+    static let replyActionID = "QUICK_REPLY"
+    /// Идентификатор категории уведомлений о сообщениях
+    static let messageCategoryID = "MESSAGE"
+
     /// Колбэк «открыть разговор» (тап по уведомлению); вызывается на main
     var onOpenConversation: ((ChatSelection) -> Void)?
+    /// Колбэк «быстрый ответ из уведомления» (инлайн-поле); вызывается на main
+    var onQuickReply: ((ChatSelection, String) -> Void)?
 
     private var authorizationRequested = false
 
     private override init() {
         super.init()
-        UNUserNotificationCenter.current().delegate = self
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        // Категория с инлайн-полем «Ответить»: UNTextInputNotificationAction
+        // доступен только уведомлениям с categoryIdentifier (регистрируется
+        // до первого уведомления)
+        let replyAction = UNTextInputNotificationAction(
+            identifier: Self.replyActionID,
+            title: "Ответить",
+            options: [],
+            textInputButtonTitle: "Отправить",
+            textInputPlaceholder: "Сообщение…")
+        let category = UNNotificationCategory(identifier: Self.messageCategoryID,
+                                              actions: [replyAction],
+                                              intentIdentifiers: [],
+                                              options: [])
+        center.setNotificationCategories([category])
     }
 
     /// Запросить разрешения на уведомления (однократно, при первом подключении)
@@ -47,6 +71,8 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             content.badge = NSNumber(value: totalUnread)
         }
         content.userInfo = ["kind": "message", "selection": selectionKey(selection)]
+        // Категория с инлайн-полем «Ответить» (быстрый ответ из уведомления)
+        content.categoryIdentifier = Self.messageCategoryID
         let request = UNNotificationRequest(identifier: UUID().uuidString,
                                             content: content, trigger: nil)
         UNUserNotificationCenter.current().add(request) { error in
@@ -74,6 +100,24 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
+    /// Алерт ноды (батарея ниже порога / нода не слышна N часов): тап →
+    /// панель ноды (selection в userInfo — как у сообщений, обработчик
+    /// didReceive уже открывает чат/панель по selection)
+    func notifyAlert(nodeName: String, body: String, nodeNum: UInt32) {
+        let content = UNMutableNotificationContent()
+        content.title = nodeName
+        content.body = String(body.prefix(120))
+        content.sound = .default
+        content.userInfo = ["kind": "alert", "selection": selectionKey(.node(nodeNum))]
+        let request = UNNotificationRequest(identifier: UUID().uuidString,
+                                            content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request) { error in
+            if let error {
+                Diagnostics.log("notifications: ошибка доставки алерта: \(error.localizedDescription)")
+            }
+        }
+    }
+
     // MARK: - UNUserNotificationCenterDelegate
 
     /// Приложение на переднем плане: показывать баннер сами (решение
@@ -89,6 +133,19 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                                 didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
         let info = response.notification.request.content.userInfo
+        // Инлайн-ответ: отправить текст в чат уведомления (приложение не
+        // активируем — пользователь отвечает, не открывая окно)
+        if response.actionIdentifier == Self.replyActionID,
+           let selection = Self.decodeSelection(info["selection"] as? String),
+           let text = (response as? UNTextInputNotificationResponse)?.userText
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+           !text.isEmpty {
+            DispatchQueue.main.async {
+                Notifier.shared.onQuickReply?(selection, text)
+            }
+            completionHandler()
+            return
+        }
         // Сообщение или трассировка: selection зашифрован в userInfo —
         // decodeSelection вернёт nil для уведомлений без выбора
         if let selection = Self.decodeSelection(info["selection"] as? String) {
