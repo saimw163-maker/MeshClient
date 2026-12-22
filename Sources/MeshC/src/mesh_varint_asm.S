@@ -10,7 +10,14 @@
  * Переносимость (Android/Linux): на Mach-O (Apple) C-компилятор добавляет
  * префикс "_" к символам, на ELF (Android NDK, Linux) — нет. Файл .S
  * проходит через препроцессор clang, поэтому префикс условный.
+ *
+ * Архитектурный guard (P-S3): SPM компилирует .S-файлы на всех архитектурах
+ * (в отличие от CMakeLists.txt, где сборка .S условна). На не-ARM64
+ * (x86_64 macOS/Linux) содержимое файла исключается препроцессором —
+ * пустой объект; символы meshc_varint_encode/decode предоставляет C-фолбэк
+ * в mesh_proto.c (под тем же условием).
  */
+#if defined(__aarch64__) || defined(__arm64__)
 #if defined(__APPLE__)
 #  define MESHC_SYM(name) _##name
 #else
@@ -88,3 +95,4 @@ MESHC_SYM(meshc_varint_decode):
 .Ldec_fail:
         mov     w0, wzr             // 0 = ошибка
         ret
+#endif /* __aarch64__ || __arm64__ */

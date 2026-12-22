@@ -39,6 +39,8 @@ jobs:
         run: swift build -c release
       - name: MeshCTests (golden vectors + fuzz asm-vs-ref + кросс-валидация)
         run: swift run MeshCTests
+      - name: "Кросс-сборка MeshC на x86_64 (регресс P-S3)"
+        run: swift build --target MeshC --triple x86_64-apple-macosx14.0
       - name: Сборка .app-бандла (make_app.sh)
         run: ./Scripts/make_app.sh
       - name: Упаковка .app в zip

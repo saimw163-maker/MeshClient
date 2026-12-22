@@ -3,6 +3,8 @@
  *
  * Варинт-кодировщик реализован на ARM64 ассемблере (mesh_varint_asm.s);
  * C-референс (meshc_varint_*_ref) используется для кросс-проверки в тестах.
+ * На не-ARM64 (x86_64) asm-файл исключается препроцессором (архитектурный
+ * guard), а meshc_varint_encode/decode предоставляет C-фолбэк (mesh_proto.c).
  */
 #ifndef MESHC_PROTO_H
 #define MESHC_PROTO_H
