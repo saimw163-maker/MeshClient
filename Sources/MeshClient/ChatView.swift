@@ -22,6 +22,8 @@ struct ChatView: View {
     @State private var showNodeInfo = true
     @State private var replyTarget: ChatMessage?
     @State private var showEmojiPicker = false
+    /// Меню быстрых заготовок сообщений рации («быстрый ответ» в строке ввода)
+    @State private var showCannedPicker = false
     /// Сообщение, ожидающее выбора эмодзи своей реакции (пункт «Своя
     /// реакция…» в меню «Реакция»); пока задан, пикер работает в режиме
     /// реакции — выбранный эмодзи уходит tapback-пакетом
@@ -36,6 +38,9 @@ struct ChatView: View {
     @State private var showDeleteConfirm = false
     /// Очистка всей истории чата (локально; подтверждение alert)
     @State private var showClearConfirm = false
+    /// Ошибка экспорта истории (alert; текст — в exportErrorMessage)
+    @State private var showExportError = false
+    @State private var exportErrorMessage = ""
     /// Подтверждение отправки геопозиции (📍 в строке ввода)
     @State private var showSendPositionConfirm = false
     /// Прокрутка чата у нижнего края — скрывает/показывает кнопку «в конец»
@@ -244,6 +249,11 @@ struct ChatView: View {
         } message: {
             Text("Вся история этого чата на этом устройстве будет удалена. На других устройствах сообщения останутся.")
         }
+        .alert("Ошибка экспорта", isPresented: $showExportError) {
+            Button("ОК", role: .cancel) {}
+        } message: {
+            Text(exportErrorMessage)
+        }
         .alert("Отправить геопозицию?", isPresented: $showSendPositionConfirm) {
             Button("Отмена", role: .cancel) {}
             Button("Отправить") {
@@ -267,6 +277,14 @@ struct ChatView: View {
                 Label("Поиск в чате", systemImage: "magnifyingglass")
             }
             .help("Поиск по сообщениям этого чата")
+            // Экспорт истории чата (JSON/CSV/HTML; фича 0.10.0)
+            ChatExportUI.ExportMenu(session: session, target: .node(nodeNum),
+                              chatTitle: node?.displayName ?? String(format: "!%08x", nodeNum),
+                              onError: {
+                                  exportErrorMessage = $0
+                                  showExportError = true
+                              })
+            .disabled(messages.isEmpty)
             Button {
                 showClearConfirm = true
             } label: {
@@ -292,6 +310,26 @@ struct ChatView: View {
             .buttonStyle(.borderless)
             .help("Отправить геопозицию сообщением (POSITION_APP)")
             .disabled(session.state != .connected)
+            // Быстрый ответ: заготовки сообщений рации (CannedMessageModule).
+            // Тап по заготовке отправляет её текст как обычное сообщение чата
+            Button {
+                showCannedPicker.toggle()
+                if session.cannedMessages.isEmpty {
+                    // Заготовки ещё не загружены — грузим по требованию
+                    session.refreshCannedMessages()
+                }
+            } label: {
+                Image(systemName: "bolt.fill")
+            }
+            .buttonStyle(.borderless)
+            .help("Быстрый ответ (заготовки рации)")
+            .disabled(session.state != .connected)
+            .popover(isPresented: $showCannedPicker, arrowEdge: .top) {
+                CannedMessagesPicker { msg in
+                    session.sendText(to: nodeNum, text: msg)
+                    showCannedPicker = false
+                }
+            }
             Button {
                 showEmojiPicker.toggle()
             } label: {

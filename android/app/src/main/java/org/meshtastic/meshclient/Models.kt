@@ -259,6 +259,113 @@ data class RadioLoraInfo(
     val transparentMode: Boolean = false,
 )
 
+/** Вид редактируемого конфига модуля (admin.proto ModuleConfigType /
+    ConfigType). PositionConfig живёт в config.proto (Config{position}),
+    остальные — в module_config.proto (ModuleConfig{oneof}).
+    Порт ModuleConfigKind Swift. */
+enum class ModuleConfigKind {
+    TELEMETRY,
+    NEIGHBOR_INFO,
+    STORE_FORWARD,
+    EXTERNAL_NOTIFICATION,
+    POSITION,
+    ;
+
+    /** Русское имя для статусов/Diagnostics (паритет с macOS) */
+    val label: String
+        get() = when (this) {
+            TELEMETRY -> "Телеметрия"
+            NEIGHBOR_INFO -> "Соседи (Neighbor Info)"
+            STORE_FORWARD -> "Хранение и пересылка"
+            EXTERNAL_NOTIFICATION -> "Внешнее уведомление"
+            POSITION -> "Позиционные биены"
+        }
+}
+
+/** Конфигурация модуля телеметрии (TelemetryConfig, module_config.proto).
+    Кэш сессии: загружается get_module_config-запросом; редактирование —
+    copy-modify-send (прошивка заменяет секцию целиком). Поля, отсутствующие
+    в ответе рации, — proto3-default (0/false). Порт ModuleTelemetryConfig. */
+data class ModuleTelemetryConfig(
+    val deviceUpdateInterval: UInt = 0u,        /* 1, c; 0 = не рассылать */
+    val environmentUpdateInterval: UInt = 0u,   /* 2, c */
+    val environmentMeasurementEnabled: Boolean = false, /* 3 */
+    val environmentScreenEnabled: Boolean = false,      /* 4 */
+    val environmentDisplayFahrenheit: Boolean = false, /* 5 */
+    val airQualityEnabled: Boolean = false,     /* 6 */
+    val airQualityInterval: UInt = 0u,          /* 7, c */
+    val powerMeasurementEnabled: Boolean = false,       /* 8 */
+    val powerUpdateInterval: UInt = 0u,         /* 9, c */
+    val powerScreenEnabled: Boolean = false,    /* 10 */
+    val healthMeasurementEnabled: Boolean = false,      /* 11 */
+    val healthUpdateInterval: UInt = 0u,        /* 12, c */
+    val healthScreenEnabled: Boolean = false,   /* 13 */
+    val deviceTelemetryEnabled: Boolean = false, /* 14 (прошивка ≥ 2.7.13) */
+    val airQualityScreenEnabled: Boolean = false, /* 15 (прошивка ≥ 2.7.18) */
+)
+
+/** Конфигурация модуля «соседи» (NeighborInfoConfig, module_config.proto).
+    Прошивка клампит updateInterval: < 14400 c (4 ч) → default 21600 c (6 ч).
+    Порт ModuleNeighborInfoConfig. */
+data class ModuleNeighborInfoConfig(
+    val enabled: Boolean = false,       /* 1 */
+    val updateInterval: UInt = 0u,     /* 2, c; минимум 14400 */
+    val transmitOverLora: Boolean = false, /* 3 */
+)
+
+/** Конфигурация store-and-forward (StoreForwardConfig, module_config.proto).
+    Порт ModuleStoreForwardConfig. */
+data class ModuleStoreForwardConfig(
+    val enabled: Boolean = false,          /* 1 */
+    val heartbeat: Boolean = false,        /* 2 */
+    val records: UInt = 0u,                /* 3; 0 = 3/4 свободной PSRAM */
+    val historyReturnMax: UInt = 0u,       /* 4; 0 = 25 */
+    val historyReturnWindow: UInt = 0u,    /* 5, минут; 0 = 240 */
+    val isServer: Boolean = false,         /* 6 */
+)
+
+/** Конфигурация внешнего уведомления (ExternalNotificationConfig,
+    module_config.proto): buzzer/вибро/звонок через GPIO или PWM.
+    Порт ModuleExternalNotificationConfig. */
+data class ModuleExternalNotificationConfig(
+    val enabled: Boolean = false,              /* 1 */
+    val outputMs: UInt = 0u,                   /* 2, мс; default 1000 */
+    val output: UInt = 0u,                     /* 3, GPIO */
+    val active: Boolean = false,               /* 4 */
+    val alertMessage: Boolean = false,         /* 5 */
+    val alertBell: Boolean = false,            /* 6 */
+    val usePwm: Boolean = false,               /* 7 */
+    val outputVibra: UInt = 0u,                /* 8, GPIO */
+    val outputBuzzer: UInt = 0u,               /* 9, GPIO */
+    val alertMessageVibra: Boolean = false,    /* 10 */
+    val alertMessageBuzzer: Boolean = false,   /* 11 */
+    val alertBellVibra: Boolean = false,       /* 12 */
+    val alertBellBuzzer: Boolean = false,      /* 13 */
+    val nagTimeout: UInt = 0u,                 /* 14, c; 0 = без повтора */
+    val useI2SAsBuzzer: Boolean = false,       /* 15 */
+)
+
+/** Позиционные настройки рации (PositionConfig, config.proto — секция
+    Config{position}, НЕ ModuleConfig). Кэш сессии: приходит из config-дампа
+    и из ответа get_config{position}; редактирование — copy-modify-send
+    (прошивка заменяет секцию целиком и перезагружается).
+    Порт RadioPositionConfig. */
+data class RadioPositionConfig(
+    val positionBroadcastSecs: UInt = 0u,           /* 1, c */
+    val positionBroadcastSmartEnabled: Boolean = false, /* 2 */
+    val fixedPosition: Boolean = false,             /* 3 */
+    val gpsEnabled: Boolean = false,                /* 4 */
+    val gpsUpdateInterval: UInt = 0u,               /* 5, c */
+    val gpsAttemptTime: UInt = 0u,                  /* 6, c */
+    val positionFlags: UInt = 0u,                   /* 7, битовая маска */
+    val rxGpio: UInt = 0u,                          /* 8 */
+    val txGpio: UInt = 0u,                          /* 9 */
+    val broadcastSmartMinimumDistance: UInt = 0u,   /* 10, м */
+    val broadcastSmartMinimumIntervalSecs: UInt = 0u, /* 11, c */
+    val gpsEnGpio: UInt = 0u,                       /* 12 */
+    val gpsMode: UInt = 0u,                         /* 13: 0=disabled, 1=enabled */
+)
+
 /** Информация об устройстве (порт DeviceInfo — сокращённо для этапа 4) */
 data class DeviceInfo(
     var name: String = "Meshtastic",

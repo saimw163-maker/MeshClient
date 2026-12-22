@@ -1,6 +1,11 @@
 package org.meshtastic.meshclient.ui
 
+import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -32,7 +37,9 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.draw.clip
 import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -71,7 +78,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.meshtastic.meshclient.ChatExport
 import org.meshtastic.meshclient.ChatMessage
+import org.meshtastic.meshclient.Diagnostics
 import org.meshtastic.meshclient.GeoMath
 import org.meshtastic.meshclient.MeshtasticService
 import org.meshtastic.meshclient.MessageStatus
@@ -126,7 +135,7 @@ fun PersonalChatScreen(
     }
     val node = session.node(nodeNum)
     ChatScreenScaffold(
-        title = node?.displayName ?: nodeNum.toString(),
+        title = node?.displayName ?: String.format("!%08x", nodeNum.toLong()),
         messages = session.conversation(nodeNum),
         groupMode = false,
         senderNameFor = { null },
@@ -141,6 +150,7 @@ fun PersonalChatScreen(
         },
         onDeleteMessage = { session.deleteMessage(it, nodeNum) },
         onClearHistory = { session.clearConversation(nodeNum) },
+        buildExportSnapshot = { msgs -> nodeExportSnapshot(session, nodeNum, msgs) },
         // Панель информации о ноде (порт macOS ChatView NodeInfoPanel)
         nodeInfo = node,
         nodeInfoManualLocked = node != null && node.num == session.myNodeNum &&
@@ -201,6 +211,7 @@ fun GroupChatScreen(
         },
         onDeleteMessage = { session.deleteMessage(it, channelIndex) },
         onClearHistory = { session.clearConversation(channelIndex) },
+        buildExportSnapshot = { msgs -> channelExportSnapshot(session, channelIndex, msgs) },
         isChannelMuted = session.isChannelMuted(channelIndex),
         onToggleChannelMute = { session.toggleChannelMuted(channelIndex) },
         onBack = onBack,
@@ -246,6 +257,9 @@ private fun ChatScreenScaffold(
     onDeleteMessage: (ChatMessage) -> Unit,
     /** Очистить историю чата/канала (локально, после подтверждения) */
     onClearHistory: () -> Unit,
+    /** «Экспорт истории…»: построение снапшота чата (вызывающий знает цель —
+        номер узла или индекс канала); null — кнопка экспорта не показывается */
+    buildExportSnapshot: ((List<ChatMessage>) -> ChatExport.Snapshot)? = null,
     nodeInfo: MeshNode? = null,
     nodeInfoManualLocked: Boolean = false,
     onShowOnMap: (() -> Unit)? = null,
@@ -275,6 +289,13 @@ private fun ChatScreenScaffold(
     var showClearConfirm by remember { mutableStateOf(false) }
     // Подтверждение отправки геопозиции (📍 в строке ввода)
     var showSendPositionConfirm by remember { mutableStateOf(false) }
+    // Быстрый ответ: список заготовок сообщений рации (⚡ в строке ввода;
+    // порт CannedMessagesPicker macOS)
+    var showCanned by remember { mutableStateOf(false) }
+    // Экспорт истории (JSON/CSV/HTML; порт ChatExportUI ExportMenu macOS):
+    // диалог выбора формата → SAF-ланчер → запись байтов в выбранный файл
+    var showExportMenu by remember { mutableStateOf(false) }
+    var pendingExport by remember { mutableStateOf<ChatExport.Snapshot?>(null) }
     // Вкладки личного чата: 0 = «Информация» (панель о ноде + кнопки),
     // 1 = «Чат» (лента + ввод). Групповой канал (nodeInfo == null) — без
     // вкладок, привычный единый экран
@@ -283,6 +304,27 @@ private fun ChatScreenScaffold(
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+
+    // SAF-ланчеры экспорта: по одному на формат (CreateDocument фиксирует
+    // MIME при создании ланчера)
+    val exportJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        pendingExport?.let { snapshot ->
+            scope.launch { writeExportBytes(context, uri, snapshot, ChatExport.Format.JSON, title) }
+        }
+    }
+    val exportCsvLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        pendingExport?.let { snapshot ->
+            scope.launch { writeExportBytes(context, uri, snapshot, ChatExport.Format.CSV, title) }
+        }
+    }
+    val exportHtmlLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/html")) { uri ->
+        pendingExport?.let { snapshot ->
+            scope.launch { writeExportBytes(context, uri, snapshot, ChatExport.Format.HTML, title) }
+        }
+    }
 
     // Сообщения с учётом поиска (пустой запрос — полная история)
     val displayedMessages = if (searchQuery.isBlank()) messages else {
@@ -308,6 +350,14 @@ private fun ChatScreenScaffold(
                     }
                 },
                 actions = {
+                    // Экспорт истории (JSON/CSV/HTML; фича 0.10.0; порт
+                    // ChatView macOS «Экспорт истории…»)
+                    if (buildExportSnapshot != null) {
+                        IconButton(onClick = { showExportMenu = true },
+                                   enabled = messages.isNotEmpty()) {
+                            Text("📤", fontSize = 16.sp)
+                        }
+                    }
                     // Очистка истории (локально; подтверждение диалогом)
                     IconButton(onClick = { showClearConfirm = true },
                                enabled = messages.isNotEmpty()) {
@@ -622,6 +672,43 @@ private fun ChatScreenScaffold(
                 )
             }
 
+            // Выбор формата экспорта истории (порт ChatExportUI ExportMenu macOS):
+            // снапшот строится в момент выбора формата (актуальная история)
+            if (showExportMenu && buildExportSnapshot != null) {
+                val buildExport = buildExportSnapshot!!
+                AlertDialog(
+                    onDismissRequest = { showExportMenu = false },
+                    title = { Text("Экспорт истории") },
+                    text = {
+                        Column {
+                            Text("Чат «$title» — выберите формат выгрузки:", fontSize = 13.sp)
+                            Spacer(Modifier.height(8.dp))
+                            TextButton(onClick = {
+                                showExportMenu = false
+                                pendingExport = buildExport(messages)
+                                exportJsonLauncher.launch(
+                                    ChatExport.suggestedFilename(title, ChatExport.Format.JSON))
+                            }) { Text("JSON") }
+                            TextButton(onClick = {
+                                showExportMenu = false
+                                pendingExport = buildExport(messages)
+                                exportCsvLauncher.launch(
+                                    ChatExport.suggestedFilename(title, ChatExport.Format.CSV))
+                            }) { Text("CSV") }
+                            TextButton(onClick = {
+                                showExportMenu = false
+                                pendingExport = buildExport(messages)
+                                exportHtmlLauncher.launch(
+                                    ChatExport.suggestedFilename(title, ChatExport.Format.HTML))
+                            }) { Text("HTML") }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showExportMenu = false }) { Text("Отмена") }
+                    },
+                )
+            }
+
             // Подтверждение отправки геопозиции (приватность: явное согласие)
             if (showSendPositionConfirm) {
                 val pos = session.effectivePosition()
@@ -660,6 +747,41 @@ private fun ChatScreenScaffold(
                 )
             }
 
+            // Быстрый ответ: заготовки сообщений рации (порт CannedMessagesPicker
+            // macOS): тап отправляет текст как обычное сообщение чата
+            if (showCanned) {
+                val canned = session.cannedMessages
+                AlertDialog(
+                    onDismissRequest = { showCanned = false },
+                    title = { Text("Быстрые сообщения") },
+                    text = {
+                        when {
+                            session.cannedMessagesBusy -> Text("Загрузка с рации…")
+                            canned.isEmpty() -> Text(
+                                "Заготовки не заданы — добавьте их в настройках " +
+                                    "(секция «Быстрые сообщения»)"
+                            )
+                            else -> Column {
+                                canned.forEach { msg ->
+                                    TextButton(
+                                        onClick = {
+                                            onSend(msg, null)
+                                            showCanned = false
+                                        },
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        Text(msg, modifier = Modifier.fillMaxWidth())
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { showCanned = false }) { Text("Закрыть") }
+                    },
+                )
+            }
+
             // Поле ввода — только на вкладке «Чат» (или в групповом канале,
             // где вкладок нет): на вкладке «Информация» ввод не нужен
             if (!showTabs || selectedTab == 1) {
@@ -678,6 +800,17 @@ private fun ChatScreenScaffold(
                     }
                 }) {
                     Text("📍", fontSize = 18.sp)
+                }
+                // Быстрый ответ: заготовки сообщений рации (CannedMessageModule).
+                // Тап по заготовке отправляет её текст как обычное сообщение чата;
+                // если заготовки не загружены — грузим по требованию (get-запрос)
+                IconButton(onClick = {
+                    showCanned = true
+                    if (session.cannedMessages.isEmpty()) {
+                        session.refreshCannedMessages()
+                    }
+                }) {
+                    Text("⚡", fontSize = 18.sp)
                 }
                 IconButton(onClick = { showEmoji = true }) {
                     Text("☺", fontSize = 22.sp)
@@ -1445,5 +1578,73 @@ private fun ForwardDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Отмена") }
         },
+    )
+}
+
+// ---- Экспорт истории (фича 0.10.0; порт ChatExportUI.swift macOS) ----
+
+/** Версия приложения для шапки экспорта (versionName пакета; паритет
+    с CFBundleShortVersionString в macOS) */
+internal fun appVersionName(context: Context): String = try {
+    @Suppress("DEPRECATION")
+    context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "0.0.0"
+} catch (e: Exception) {
+    "0.0.0"
+}
+
+/** Имена нод для экспорта: известные ноды по номерам (неизвестные опустятся
+    на !hex-фолбэк ChatExport.nodeName) */
+internal fun exportNodeNames(session: MeshSession, nums: Collection<UInt>): Map<UInt, String> =
+    nums.mapNotNull { num -> session.node(num)?.let { node -> num to node.displayName } }.toMap()
+
+/** Запись байтов экспорта в выбранный файл (SAF) + подтверждение/ошибка
+    через Toast и Diagnostics (паттерны остального UI) */
+internal suspend fun writeExportBytes(context: Context, uri: Uri?, snapshot: ChatExport.Snapshot,
+                                      format: ChatExport.Format, chatTitle: String) {
+    if (uri == null) return // пользователь отменил выбор файла
+    val fileName = ChatExport.suggestedFilename(chatTitle, format)
+    try {
+        // Построение данных и запись — на IO (ревью P1.7: на main thread
+        // большая история рисковала ANR); Toast — на main (вызов из
+        // колбэка ланчера через scope.launch)
+        val bytes = withContext(Dispatchers.IO) {
+            val b = ChatExport.bytes(snapshot, format, appVersionName(context), Date())
+            context.contentResolver.openOutputStream(uri)?.use { it.write(b) }
+            b
+        }
+        Diagnostics.log("Экспорт истории: $fileName (${bytes.size} байт)")
+        Toast.makeText(context, "История экспортирована: $fileName", Toast.LENGTH_SHORT).show()
+    } catch (e: Exception) {
+        Diagnostics.log("Ошибка экспорта истории: $fileName — ${e.message}")
+        Toast.makeText(context, "Ошибка экспорта: ${e.message ?: "неизвестная"}",
+                       Toast.LENGTH_LONG).show()
+    }
+}
+
+/** Снапшот одного личного чата для экспорта (узел + его сообщения + имена) */
+internal fun nodeExportSnapshot(session: MeshSession, nodeNum: UInt,
+                                messages: List<ChatMessage>): ChatExport.Snapshot {
+    val senders = buildSet {
+        add(nodeNum)
+        messages.forEach { add(it.fromNode) }
+    }
+    return ChatExport.Snapshot(
+        direct = mapOf(nodeNum to messages),
+        nodeNames = exportNodeNames(session, senders),
+        myNodeNum = session.myNodeNum,
+    )
+}
+
+/** Снапшот одного группового чата (канал) для экспорта */
+internal fun channelExportSnapshot(session: MeshSession, channelIndex: Int,
+                                   messages: List<ChatMessage>): ChatExport.Snapshot {
+    val senders = messages.map { it.fromNode }.toSet()
+    return ChatExport.Snapshot(
+        channels = mapOf(channelIndex to messages),
+        nodeNames = exportNodeNames(session, senders),
+        channelNames = session.channelsSnapshot()
+            .filter { it.index == channelIndex }
+            .associate { it.index to it.name.ifEmpty { "Канал ${it.index}" } },
+        myNodeNum = session.myNodeNum,
     )
 }

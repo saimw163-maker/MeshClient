@@ -18,7 +18,14 @@
  *   Config:       bluetooth=7 ; BluetoothConfig: mode=2
  *   DeviceMetadata: firmware_version=1
  *   Routing:      error_reason=3
- *   AdminMessage: set_channel=33
+ *   AdminMessage: set_channel=33; get_canned_message_module_messages_request=10,
+ *                 get_canned_message_module_messages_response=11,
+ *                 set_canned_message_module_messages=36;
+ *                 get_config_request=5, get_config_response=6,
+ *                 get_module_config_request=7, get_module_config_response=8,
+ *                 set_module_config=35
+ *   ModuleConfig: oneof — external_notification=3, store_forward=4,
+ *                 telemetry=6, neighbor_info=10 (module_config.proto)
  */
 #include "mesh_codec.h"
 #include <string.h>
@@ -504,6 +511,266 @@ size_t meshc_enc_admin_toggle_muted_node(uint8_t *buf, size_t cap,
     return enc_admin_node_op(buf, cap, 49, packet_id, my_node_num, node_num);
 }
 
+/* ---- Быстрые сообщения (CannedMessageModule) ----
+   Запрос/установка — через enc_admin_packet (Data{ADMIN_APP,
+   want_response} + MeshPacket{to=my_node_num, id, want_ack=false}):
+   ACK/NAK рация отвечает по request_id, как все admin-операции. */
+size_t meshc_enc_admin_get_canned_messages(uint8_t *buf, size_t cap,
+                                           uint32_t packet_id, uint32_t my_node_num) {
+    /* AdminMessage { get_canned_message_module_messages_request=10: bool }.
+       true — не значение по умолчанию proto3, поле кодируется (образец —
+       enabled у BluetoothConfig) */
+    uint8_t admin_buf[16];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_tag(&a, 10, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&a, 1);
+    if (a.overflow) return 0;
+    return enc_admin_packet(buf, cap, my_node_num, packet_id, admin_buf, a.len);
+}
+
+size_t meshc_enc_admin_set_canned_messages(uint8_t *buf, size_t cap,
+                                           uint32_t packet_id, uint32_t my_node_num,
+                                           const uint8_t *messages, size_t messages_len) {
+    /* AdminMessage { set_canned_message_module_messages=36: string }.
+       Строка кодируется ВСЕГДА, включая пустую (len=0): протокольно-корректно
+       передавать «пустой список» явным полем (AdminMessage — oneof: вариант
+       фиксируется по факту тега). ВНИМАНИЕ (ревью P1.1): прошивка v2.8.x
+       handleSetCannedMessageModuleMessages делает if (*from_msg) — пустая
+       строка есть no-op (список НЕ очищается, но ACK возвращается), поэтому
+       UI не обещает «очистку». Кроме того, сессия ограничивает строку
+       200 БАЙТАМИ (прошивка char[201], strncpy без NUL при переполнении). */
+    uint8_t admin_buf[MESHC_MAX_CANNED_LEN + 16];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_message(&a, 36, messages, messages_len);
+    if (a.overflow) return 0;
+    return enc_admin_packet(buf, cap, my_node_num, packet_id, admin_buf, a.len);
+}
+
+/* ---- Конфигурации модулей (ModuleConfig, admin.proto) ----
+    Хелперы полной секции: proto3 default omission — нулевые/ложные значения
+    на проводе опускаются (прошивка nanopb декодирует отсутствующие как 0 и
+    заменяет секцию целиком, handleSetModuleConfig/handleSetConfig). */
+static void mc_put_u32(MeshcWriter *w, uint32_t field, uint32_t value) {
+    if (value != 0) {
+        meshc_writer_put_tag(w, field, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(w, value);
+    }
+}
+
+static void mc_put_bool(MeshcWriter *w, uint32_t field, bool value) {
+    mc_put_u32(w, field, value ? 1u : 0u);
+}
+
+size_t meshc_enc_admin_get_module_config(uint8_t *buf, size_t cap,
+                                         uint32_t packet_id, uint32_t my_node_num,
+                                         uint32_t module_type) {
+    /* AdminMessage { get_module_config_request = 7: ModuleConfigType }.
+        Ответ рации — ПОЛНАЯ секция модуля в AdminMessage{8: ModuleConfig}
+        (handleGetModuleConfig); want_response уже в enc_admin_packet. */
+    uint8_t admin_buf[16];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_tag(&a, 7, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&a, module_type);
+    if (a.overflow) return 0;
+    return enc_admin_packet(buf, cap, my_node_num, packet_id, admin_buf, a.len);
+}
+
+size_t meshc_enc_admin_get_position_config(uint8_t *buf, size_t cap,
+                                           uint32_t packet_id, uint32_t my_node_num) {
+    /* AdminMessage { get_config_request = 5: ConfigType POSITION_CONFIG = 1 }.
+        PositionConfig живёт в config.proto (Config{position = 2}), не в
+        ModuleConfig; ответ — AdminMessage{6: Config{position}}. */
+    uint8_t admin_buf[16];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_tag(&a, 5, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&a, MESHC_CFG_POSITION);
+    if (a.overflow) return 0;
+    return enc_admin_packet(buf, cap, my_node_num, packet_id, admin_buf, a.len);
+}
+
+size_t meshc_enc_admin_set_telemetry(uint8_t *buf, size_t cap,
+                                     const MeshcAdminTelemetry *t) {
+    /* TelemetryConfig — полная секция; поля в порядке возрастания номеров */
+    uint8_t tel_buf[128];
+    MeshcWriter w;
+    meshc_writer_init(&w, tel_buf, sizeof(tel_buf));
+    mc_put_u32(&w, 1, t->device_update_interval);
+    mc_put_u32(&w, 2, t->environment_update_interval);
+    mc_put_bool(&w, 3, t->environment_measurement_enabled);
+    mc_put_bool(&w, 4, t->environment_screen_enabled);
+    mc_put_bool(&w, 5, t->environment_display_fahrenheit);
+    mc_put_bool(&w, 6, t->air_quality_enabled);
+    mc_put_u32(&w, 7, t->air_quality_interval);
+    mc_put_bool(&w, 8, t->power_measurement_enabled);
+    mc_put_u32(&w, 9, t->power_update_interval);
+    mc_put_bool(&w, 10, t->power_screen_enabled);
+    mc_put_bool(&w, 11, t->health_measurement_enabled);
+    mc_put_u32(&w, 12, t->health_update_interval);
+    mc_put_bool(&w, 13, t->health_screen_enabled);
+    mc_put_bool(&w, 14, t->device_telemetry_enabled);
+    mc_put_bool(&w, 15, t->air_quality_screen_enabled);
+    if (w.overflow) return 0;
+
+    /* ModuleConfig { telemetry = 6 } */
+    uint8_t mc_buf[192];
+    MeshcWriter mc;
+    meshc_writer_init(&mc, mc_buf, sizeof(mc_buf));
+    meshc_writer_put_message(&mc, 6, tel_buf, w.len);
+    if (mc.overflow) return 0;
+
+    /* AdminMessage { set_module_config = 35 } */
+    uint8_t admin_buf[256];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_message(&a, 35, mc_buf, mc.len);
+    if (a.overflow) return 0;
+
+    return enc_admin_packet(buf, cap, t->my_node_num, t->packet_id, admin_buf, a.len);
+}
+
+size_t meshc_enc_admin_set_neighbor_info(uint8_t *buf, size_t cap,
+                                         const MeshcAdminNeighborInfo *n) {
+    /* NeighborInfoConfig — полная секция (update_interval < 14400 прошивка
+        клампит в default 21600 — предупреждение на стороне UI) */
+    uint8_t ni_buf[32];
+    MeshcWriter w;
+    meshc_writer_init(&w, ni_buf, sizeof(ni_buf));
+    mc_put_bool(&w, 1, n->enabled);
+    mc_put_u32(&w, 2, n->update_interval);
+    mc_put_bool(&w, 3, n->transmit_over_lora);
+    if (w.overflow) return 0;
+
+    /* ModuleConfig { neighbor_info = 10 } */
+    uint8_t mc_buf[64];
+    MeshcWriter mc;
+    meshc_writer_init(&mc, mc_buf, sizeof(mc_buf));
+    meshc_writer_put_message(&mc, 10, ni_buf, w.len);
+    if (mc.overflow) return 0;
+
+    uint8_t admin_buf[128];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_message(&a, 35, mc_buf, mc.len);
+    if (a.overflow) return 0;
+
+    return enc_admin_packet(buf, cap, n->my_node_num, n->packet_id, admin_buf, a.len);
+}
+
+size_t meshc_enc_admin_set_store_forward(uint8_t *buf, size_t cap,
+                                         const MeshcAdminStoreForward *s) {
+    /* StoreForwardConfig — полная секция */
+    uint8_t sf_buf[64];
+    MeshcWriter w;
+    meshc_writer_init(&w, sf_buf, sizeof(sf_buf));
+    mc_put_bool(&w, 1, s->enabled);
+    mc_put_bool(&w, 2, s->heartbeat);
+    mc_put_u32(&w, 3, s->records);
+    mc_put_u32(&w, 4, s->history_return_max);
+    mc_put_u32(&w, 5, s->history_return_window);
+    mc_put_bool(&w, 6, s->is_server);
+    if (w.overflow) return 0;
+
+    /* ModuleConfig { store_forward = 4 } */
+    uint8_t mc_buf[96];
+    MeshcWriter mc;
+    meshc_writer_init(&mc, mc_buf, sizeof(mc_buf));
+    meshc_writer_put_message(&mc, 4, sf_buf, w.len);
+    if (mc.overflow) return 0;
+
+    uint8_t admin_buf[128];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_message(&a, 35, mc_buf, mc.len);
+    if (a.overflow) return 0;
+
+    return enc_admin_packet(buf, cap, s->my_node_num, s->packet_id, admin_buf, a.len);
+}
+
+size_t meshc_enc_admin_set_external_notification(uint8_t *buf, size_t cap,
+                                                 const MeshcAdminExternalNotification *e) {
+    /* ExternalNotificationConfig — полная секция; поля в порядке
+        возрастания номеров (output_vibra=8/output_buzzer=9 идут после
+        alert_bell=6/use_pwm=7 в proto — порядок кодирования не важен,
+        но держим возрастающий для читаемости goldens) */
+    uint8_t en_buf[96];
+    MeshcWriter w;
+    meshc_writer_init(&w, en_buf, sizeof(en_buf));
+    mc_put_bool(&w, 1, e->enabled);
+    mc_put_u32(&w, 2, e->output_ms);
+    mc_put_u32(&w, 3, e->output);
+    mc_put_bool(&w, 4, e->active);
+    mc_put_bool(&w, 5, e->alert_message);
+    mc_put_bool(&w, 6, e->alert_bell);
+    mc_put_bool(&w, 7, e->use_pwm);
+    mc_put_u32(&w, 8, e->output_vibra);
+    mc_put_u32(&w, 9, e->output_buzzer);
+    mc_put_bool(&w, 10, e->alert_message_vibra);
+    mc_put_bool(&w, 11, e->alert_message_buzzer);
+    mc_put_bool(&w, 12, e->alert_bell_vibra);
+    mc_put_bool(&w, 13, e->alert_bell_buzzer);
+    mc_put_u32(&w, 14, e->nag_timeout);
+    mc_put_bool(&w, 15, e->use_i2s_as_buzzer);
+    if (w.overflow) return 0;
+
+    /* ModuleConfig { external_notification = 3 } */
+    uint8_t mc_buf[128];
+    MeshcWriter mc;
+    meshc_writer_init(&mc, mc_buf, sizeof(mc_buf));
+    meshc_writer_put_message(&mc, 3, en_buf, w.len);
+    if (mc.overflow) return 0;
+
+    uint8_t admin_buf[192];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_message(&a, 35, mc_buf, mc.len);
+    if (a.overflow) return 0;
+
+    return enc_admin_packet(buf, cap, e->my_node_num, e->packet_id, admin_buf, a.len);
+}
+
+size_t meshc_enc_admin_set_position_config(uint8_t *buf, size_t cap,
+                                           const MeshcAdminPositionConfig *p) {
+    /* PositionConfig (config.proto) — полная секция; прошивка заменяет
+        config.position целиком и перезагружает рацию (requiresReboot) */
+    uint8_t pos_buf[128];
+    MeshcWriter w;
+    meshc_writer_init(&w, pos_buf, sizeof(pos_buf));
+    mc_put_u32(&w, 1, p->position_broadcast_secs);
+    mc_put_bool(&w, 2, p->position_broadcast_smart_enabled);
+    mc_put_bool(&w, 3, p->fixed_position);
+    mc_put_bool(&w, 4, p->gps_enabled);
+    mc_put_u32(&w, 5, p->gps_update_interval);
+    mc_put_u32(&w, 6, p->gps_attempt_time);
+    mc_put_u32(&w, 7, p->position_flags);
+    mc_put_u32(&w, 8, p->rx_gpio);
+    mc_put_u32(&w, 9, p->tx_gpio);
+    mc_put_u32(&w, 10, p->broadcast_smart_minimum_distance);
+    mc_put_u32(&w, 11, p->broadcast_smart_minimum_interval_secs);
+    mc_put_u32(&w, 12, p->gps_en_gpio);
+    mc_put_u32(&w, 13, p->gps_mode);
+    if (w.overflow) return 0;
+
+    /* Config { position = 2 } */
+    uint8_t cfg_buf[192];
+    MeshcWriter c;
+    meshc_writer_init(&c, cfg_buf, sizeof(cfg_buf));
+    meshc_writer_put_message(&c, 2, pos_buf, w.len);
+    if (c.overflow) return 0;
+
+    /* AdminMessage { set_config = 34 } */
+    uint8_t admin_buf[256];
+    MeshcWriter a;
+    meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
+    meshc_writer_put_message(&a, 34, cfg_buf, c.len);
+    if (a.overflow) return 0;
+
+    return enc_admin_packet(buf, cap, p->my_node_num, p->packet_id, admin_buf, a.len);
+}
+
 /* ============================ Decode ============================ */
 
 static void copy_str(char *dst, size_t dst_cap, const uint8_t *src, size_t src_len) {
@@ -790,6 +1057,266 @@ static void parse_route_discovery(const uint8_t *payload, size_t len,
     }
 }
 
+/* ---- Секции конфигураций модулей (module_config.proto) ----
+    Все поля секций, редактируемых клиентом, — varint (bool = 0/1);
+    неизвестные поля пропускаются (соглашение декодера). */
+
+/* TelemetryConfig { device_update_interval=1 … air_quality_screen_enabled=15 } */
+static void parse_telemetry_config_body(const uint8_t *msg, size_t len,
+                                        MeshcFromRadioEvent *evt) {
+    MeshcReader r;
+    meshc_reader_init(&r, msg, len);
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return;
+        if (wire == MESHC_WIRE_VARINT) {
+            uint64_t v = meshc_reader_read_varint(&r);
+            switch (field) {
+            case 1:  evt->mc_tel_device_update_interval = (uint32_t)v; break;
+            case 2:  evt->mc_tel_environment_update_interval = (uint32_t)v; break;
+            case 3:  evt->mc_tel_environment_measurement_enabled = v != 0; break;
+            case 4:  evt->mc_tel_environment_screen_enabled = v != 0; break;
+            case 5:  evt->mc_tel_environment_display_fahrenheit = v != 0; break;
+            case 6:  evt->mc_tel_air_quality_enabled = v != 0; break;
+            case 7:  evt->mc_tel_air_quality_interval = (uint32_t)v; break;
+            case 8:  evt->mc_tel_power_measurement_enabled = v != 0; break;
+            case 9:  evt->mc_tel_power_update_interval = (uint32_t)v; break;
+            case 10: evt->mc_tel_power_screen_enabled = v != 0; break;
+            case 11: evt->mc_tel_health_measurement_enabled = v != 0; break;
+            case 12: evt->mc_tel_health_update_interval = (uint32_t)v; break;
+            case 13: evt->mc_tel_health_screen_enabled = v != 0; break;
+            case 14: evt->mc_tel_device_telemetry_enabled = v != 0; break;
+            case 15: evt->mc_tel_air_quality_screen_enabled = v != 0; break;
+            default: break;
+            }
+        } else {
+            if (!meshc_reader_skip_field(&r, wire)) return;
+        }
+        if (r.error) return;
+    }
+}
+
+/* NeighborInfoConfig { enabled=1, update_interval=2, transmit_over_lora=3 } */
+static void parse_neighbor_info_config_body(const uint8_t *msg, size_t len,
+                                            MeshcFromRadioEvent *evt) {
+    MeshcReader r;
+    meshc_reader_init(&r, msg, len);
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return;
+        if (wire == MESHC_WIRE_VARINT) {
+            uint64_t v = meshc_reader_read_varint(&r);
+            switch (field) {
+            case 1: evt->mc_ni_enabled = v != 0; break;
+            case 2: evt->mc_ni_update_interval = (uint32_t)v; break;
+            case 3: evt->mc_ni_transmit_over_lora = v != 0; break;
+            default: break;
+            }
+        } else {
+            if (!meshc_reader_skip_field(&r, wire)) return;
+        }
+        if (r.error) return;
+    }
+}
+
+/* StoreForwardConfig { enabled=1, heartbeat=2, records=3,
+   history_return_max=4, history_return_window=5, is_server=6 } */
+static void parse_store_forward_config_body(const uint8_t *msg, size_t len,
+                                            MeshcFromRadioEvent *evt) {
+    MeshcReader r;
+    meshc_reader_init(&r, msg, len);
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return;
+        if (wire == MESHC_WIRE_VARINT) {
+            uint64_t v = meshc_reader_read_varint(&r);
+            switch (field) {
+            case 1: evt->mc_sf_enabled = v != 0; break;
+            case 2: evt->mc_sf_heartbeat = v != 0; break;
+            case 3: evt->mc_sf_records = (uint32_t)v; break;
+            case 4: evt->mc_sf_history_return_max = (uint32_t)v; break;
+            case 5: evt->mc_sf_history_return_window = (uint32_t)v; break;
+            case 6: evt->mc_sf_is_server = v != 0; break;
+            default: break;
+            }
+        } else {
+            if (!meshc_reader_skip_field(&r, wire)) return;
+        }
+        if (r.error) return;
+    }
+}
+
+/* ExternalNotificationConfig { enabled=1, output_ms=2, output=3, active=4,
+   alert_message=5, alert_bell=6, use_pwm=7, output_vibra=8, output_buzzer=9,
+   alert_message_vibra=10, alert_message_buzzer=11, alert_bell_vibra=12,
+   alert_bell_buzzer=13, nag_timeout=14, use_i2s_as_buzzer=15 } */
+static void parse_external_notification_config_body(const uint8_t *msg, size_t len,
+                                                     MeshcFromRadioEvent *evt) {
+    MeshcReader r;
+    meshc_reader_init(&r, msg, len);
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return;
+        if (wire == MESHC_WIRE_VARINT) {
+            uint64_t v = meshc_reader_read_varint(&r);
+            switch (field) {
+            case 1:  evt->mc_en_enabled = v != 0; break;
+            case 2:  evt->mc_en_output_ms = (uint32_t)v; break;
+            case 3:  evt->mc_en_output = (uint32_t)v; break;
+            case 4:  evt->mc_en_active = v != 0; break;
+            case 5:  evt->mc_en_alert_message = v != 0; break;
+            case 6:  evt->mc_en_alert_bell = v != 0; break;
+            case 7:  evt->mc_en_use_pwm = v != 0; break;
+            case 8:  evt->mc_en_output_vibra = (uint32_t)v; break;
+            case 9:  evt->mc_en_output_buzzer = (uint32_t)v; break;
+            case 10: evt->mc_en_alert_message_vibra = v != 0; break;
+            case 11: evt->mc_en_alert_message_buzzer = v != 0; break;
+            case 12: evt->mc_en_alert_bell_vibra = v != 0; break;
+            case 13: evt->mc_en_alert_bell_buzzer = v != 0; break;
+            case 14: evt->mc_en_nag_timeout = (uint32_t)v; break;
+            case 15: evt->mc_en_use_i2s_as_buzzer = v != 0; break;
+            default: break;
+            }
+        } else {
+            if (!meshc_reader_skip_field(&r, wire)) return;
+        }
+        if (r.error) return;
+    }
+}
+
+/* PositionConfig (config.proto, Config{position = 2}) — все поля varint.
+    Параллельно заполняет position_fixed (поле 3) — прежняя семантика
+    config-события (секция «Координаты»). */
+static void parse_position_config_body(const uint8_t *msg, size_t len,
+                                       MeshcFromRadioEvent *evt) {
+    MeshcReader r;
+    meshc_reader_init(&r, msg, len);
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return;
+        if (wire == MESHC_WIRE_VARINT) {
+            uint64_t v = meshc_reader_read_varint(&r);
+            switch (field) {
+            case 1:  evt->pos_cfg_broadcast_secs = (uint32_t)v; break;
+            case 2:  evt->pos_cfg_smart_enabled = v != 0; break;
+            case 3:  evt->pos_cfg_fixed_position = v != 0;
+                     evt->position_fixed = (int32_t)v; break;
+            case 4:  evt->pos_cfg_gps_enabled = v != 0; break;
+            case 5:  evt->pos_cfg_gps_update_interval = (uint32_t)v; break;
+            case 6:  evt->pos_cfg_gps_attempt_time = (uint32_t)v; break;
+            case 7:  evt->pos_cfg_position_flags = (uint32_t)v; break;
+            case 8:  evt->pos_cfg_rx_gpio = (uint32_t)v; break;
+            case 9:  evt->pos_cfg_tx_gpio = (uint32_t)v; break;
+            case 10: evt->pos_cfg_smart_min_distance = (uint32_t)v; break;
+            case 11: evt->pos_cfg_smart_min_interval_secs = (uint32_t)v; break;
+            case 12: evt->pos_cfg_gps_en_gpio = (uint32_t)v; break;
+            case 13: evt->pos_cfg_gps_mode = (uint32_t)v; break;
+            default: break;
+            }
+        } else {
+            if (!meshc_reader_skip_field(&r, wire)) return;
+        }
+        if (r.error) return;
+    }
+}
+
+/* AdminMessage{get_module_config_response = 8}: ModuleConfig{oneof
+    payload_variant}. Известные варианты: external_notification=3,
+    store_forward=4, telemetry=6, neighbor_info=10; прочие секции (mqtt,
+    serial, audio, …) молча пропускаются — соглашение декодера о
+    незнакомых полях. Один ответ — одна секция (get-запрос на модуль). */
+static void parse_module_config(const uint8_t *msg, size_t len,
+                                MeshcFromRadioEvent *evt) {
+    MeshcReader r;
+    meshc_reader_init(&r, msg, len);
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return;
+        if (wire == MESHC_WIRE_LEN &&
+            (field == 3 || field == 4 || field == 6 || field == 10)) {
+            size_t n = 0;
+            const uint8_t *p = meshc_reader_read_bytes(&r, &n);
+            if (p == NULL) return;
+            evt->mc_present = true;
+            switch (field) {
+            case 3:
+                evt->mc_module = (int32_t)MESHC_MC_EXTNOTIF_CONFIG;
+                parse_external_notification_config_body(p, n, evt);
+                break;
+            case 4:
+                evt->mc_module = (int32_t)MESHC_MC_STOREFORWARD_CONFIG;
+                parse_store_forward_config_body(p, n, evt);
+                break;
+            case 6:
+                evt->mc_module = (int32_t)MESHC_MC_TELEMETRY_CONFIG;
+                parse_telemetry_config_body(p, n, evt);
+                break;
+            default: /* 10 */
+                evt->mc_module = (int32_t)MESHC_MC_NEIGHBORINFO_CONFIG;
+                parse_neighbor_info_config_body(p, n, evt);
+                break;
+            }
+        } else {
+            if (!meshc_reader_skip_field(&r, wire)) return;
+        }
+        if (r.error) return;
+    }
+}
+
+/* AdminMessage из payload ADMIN_APP-пакета. Из known-полей декодируется
+   get_canned_message_module_messages_response=11 (строка быстрых
+   сообщений через '|'), get_module_config_response=8 (секция модуля) и
+   get_config_response=6 (только секция position — Config{position = 2});
+   остальные admin-ответы (get_channel, get_owner и пр.) молча
+   пропускаются — соглашение декодера о незнакомых полях. Переопределяет
+   предыдущее canned-значение (один ответ на запрос). */
+static void parse_admin_message(const uint8_t *payload, size_t len,
+                                MeshcFromRadioEvent *evt) {
+    MeshcReader r;
+    meshc_reader_init(&r, payload, len);
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return;
+        if (field == 11 && wire == MESHC_WIRE_LEN) { /* canned messages */
+            size_t n = 0;
+            const uint8_t *p = meshc_reader_read_bytes(&r, &n);
+            if (p == NULL) return;
+            copy_str(evt->canned_messages, sizeof(evt->canned_messages), p, n);
+            evt->has_canned_messages = true;
+        } else if (field == 8 && wire == MESHC_WIRE_LEN) {
+            /* get_module_config_response: ModuleConfig{oneof} */
+            size_t n = 0;
+            const uint8_t *p = meshc_reader_read_bytes(&r, &n);
+            if (p == NULL) return;
+            parse_module_config(p, n, evt);
+        } else if (field == 6 && wire == MESHC_WIRE_LEN) {
+            /* get_config_response: Config — известна только секция position */
+            size_t n = 0;
+            const uint8_t *p = meshc_reader_read_bytes(&r, &n);
+            if (p == NULL) return;
+            MeshcReader c;
+            meshc_reader_init(&c, p, n);
+            while (meshc_reader_has_more(&c)) {
+                uint32_t cf, cw;
+                if (!meshc_reader_read_tag(&c, &cf, &cw)) return;
+                if (cf == 2 && cw == MESHC_WIRE_LEN) { /* Config{position = 2} */
+                    size_t pn = 0;
+                    const uint8_t *pp = meshc_reader_read_bytes(&c, &pn);
+                    if (pp == NULL) return;
+                    evt->has_pos_config = true;
+                    parse_position_config_body(pp, pn, evt);
+                } else if (!meshc_reader_skip_field(&c, cw)) {
+                    return;
+                }
+                if (c.error) return;
+            }
+        } else {
+            if (!meshc_reader_skip_field(&r, wire)) return;
+        }
+        if (r.error) return;
+    }
+}
+
 /* MeshPacket.decoded (Data) */
 static bool parse_data_msg(const uint8_t *msg, size_t len,
                            MeshcFromRadioEvent *evt) {
@@ -851,6 +1378,8 @@ static bool parse_data_msg(const uint8_t *msg, size_t len,
     }
     if (evt->pkt_portnum == MESHC_PORT_ADMIN) {
         evt->is_admin_response = true;
+        /* Ответ может нести canned messages (поле 11) — разбираем payload */
+        parse_admin_message(evt->pkt_payload, evt->pkt_payload_len, evt);
     }
     if (evt->pkt_portnum == MESHC_PORT_TELEMETRY) {
         parse_telemetry_payload(evt->pkt_payload, evt->pkt_payload_len, evt);
@@ -1202,20 +1731,10 @@ static bool parse_config(const uint8_t *msg, size_t len,
                 }
                 if (l.error) return false;
             }
-        } else { /* position: fixed_position=3 */
+        } else { /* position: PositionConfig — полная секция (copy-modify-send) */
             sawPosition = true;
-            MeshcReader pos;
-            meshc_reader_init(&pos, p, n);
-            while (meshc_reader_has_more(&pos)) {
-                uint32_t pf, pw;
-                if (!meshc_reader_read_tag(&pos, &pf, &pw)) return false;
-                if (pw == MESHC_WIRE_VARINT && pf == 3) {
-                    evt->position_fixed = (int32_t)meshc_reader_read_varint(&pos);
-                } else if (!meshc_reader_skip_field(&pos, pw)) {
-                    return false;
-                }
-                if (pos.error) return false;
-            }
+            evt->has_pos_config = true;
+            parse_position_config_body(p, n, evt);
         }
         if (r.error) return false;
     }
@@ -1273,6 +1792,34 @@ bool meshc_dec_from_radio(const uint8_t *data, size_t len, MeshcFromRadioEvent *
     evt->position_fixed = -1;
     evt->lora_frequency_offset = NAN;
     evt->lora_override_frequency = NAN;
+    /* Конфигурации модулей / position — sentinel-значения «поле не передано»
+        (proto3 default omission: рация опускает нули; отсутствующее поле
+        эквивалентно 0/false при copy-modify-send) */
+    evt->mc_module = -1;
+    evt->mc_tel_device_update_interval = UINT32_MAX;
+    evt->mc_tel_environment_update_interval = UINT32_MAX;
+    evt->mc_tel_air_quality_interval = UINT32_MAX;
+    evt->mc_tel_power_update_interval = UINT32_MAX;
+    evt->mc_tel_health_update_interval = UINT32_MAX;
+    evt->mc_ni_update_interval = UINT32_MAX;
+    evt->mc_sf_records = UINT32_MAX;
+    evt->mc_sf_history_return_max = UINT32_MAX;
+    evt->mc_sf_history_return_window = UINT32_MAX;
+    evt->mc_en_output_ms = UINT32_MAX;
+    evt->mc_en_output = UINT32_MAX;
+    evt->mc_en_output_vibra = UINT32_MAX;
+    evt->mc_en_output_buzzer = UINT32_MAX;
+    evt->mc_en_nag_timeout = UINT32_MAX;
+    evt->pos_cfg_broadcast_secs = UINT32_MAX;
+    evt->pos_cfg_gps_update_interval = UINT32_MAX;
+    evt->pos_cfg_gps_attempt_time = UINT32_MAX;
+    evt->pos_cfg_position_flags = UINT32_MAX;
+    evt->pos_cfg_rx_gpio = UINT32_MAX;
+    evt->pos_cfg_tx_gpio = UINT32_MAX;
+    evt->pos_cfg_smart_min_distance = UINT32_MAX;
+    evt->pos_cfg_smart_min_interval_secs = UINT32_MAX;
+    evt->pos_cfg_gps_en_gpio = UINT32_MAX;
+    evt->pos_cfg_gps_mode = UINT32_MAX;
     /* TELEMETRY_APP — sentinel-значения метрик */
     evt->tel_temperature = NAN;
     evt->tel_humidity = NAN;
@@ -1427,6 +1974,164 @@ static void json_hex(MeshcJson *j, const char *key, const uint8_t *data, size_t 
     json_append(j, "\"");
 }
 
+/* PositionConfig → плоские pos_cfg_* ключи. Сентинельные поля (UINT32_MAX)
+   и ложные bool не пишутся — Kotlin-парсер трактует отсутствие как
+   proto3-default (0/false), что эквивалентно при copy-modify-send. */
+static void json_position_config(MeshcJson *j, const MeshcFromRadioEvent *evt) {
+    json_append(j, ",\"pos_cfg_present\":true");
+    if (evt->pos_cfg_broadcast_secs != UINT32_MAX) {
+        json_append(j, ",\"pos_cfg_broadcast_secs\":%u", evt->pos_cfg_broadcast_secs);
+    }
+    if (evt->pos_cfg_smart_enabled) json_append(j, ",\"pos_cfg_smart_enabled\":true");
+    if (evt->pos_cfg_fixed_position) json_append(j, ",\"pos_cfg_fixed_position\":true");
+    if (evt->pos_cfg_gps_enabled) json_append(j, ",\"pos_cfg_gps_enabled\":true");
+    if (evt->pos_cfg_gps_update_interval != UINT32_MAX) {
+        json_append(j, ",\"pos_cfg_gps_update_interval\":%u", evt->pos_cfg_gps_update_interval);
+    }
+    if (evt->pos_cfg_gps_attempt_time != UINT32_MAX) {
+        json_append(j, ",\"pos_cfg_gps_attempt_time\":%u", evt->pos_cfg_gps_attempt_time);
+    }
+    if (evt->pos_cfg_position_flags != UINT32_MAX) {
+        json_append(j, ",\"pos_cfg_position_flags\":%u", evt->pos_cfg_position_flags);
+    }
+    if (evt->pos_cfg_rx_gpio != UINT32_MAX) {
+        json_append(j, ",\"pos_cfg_rx_gpio\":%u", evt->pos_cfg_rx_gpio);
+    }
+    if (evt->pos_cfg_tx_gpio != UINT32_MAX) {
+        json_append(j, ",\"pos_cfg_tx_gpio\":%u", evt->pos_cfg_tx_gpio);
+    }
+    if (evt->pos_cfg_smart_min_distance != UINT32_MAX) {
+        json_append(j, ",\"pos_cfg_smart_min_distance\":%u", evt->pos_cfg_smart_min_distance);
+    }
+    if (evt->pos_cfg_smart_min_interval_secs != UINT32_MAX) {
+        json_append(j, ",\"pos_cfg_smart_min_interval_secs\":%u", evt->pos_cfg_smart_min_interval_secs);
+    }
+    if (evt->pos_cfg_gps_en_gpio != UINT32_MAX) {
+        json_append(j, ",\"pos_cfg_gps_en_gpio\":%u", evt->pos_cfg_gps_en_gpio);
+    }
+    if (evt->pos_cfg_gps_mode != UINT32_MAX) {
+        json_append(j, ",\"pos_cfg_gps_mode\":%u", evt->pos_cfg_gps_mode);
+    }
+}
+
+/* AdminMessage{get_module_config_response = 8} → плоские mc_* ключи.
+   Ключ mc_module пишется всегда (маркер присутствия секции); поля
+   секции — только ненулевые/истинные (proto3 default omission). */
+static void json_module_config(MeshcJson *j, const MeshcFromRadioEvent *evt) {
+    json_append(j, ",\"mc_module\":%d", evt->mc_module);
+    switch (evt->mc_module) {
+    case MESHC_MC_TELEMETRY_CONFIG:
+        if (evt->mc_tel_device_update_interval != UINT32_MAX) {
+            json_append(j, ",\"mc_tel_device_update_interval\":%u", evt->mc_tel_device_update_interval);
+        }
+        if (evt->mc_tel_environment_update_interval != UINT32_MAX) {
+            json_append(j, ",\"mc_tel_environment_update_interval\":%u", evt->mc_tel_environment_update_interval);
+        }
+        if (evt->mc_tel_environment_measurement_enabled) {
+            json_append(j, ",\"mc_tel_environment_measurement_enabled\":true");
+        }
+        if (evt->mc_tel_environment_screen_enabled) {
+            json_append(j, ",\"mc_tel_environment_screen_enabled\":true");
+        }
+        if (evt->mc_tel_environment_display_fahrenheit) {
+            json_append(j, ",\"mc_tel_environment_display_fahrenheit\":true");
+        }
+        if (evt->mc_tel_air_quality_enabled) {
+            json_append(j, ",\"mc_tel_air_quality_enabled\":true");
+        }
+        if (evt->mc_tel_air_quality_interval != UINT32_MAX) {
+            json_append(j, ",\"mc_tel_air_quality_interval\":%u", evt->mc_tel_air_quality_interval);
+        }
+        if (evt->mc_tel_power_measurement_enabled) {
+            json_append(j, ",\"mc_tel_power_measurement_enabled\":true");
+        }
+        if (evt->mc_tel_power_update_interval != UINT32_MAX) {
+            json_append(j, ",\"mc_tel_power_update_interval\":%u", evt->mc_tel_power_update_interval);
+        }
+        if (evt->mc_tel_power_screen_enabled) {
+            json_append(j, ",\"mc_tel_power_screen_enabled\":true");
+        }
+        if (evt->mc_tel_health_measurement_enabled) {
+            json_append(j, ",\"mc_tel_health_measurement_enabled\":true");
+        }
+        if (evt->mc_tel_health_update_interval != UINT32_MAX) {
+            json_append(j, ",\"mc_tel_health_update_interval\":%u", evt->mc_tel_health_update_interval);
+        }
+        if (evt->mc_tel_health_screen_enabled) {
+            json_append(j, ",\"mc_tel_health_screen_enabled\":true");
+        }
+        if (evt->mc_tel_device_telemetry_enabled) {
+            json_append(j, ",\"mc_tel_device_telemetry_enabled\":true");
+        }
+        if (evt->mc_tel_air_quality_screen_enabled) {
+            json_append(j, ",\"mc_tel_air_quality_screen_enabled\":true");
+        }
+        break;
+    case MESHC_MC_NEIGHBORINFO_CONFIG:
+        if (evt->mc_ni_enabled) json_append(j, ",\"mc_ni_enabled\":true");
+        if (evt->mc_ni_update_interval != UINT32_MAX) {
+            json_append(j, ",\"mc_ni_update_interval\":%u", evt->mc_ni_update_interval);
+        }
+        if (evt->mc_ni_transmit_over_lora) {
+            json_append(j, ",\"mc_ni_transmit_over_lora\":true");
+        }
+        break;
+    case MESHC_MC_STOREFORWARD_CONFIG:
+        if (evt->mc_sf_enabled) json_append(j, ",\"mc_sf_enabled\":true");
+        if (evt->mc_sf_heartbeat) json_append(j, ",\"mc_sf_heartbeat\":true");
+        if (evt->mc_sf_records != UINT32_MAX) {
+            json_append(j, ",\"mc_sf_records\":%u", evt->mc_sf_records);
+        }
+        if (evt->mc_sf_history_return_max != UINT32_MAX) {
+            json_append(j, ",\"mc_sf_history_return_max\":%u", evt->mc_sf_history_return_max);
+        }
+        if (evt->mc_sf_history_return_window != UINT32_MAX) {
+            json_append(j, ",\"mc_sf_history_return_window\":%u", evt->mc_sf_history_return_window);
+        }
+        if (evt->mc_sf_is_server) json_append(j, ",\"mc_sf_is_server\":true");
+        break;
+    case MESHC_MC_EXTNOTIF_CONFIG:
+        if (evt->mc_en_enabled) json_append(j, ",\"mc_en_enabled\":true");
+        if (evt->mc_en_output_ms != UINT32_MAX) {
+            json_append(j, ",\"mc_en_output_ms\":%u", evt->mc_en_output_ms);
+        }
+        if (evt->mc_en_output != UINT32_MAX) {
+            json_append(j, ",\"mc_en_output\":%u", evt->mc_en_output);
+        }
+        if (evt->mc_en_active) json_append(j, ",\"mc_en_active\":true");
+        if (evt->mc_en_alert_message) json_append(j, ",\"mc_en_alert_message\":true");
+        if (evt->mc_en_alert_bell) json_append(j, ",\"mc_en_alert_bell\":true");
+        if (evt->mc_en_use_pwm) json_append(j, ",\"mc_en_use_pwm\":true");
+        if (evt->mc_en_output_vibra != UINT32_MAX) {
+            json_append(j, ",\"mc_en_output_vibra\":%u", evt->mc_en_output_vibra);
+        }
+        if (evt->mc_en_output_buzzer != UINT32_MAX) {
+            json_append(j, ",\"mc_en_output_buzzer\":%u", evt->mc_en_output_buzzer);
+        }
+        if (evt->mc_en_alert_message_vibra) {
+            json_append(j, ",\"mc_en_alert_message_vibra\":true");
+        }
+        if (evt->mc_en_alert_message_buzzer) {
+            json_append(j, ",\"mc_en_alert_message_buzzer\":true");
+        }
+        if (evt->mc_en_alert_bell_vibra) {
+            json_append(j, ",\"mc_en_alert_bell_vibra\":true");
+        }
+        if (evt->mc_en_alert_bell_buzzer) {
+            json_append(j, ",\"mc_en_alert_bell_buzzer\":true");
+        }
+        if (evt->mc_en_nag_timeout != UINT32_MAX) {
+            json_append(j, ",\"mc_en_nag_timeout\":%u", evt->mc_en_nag_timeout);
+        }
+        if (evt->mc_en_use_i2s_as_buzzer) {
+            json_append(j, ",\"mc_en_use_i2s_as_buzzer\":true");
+        }
+        break;
+    default:
+        break; /* неизвестный модуль — только mc_module */
+    }
+}
+
 size_t meshc_event_to_json(const MeshcFromRadioEvent *evt, char *out, size_t cap) {
     /* cap=0: путь overflow пишет out[0]='\0' — запрещаем буфер нулевой ёмкости */
     if (cap == 0 || out == NULL) return 0;
@@ -1530,6 +2235,9 @@ size_t meshc_event_to_json(const MeshcFromRadioEvent *evt, char *out, size_t cap
         if (evt->lora_serial_hal_only) json_append(&j, ",\"lora_serial_hal_only\":true");
         if (evt->lora_transparent_mode) json_append(&j, ",\"lora_transparent_mode\":true");
         if (evt->position_fixed >= 0) json_append(&j, ",\"position_fixed\":%d", evt->position_fixed);
+        /* PositionConfig из config-дампа — pos_cfg_* ключи (копия ответа
+            get_config_response: одна и та же секция Config{position}) */
+        if (evt->has_pos_config) json_position_config(&j, evt);
         break;
     case MESHC_EVT_METADATA:
         json_key_str(&j, "firmware_version", evt->firmware_version);
@@ -1551,6 +2259,13 @@ size_t meshc_event_to_json(const MeshcFromRadioEvent *evt, char *out, size_t cap
         if (evt->has_pkt_rx_snr) json_append(&j, ",\"pkt_rx_snr\":%.2f", evt->pkt_rx_snr);
         if (evt->has_pkt_rx_rssi) json_append(&j, ",\"pkt_rx_rssi\":%d", evt->pkt_rx_rssi);
         if (evt->is_admin_response) json_append(&j, ",\"is_admin_response\":true");
+        /* AdminMessage{get_canned_message_module_messages_response=11}:
+           строка быстрых сообщений через '|' (JSON экранирует " \ и управляющие) */
+        if (evt->has_canned_messages) json_key_str(&j, "canned_messages", evt->canned_messages);
+        /* AdminMessage{get_module_config_response=8}: секция модуля;
+           AdminMessage{get_config_response=6}: секция position */
+        if (evt->mc_present) json_module_config(&j, evt);
+        if (evt->has_pos_config) json_position_config(&j, evt);
         if (evt->has_pos_payload) {
             json_append(&j, ",\"pos_latitude_i\":%d", evt->pos_latitude_i);
             json_append(&j, ",\"pos_longitude_i\":%d", evt->pos_longitude_i);
@@ -1653,6 +2368,9 @@ size_t meshc_evt_channel_name(const MeshcFromRadioEvent *evt, char *out, size_t 
 }
 size_t meshc_evt_firmware_version(const MeshcFromRadioEvent *evt, char *out, size_t cap) {
     return copy_field(evt->firmware_version, out, cap);
+}
+size_t meshc_evt_canned_messages(const MeshcFromRadioEvent *evt, char *out, size_t cap) {
+    return copy_field(evt->canned_messages, out, cap);
 }
 size_t meshc_evt_psk(const MeshcFromRadioEvent *evt, uint8_t *out, size_t cap) {
     size_t n = evt->ch_psk_len < cap ? evt->ch_psk_len : cap;

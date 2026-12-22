@@ -995,11 +995,848 @@ static void test_cap_zero_accessors(void) {
     CHECK(guard_buf[0] == 'X', "cap=0: device_id_hex не пишет в буфер");
     CHECK(meshc_event_to_json(&evt, guard_buf, 0) == 0, "cap=0: event_to_json -> 0");
     CHECK(guard_buf[0] == 'X', "cap=0: event_to_json не пишет в буфер");
+    strcpy(evt.canned_messages, "test");
+    CHECK(meshc_evt_canned_messages(&evt, guard_buf, 0) == 0, "cap=0: canned_messages -> 0");
+    CHECK(guard_buf[0] == 'X', "cap=0: canned_messages не пишет в буфер");
 
     /* cap=1: только NUL, без переполнения */
     guard_buf[0] = 'X';
     CHECK(meshc_evt_long_name(&evt, guard_buf, 1) == 0, "cap=1: long_name -> 0 (только NUL)");
     CHECK(guard_buf[0] == '\0', "cap=1: long_name пишет NUL");
+    CHECK(meshc_evt_canned_messages(&evt, guard_buf, 1) == 0, "cap=1: canned_messages -> 0 (только NUL)");
+    CHECK(guard_buf[0] == '\0', "cap=1: canned_messages пишет NUL");
+}
+
+/* ------------------------------------------------------------------ */
+/* Быстрые сообщения (CannedMessageModule): энкодеры get/set +          */
+/* декод ADMIN_APP-ответа (AdminMessage{11: string})                   */
+/* ------------------------------------------------------------------ */
+
+/* FromRadio{packet{decoded{portnum=ADMIN_APP, payload=AdminMessage{11:
+   messages}}}} — ответ на get-запрос */
+static size_t build_canned_response(uint8_t *buf, size_t cap, const char *messages) {
+    uint8_t admin[768];
+    MeshcWriter aw;
+    meshc_writer_init(&aw, admin, sizeof(admin));
+    meshc_writer_put_message(&aw, 11, (const uint8_t *)messages, strlen(messages));
+
+    uint8_t data[832];
+    MeshcWriter dw;
+    meshc_writer_init(&dw, data, sizeof(data));
+    meshc_writer_put_tag(&dw, 1, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&dw, MESHC_PORT_ADMIN);
+    meshc_writer_put_message(&dw, 2, admin, aw.len);
+
+    uint8_t pkt[896];
+    MeshcWriter pw;
+    meshc_writer_init(&pw, pkt, sizeof(pkt));
+    meshc_writer_put_tag(&pw, 1, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, 7); /* from */
+    meshc_writer_put_tag(&pw, 6, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, 42); /* id */
+    meshc_writer_put_message(&pw, 4, data, dw.len);
+
+    MeshcWriter fw;
+    meshc_writer_init(&fw, buf, cap);
+    meshc_writer_put_message(&fw, 2, pkt, pw.len);
+    return fw.overflow ? 0 : fw.len;
+}
+
+static void test_canned_messages(void) {
+    const uint32_t MY = 0xA1B2C3D4u, PID = 0xDEADBEEFu;
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    char name[128];
+
+    /* ---- 1. Запрос get_canned: структура ToRadio → MeshPacket → Data →
+       AdminMessage{10: bool true} ---- */
+    size_t n = meshc_enc_admin_get_canned_messages(buf, sizeof(buf), PID, MY);
+    CHECK(n > 0, "canned get: закодирован");
+    if (n > 0) {
+        size_t pos = 0;
+        TestField f;
+        CHECK(test_next_field(buf, n, &pos, &f) && f.found && f.field == 1 && f.wire == 2,
+              "canned get: ToRadio.packet");
+        const uint8_t *pkt = f.bytes;
+        size_t pkt_len = f.len;
+        TestField p_to, p_dec, p_id;
+        bool got_to = false, got_dec = false, got_id = false;
+        /* Позиция обхода пакета — отдельная: pos уже за пределами поля */
+        size_t ppos = 0;
+        while (test_next_field(pkt, pkt_len, &ppos, &f)) {
+            if (f.field == 2 && f.wire == 5) { p_to = f; got_to = true; }
+            else if (f.field == 4 && f.wire == 2) { p_dec = f; got_dec = true; }
+            else if (f.field == 6 && f.wire == 5) { p_id = f; got_id = true; }
+        }
+        snprintf(name, sizeof(name), "canned get: MeshPacket.to == my_node_num");
+        CHECK(got_to && p_to.fixed32 == MY, name);
+        snprintf(name, sizeof(name), "canned get: MeshPacket.id == packet_id");
+        CHECK(got_id && p_id.fixed32 == PID, name);
+        CHECK(got_dec, "canned get: MeshPacket.decoded есть");
+        if (got_dec) {
+            uint32_t portnum = 0;
+            bool got_port = false, got_want_resp = false, got_payload = false;
+            const uint8_t *payload = NULL;
+            size_t payload_len = 0;
+            size_t dpos = 0;
+            while (test_next_field(p_dec.bytes, p_dec.len, &dpos, &f)) {
+                if (f.field == 1 && f.wire == 0) { portnum = (uint32_t)f.varint; got_port = true; }
+                else if (f.field == 3 && f.wire == 0) { got_want_resp = f.varint == 1; }
+                else if (f.field == 2 && f.wire == 2) {
+                    payload = f.bytes; payload_len = f.len; got_payload = true;
+                }
+            }
+            snprintf(name, sizeof(name), "canned get: Data.portnum == ADMIN_APP");
+            CHECK(got_port && portnum == MESHC_PORT_ADMIN, name);
+            CHECK(got_want_resp, "canned get: Data.want_response=true (ACK/NAK по request_id)");
+            CHECK(got_payload && payload_len > 0, "canned get: Data.payload есть");
+            if (got_payload) {
+                /* AdminMessage payload ровно tag(10,VARINT)+1: golden-байты
+                   (tag 80 = 0x50 — один байт, < 128; значение 1) */
+                static const uint8_t golden[] = {0x50, 0x01};
+                snprintf(name, sizeof(name), "canned get: AdminMessage{10: true} golden");
+                CHECK(payload_len == sizeof(golden)
+                      && memcmp(payload, golden, sizeof(golden)) == 0, name);
+            }
+        }
+        /* Переполнение буфера → 0 */
+        uint8_t tiny[4];
+        CHECK(meshc_enc_admin_get_canned_messages(tiny, sizeof(tiny), PID, MY) == 0,
+              "canned get: переполнение → 0");
+    }
+
+    /* ---- 2. Установка set_canned: AdminMessage{36: string} ---- */
+    const char *msgs = "A|B";
+    n = meshc_enc_admin_set_canned_messages(buf, sizeof(buf), PID, MY,
+                                            (const uint8_t *)msgs, strlen(msgs));
+    CHECK(n > 0, "canned set: закодирован");
+    if (n > 0) {
+        size_t pos = 0;
+        TestField f;
+        CHECK(test_next_field(buf, n, &pos, &f) && f.found && f.field == 1 && f.wire == 2,
+              "canned set: ToRadio.packet");
+        const uint8_t *pkt = f.bytes;
+        size_t pkt_len = f.len;
+        TestField p_dec;
+        bool got_dec = false;
+        size_t ppos = 0;
+        while (test_next_field(pkt, pkt_len, &ppos, &f)) {
+            if (f.field == 4 && f.wire == 2) { p_dec = f; got_dec = true; }
+        }
+        CHECK(got_dec, "canned set: MeshPacket.decoded есть");
+        if (got_dec) {
+            uint32_t portnum = 0;
+            bool got_port = false, got_payload = false;
+            const uint8_t *payload = NULL;
+            size_t payload_len = 0;
+            size_t dpos = 0;
+            while (test_next_field(p_dec.bytes, p_dec.len, &dpos, &f)) {
+                if (f.field == 1 && f.wire == 0) { portnum = (uint32_t)f.varint; got_port = true; }
+                else if (f.field == 2 && f.wire == 2) {
+                    payload = f.bytes; payload_len = f.len; got_payload = true;
+                }
+            }
+            snprintf(name, sizeof(name), "canned set: Data.portnum == ADMIN_APP");
+            CHECK(got_port && portnum == MESHC_PORT_ADMIN, name);
+            CHECK(got_payload && payload_len > 0, "canned set: Data.payload есть");
+            if (got_payload) {
+                /* AdminMessage payload = tag(36,LEN)+len+"A|B" */
+                static const uint8_t golden[] = {0xA2, 0x02, 0x03, 'A', '|', 'B'};
+                snprintf(name, sizeof(name), "canned set: AdminMessage{36: \"A|B\"} golden");
+                CHECK(payload_len == sizeof(golden)
+                      && memcmp(payload, golden, sizeof(golden)) == 0, name);
+            }
+        }
+    }
+
+    /* ---- 3. Пустая строка: tag(36,LEN)+len=0 — явная команда «очистить» ---- */
+    n = meshc_enc_admin_set_canned_messages(buf, sizeof(buf), PID, MY, NULL, 0);
+    CHECK(n > 0, "canned set (пусто): закодирован");
+    if (n > 0) {
+        size_t pos = 0;
+        TestField f;
+        CHECK(test_next_field(buf, n, &pos, &f) && f.found && f.field == 1 && f.wire == 2,
+              "canned set (пусто): ToRadio.packet");
+        const uint8_t *pkt = f.bytes;
+        size_t pkt_len = f.len;
+        TestField p_dec;
+        bool got_dec = false;
+        size_t ppos = 0;
+        while (test_next_field(pkt, pkt_len, &ppos, &f)) {
+            if (f.field == 4 && f.wire == 2) { p_dec = f; got_dec = true; }
+        }
+        CHECK(got_dec, "canned set (пусто): decoded есть");
+        if (got_dec) {
+            bool got_payload = false;
+            const uint8_t *payload = NULL;
+            size_t payload_len = 0;
+            size_t dpos = 0;
+            while (test_next_field(p_dec.bytes, p_dec.len, &dpos, &f)) {
+                if (f.field == 2 && f.wire == 2) {
+                    payload = f.bytes; payload_len = f.len; got_payload = true;
+                }
+            }
+            /* Proto3-default omission запрещён: поле 36 есть, длина 0 */
+            static const uint8_t golden[] = {0xA2, 0x02, 0x00};
+            snprintf(name, sizeof(name), "canned set (пусто): AdminMessage{36: \"\"} golden");
+            CHECK(got_payload && payload_len == sizeof(golden)
+                  && memcmp(payload, golden, sizeof(golden)) == 0, name);
+        }
+    }
+
+    /* ---- 4. Декод ответа: строка через '|' ---- */
+    uint8_t fr[1024];
+    MeshcFromRadioEvent evt;
+    size_t frn = build_canned_response(fr, sizeof(fr), "Помогите|Ок|Извините");
+    CHECK(frn > 0, "canned decode: пакет собран");
+    bool ok = meshc_dec_from_radio(fr, frn, &evt);
+    CHECK(ok, "canned decode: FromRadio декодирован");
+    CHECK(evt.type == MESHC_EVT_MESH_PACKET, "canned decode: type mesh_packet");
+    CHECK(evt.is_admin_response, "canned decode: admin-ответ распознан");
+    CHECK(evt.has_canned_messages, "canned decode: поле 11 передано");
+    {
+        char out[MESHC_MAX_CANNED_LEN];
+        size_t len = meshc_evt_canned_messages(&evt, out, sizeof(out));
+        snprintf(name, sizeof(name), "canned decode: строка через '|' (длина %zu)", len);
+        CHECK(len == strlen("Помогите|Ок|Извините")
+              && strcmp(out, "Помогите|Ок|Извините") == 0, name);
+    }
+
+    /* ---- 5. Пустая строка ответа (список рации пуст) ---- */
+    frn = build_canned_response(fr, sizeof(fr), "");
+    ok = meshc_dec_from_radio(fr, frn, &evt);
+    CHECK(ok && evt.has_canned_messages, "canned decode: пустая строка — поле передано");
+    {
+        char out[MESHC_MAX_CANNED_LEN];
+        size_t len = meshc_evt_canned_messages(&evt, out, sizeof(out));
+        CHECK(len == 0 && out[0] == '\0', "canned decode: пустая строка → пустой accessor");
+    }
+
+    /* ---- 6. Строка без разделителя ---- */
+    frn = build_canned_response(fr, sizeof(fr), "Одно сообщение");
+    ok = meshc_dec_from_radio(fr, frn, &evt);
+    CHECK(ok && evt.has_canned_messages, "canned decode: без разделителя — поле передано");
+    {
+        char out[MESHC_MAX_CANNED_LEN];
+        size_t len = meshc_evt_canned_messages(&evt, out, sizeof(out));
+        CHECK(len == strlen("Одно сообщение")
+              && strcmp(out, "Одно сообщение") == 0, "canned decode: строка без '|'");
+    }
+
+    /* ---- 7. Незнакомые поля AdminMessage молча пропускаются ---- */
+    {
+        /* AdminMessage{ 7: LEN(garbage), 11: "x|y", 99: LEN(2) } */
+        uint8_t admin[64];
+        MeshcWriter aw;
+        meshc_writer_init(&aw, admin, sizeof(admin));
+        meshc_writer_put_tag(&aw, 7, MESHC_WIRE_LEN);
+        meshc_writer_put_varint(&aw, 3);
+        meshc_writer_put_u8(&aw, 0x01);
+        meshc_writer_put_u8(&aw, 0x02);
+        meshc_writer_put_u8(&aw, 0x03);
+        meshc_writer_put_message(&aw, 11, (const uint8_t *)"x|y", 3);
+        meshc_writer_put_tag(&aw, 99, MESHC_WIRE_LEN);
+        meshc_writer_put_varint(&aw, 2);
+        meshc_writer_put_u8(&aw, 0xAA);
+        meshc_writer_put_u8(&aw, 0xBB);
+
+        uint8_t data[128];
+        MeshcWriter dw;
+        meshc_writer_init(&dw, data, sizeof(data));
+        meshc_writer_put_tag(&dw, 1, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&dw, MESHC_PORT_ADMIN);
+        meshc_writer_put_message(&dw, 2, admin, aw.len);
+
+        uint8_t pkt[192];
+        MeshcWriter pw;
+        meshc_writer_init(&pw, pkt, sizeof(pkt));
+        meshc_writer_put_tag(&pw, 1, MESHC_WIRE_FIXED32);
+        meshc_writer_put_fixed32(&pw, 7);
+        meshc_writer_put_tag(&pw, 6, MESHC_WIRE_FIXED32);
+        meshc_writer_put_fixed32(&pw, 43);
+        meshc_writer_put_message(&pw, 4, data, dw.len);
+
+        MeshcWriter fw;
+        meshc_writer_init(&fw, fr, sizeof(fr));
+        meshc_writer_put_message(&fw, 2, pkt, pw.len);
+        ok = meshc_dec_from_radio(fr, fw.len, &evt);
+        CHECK(ok, "canned decode: незнакомые поля не ломают разбор");
+        CHECK(evt.has_canned_messages, "canned decode: поле 11 найдено среди мусора");
+        char out[MESHC_MAX_CANNED_LEN];
+        size_t len = meshc_evt_canned_messages(&evt, out, sizeof(out));
+        CHECK(len == 3 && strcmp(out, "x|y") == 0, "canned decode: строка при наличии мусора");
+    }
+
+    /* ---- 8. Обрезка сверх ёмкости события ---- */
+    {
+        char long_str[MESHC_MAX_CANNED_LEN + 200];
+        memset(long_str, 'z', sizeof(long_str) - 1);
+        long_str[sizeof(long_str) - 1] = '\0';
+        frn = build_canned_response(fr, sizeof(fr), long_str);
+        ok = meshc_dec_from_radio(fr, frn, &evt);
+        CHECK(ok && evt.has_canned_messages, "canned decode: длинная строка декодирована");
+        char out[MESHC_MAX_CANNED_LEN];
+        size_t len = meshc_evt_canned_messages(&evt, out, sizeof(out));
+        CHECK(len == MESHC_MAX_CANNED_LEN - 1, "canned decode: обрезка до MESHC_MAX_CANNED_LEN-1");
+    }
+
+    /* ---- 9. JSON события содержит canned_messages ---- */
+    {
+        frn = build_canned_response(fr, sizeof(fr), "A|B");
+        meshc_dec_from_radio(fr, frn, &evt);
+        char json[2048];
+        size_t jn = meshc_event_to_json(&evt, json, sizeof(json));
+        CHECK(jn > 0, "canned json: сериализовано");
+        CHECK(jn > 0 && strstr(json, "\"canned_messages\":\"A|B\"") != NULL,
+              "canned json: ключ canned_messages");
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Конфигурации модулей (ModuleConfig / PositionConfig)                */
+/* ------------------------------------------------------------------ */
+
+/* Из закодированного ToRadio извлечь payload AdminMessage
+   (ToRadio.packet → MeshPacket.decoded → Data.payload). NULL — нет.
+   ВАЖНО: границы уровней сохраняются в локальные переменные — f.bytes/f.len
+   перезаписываются каждым test_next_field (для fixed32-полей — NULL). */
+static const uint8_t *extract_admin_payload(const uint8_t *toradio, size_t len,
+                                            size_t *out_len) {
+    TestField f;
+    size_t pos = 0;
+    if (!test_next_field(toradio, len, &pos, &f) || !f.found ||
+        f.field != 1 || f.wire != 2) return NULL;
+    const uint8_t *pkt = f.bytes;
+    size_t pkt_len = f.len;
+    size_t ppos = 0;
+    while (test_next_field(pkt, pkt_len, &ppos, &f)) {
+        if (f.field == 4 && f.wire == 2) { /* MeshPacket.decoded */
+            const uint8_t *dec = f.bytes;
+            size_t dec_len = f.len;
+            size_t dpos = 0;
+            while (test_next_field(dec, dec_len, &dpos, &f)) {
+                if (f.field == 2 && f.wire == 2) { /* Data.payload */
+                    *out_len = f.len;
+                    return f.bytes;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+/* AdminMessage payload → FromRadio{packet{from=7, id=42, decoded{ADMIN_APP}}} */
+static size_t build_admin_response(uint8_t *buf, size_t cap,
+                                   const uint8_t *admin, size_t admin_len) {
+    uint8_t data[832];
+    MeshcWriter dw;
+    meshc_writer_init(&dw, data, sizeof(data));
+    meshc_writer_put_tag(&dw, 1, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&dw, MESHC_PORT_ADMIN);
+    meshc_writer_put_message(&dw, 2, admin, admin_len);
+
+    uint8_t pkt[896];
+    MeshcWriter pw;
+    meshc_writer_init(&pw, pkt, sizeof(pkt));
+    meshc_writer_put_tag(&pw, 1, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, 7); /* from */
+    meshc_writer_put_tag(&pw, 6, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, 42); /* id */
+    meshc_writer_put_message(&pw, 4, data, dw.len);
+
+    MeshcWriter fw;
+    meshc_writer_init(&fw, buf, cap);
+    meshc_writer_put_message(&fw, 2, pkt, pw.len);
+    return fw.overflow ? 0 : fw.len;
+}
+
+static void test_module_config(void) {
+    const uint32_t MY = 0xA1B2C3D4u, PID = 0xDEADBEEFu;
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    char name[128];
+    uint8_t fr[1024];
+    MeshcFromRadioEvent evt;
+    bool ok;
+    size_t n = 0, alen = 0;
+    const uint8_t *admin;
+
+    /* ---- 1. Запрос get_module_config: AdminMessage{7: type} ---- */
+    n = meshc_enc_admin_get_module_config(buf, sizeof(buf), PID, MY,
+                                          MESHC_MC_TELEMETRY_CONFIG);
+    CHECK(n > 0, "mc get: закодирован");
+    if (n > 0) {
+        admin = extract_admin_payload(buf, n, &alen);
+        /* tag(7,VARINT) = 7<<3 = 0x38; значение = ModuleConfigType TELEMETRY=5 */
+        static const uint8_t golden_tel[] = {0x38, 0x05};
+        snprintf(name, sizeof(name), "mc get telemetry: AdminMessage{7: 5} golden");
+        CHECK(admin != NULL && alen == sizeof(golden_tel)
+              && memcmp(admin, golden_tel, alen) == 0, name);
+    }
+    /* neighbor info: тип 9 */
+    n = meshc_enc_admin_get_module_config(buf, sizeof(buf), PID, MY,
+                                          MESHC_MC_NEIGHBORINFO_CONFIG);
+    admin = extract_admin_payload(buf, n, &alen);
+    {
+        static const uint8_t golden_ni[] = {0x38, 0x09};
+        CHECK(admin != NULL && alen == sizeof(golden_ni)
+              && memcmp(admin, golden_ni, alen) == 0,
+              "mc get neighbor_info: AdminMessage{7: 9} golden");
+    }
+    /* Запрос position config: AdminMessage{5: ConfigType POSITION=1} */
+    n = meshc_enc_admin_get_position_config(buf, sizeof(buf), PID, MY);
+    CHECK(n > 0, "mc get position: закодирован");
+    admin = extract_admin_payload(buf, n, &alen);
+    {
+        static const uint8_t golden_pos[] = {0x28, 0x01};
+        CHECK(admin != NULL && alen == sizeof(golden_pos)
+              && memcmp(admin, golden_pos, alen) == 0,
+              "mc get position: AdminMessage{5: 1} golden");
+    }
+    /* Обёртка: want_response=true (ответ без него прошивка не шлёт) */
+    n = meshc_enc_admin_get_module_config(buf, sizeof(buf), PID, MY,
+                                          MESHC_MC_TELEMETRY_CONFIG);
+    {
+        TestField f;
+        size_t pos = 0;
+        bool got_wr = false, got_to = false, got_id = false;
+        CHECK(test_next_field(buf, n, &pos, &f) && f.field == 1 && f.wire == 2,
+              "mc get: ToRadio.packet");
+        const uint8_t *pkt = f.bytes;
+        size_t pkt_len = f.len;
+        size_t ppos = 0;
+        while (test_next_field(pkt, pkt_len, &ppos, &f)) {
+            if (f.field == 2 && f.wire == 5) got_to = f.fixed32 == MY;
+            else if (f.field == 6 && f.wire == 5) got_id = f.fixed32 == PID;
+            else if (f.field == 4 && f.wire == 2) {
+                const uint8_t *dec = f.bytes;
+                size_t dec_len = f.len;
+                size_t dpos = 0;
+                while (test_next_field(dec, dec_len, &dpos, &f)) {
+                    if (f.field == 3 && f.wire == 0) got_wr = f.varint == 1;
+                }
+            }
+        }
+        CHECK(got_to, "mc get: MeshPacket.to == my_node_num");
+        CHECK(got_id, "mc get: MeshPacket.id == packet_id");
+        CHECK(got_wr, "mc get: Data.want_response=true");
+    }
+    /* Переполнение → 0 */
+    {
+        uint8_t tiny[4];
+        CHECK(meshc_enc_admin_get_module_config(tiny, sizeof(tiny), PID, MY, 5) == 0,
+              "mc get: переполнение → 0");
+        CHECK(meshc_enc_admin_get_position_config(tiny, sizeof(tiny), PID, MY) == 0,
+              "mc get position: переполнение → 0");
+    }
+
+    /* ---- 2. Установка: полные секции, proto3 default omission ---- */
+    /* TelemetryConfig{device_update_interval=3600, environment_measurement_enabled=true}:
+       тело = tag(1)+varint(3600=[0x90,0x1C]) + tag(3)+1 = 5 байт;
+       ModuleConfig{telemetry=6}: tag 0x32 + len 5;
+       AdminMessage{set_module_config=35}: tag = 35<<3|2 = 282 → [0x9A, 0x02] */
+    {
+        MeshcAdminTelemetry t;
+        memset(&t, 0, sizeof(t));
+        t.packet_id = PID; t.my_node_num = MY;
+        t.device_update_interval = 3600;
+        t.environment_measurement_enabled = true;
+        n = meshc_enc_admin_set_telemetry(buf, sizeof(buf), &t);
+        CHECK(n > 0, "mc set telemetry: закодирован");
+        admin = extract_admin_payload(buf, n, &alen);
+        static const uint8_t golden[] = {0x9A, 0x02, 0x07,
+                                         0x32, 0x05, 0x08, 0x90, 0x1C, 0x18, 0x01};
+        snprintf(name, sizeof(name), "mc set telemetry: golden (%zu байт)", alen);
+        CHECK(admin != NULL && alen == sizeof(golden)
+              && memcmp(admin, golden, alen) == 0, name);
+    }
+    /* NeighborInfoConfig{enabled=true, update_interval=21600}:
+       varint(21600) = [0xE0, 0xA8, 0x01]; тело 6 байт;
+       ModuleConfig{neighbor_info=10}: tag 0x52 + len 6 */
+    {
+        MeshcAdminNeighborInfo ni;
+        memset(&ni, 0, sizeof(ni));
+        ni.packet_id = PID; ni.my_node_num = MY;
+        ni.enabled = true;
+        ni.update_interval = 21600;
+        n = meshc_enc_admin_set_neighbor_info(buf, sizeof(buf), &ni);
+        CHECK(n > 0, "mc set neighbor_info: закодирован");
+        admin = extract_admin_payload(buf, n, &alen);
+        static const uint8_t golden[] = {0x9A, 0x02, 0x08,
+                                         0x52, 0x06, 0x08, 0x01, 0x10, 0xE0, 0xA8, 0x01};
+        CHECK(admin != NULL && alen == sizeof(golden)
+              && memcmp(admin, golden, alen) == 0,
+              "mc set neighbor_info: golden");
+    }
+    /* StoreForwardConfig{enabled=true, records=100}:
+       ModuleConfig{store_forward=4}: tag 0x22 + len 4 */
+    {
+        MeshcAdminStoreForward sf;
+        memset(&sf, 0, sizeof(sf));
+        sf.packet_id = PID; sf.my_node_num = MY;
+        sf.enabled = true;
+        sf.records = 100;
+        n = meshc_enc_admin_set_store_forward(buf, sizeof(buf), &sf);
+        CHECK(n > 0, "mc set store_forward: закодирован");
+        admin = extract_admin_payload(buf, n, &alen);
+        static const uint8_t golden[] = {0x9A, 0x02, 0x06,
+                                         0x22, 0x04, 0x08, 0x01, 0x18, 0x64};
+        CHECK(admin != NULL && alen == sizeof(golden)
+              && memcmp(admin, golden, alen) == 0,
+              "mc set store_forward: golden");
+    }
+    /* ExternalNotificationConfig{enabled=true, output_ms=1000}:
+       varint(1000) = [0xE8, 0x07]; ModuleConfig{external_notification=3}:
+       tag 0x1A + len 6 */
+    {
+        MeshcAdminExternalNotification en;
+        memset(&en, 0, sizeof(en));
+        en.packet_id = PID; en.my_node_num = MY;
+        en.enabled = true;
+        en.output_ms = 1000;
+        n = meshc_enc_admin_set_external_notification(buf, sizeof(buf), &en);
+        CHECK(n > 0, "mc set external_notification: закодирован");
+        admin = extract_admin_payload(buf, n, &alen);
+        static const uint8_t golden[] = {0x9A, 0x02, 0x07,
+                                         0x1A, 0x05, 0x08, 0x01, 0x10, 0xE8, 0x07};
+        CHECK(admin != NULL && alen == sizeof(golden)
+              && memcmp(admin, golden, alen) == 0,
+              "mc set external_notification: golden");
+    }
+    /* PositionConfig{position_broadcast_secs=3600, smart_enabled=true}:
+       Config{position=2}: tag 0x12 + len 5;
+       AdminMessage{set_config=34}: tag = 34<<3|2 = 274 → [0x92, 0x02] */
+    {
+        MeshcAdminPositionConfig p;
+        memset(&p, 0, sizeof(p));
+        p.packet_id = PID; p.my_node_num = MY;
+        p.position_broadcast_secs = 3600;
+        p.position_broadcast_smart_enabled = true;
+        n = meshc_enc_admin_set_position_config(buf, sizeof(buf), &p);
+        CHECK(n > 0, "mc set position_config: закодирован");
+        admin = extract_admin_payload(buf, n, &alen);
+        static const uint8_t golden[] = {0x92, 0x02, 0x07,
+                                         0x12, 0x05, 0x08, 0x90, 0x1C, 0x10, 0x01};
+        CHECK(admin != NULL && alen == sizeof(golden)
+              && memcmp(admin, golden, alen) == 0,
+              "mc set position_config: golden");
+    }
+    /* Пустые структуры (все нули): секция пустая (len=0) — поле oneof
+       присутствует (прошивка заменяет секцию на дефолты) */
+    {
+        MeshcAdminNeighborInfo ni;
+        memset(&ni, 0, sizeof(ni));
+        ni.packet_id = PID; ni.my_node_num = MY;
+        n = meshc_enc_admin_set_neighbor_info(buf, sizeof(buf), &ni);
+        CHECK(n > 0, "mc set neighbor_info (пусто): закодирован");
+        admin = extract_admin_payload(buf, n, &alen);
+        static const uint8_t golden[] = {0x9A, 0x02, 0x02, 0x52, 0x00};
+        CHECK(admin != NULL && alen == sizeof(golden)
+              && memcmp(admin, golden, alen) == 0,
+              "mc set neighbor_info (пусто): ModuleConfig{10: len 0}");
+    }
+
+    /* ---- 3. Декод get_module_config_response (telemetry) ---- */
+    {
+        /* TelemetryConfig{1: 3600, 2: 7200, 3: true}: varint(7200)=[0xA0,0x38] */
+        uint8_t tel[32];
+        MeshcWriter tw;
+        meshc_writer_init(&tw, tel, sizeof(tel));
+        meshc_writer_put_tag(&tw, 1, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&tw, 3600);
+        meshc_writer_put_tag(&tw, 2, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&tw, 7200);
+        meshc_writer_put_tag(&tw, 3, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&tw, 1);
+
+        uint8_t mc[64];
+        MeshcWriter mw;
+        meshc_writer_init(&mw, mc, sizeof(mc));
+        meshc_writer_put_message(&mw, 6, tel, tw.len); /* telemetry */
+
+        uint8_t adm[96];
+        MeshcWriter aw;
+        meshc_writer_init(&aw, adm, sizeof(adm));
+        meshc_writer_put_message(&aw, 8, mc, mw.len); /* get_module_config_response */
+
+        size_t frn = build_admin_response(fr, sizeof(fr), adm, aw.len);
+        CHECK(frn > 0, "mc decode: пакет собран");
+        ok = meshc_dec_from_radio(fr, frn, &evt);
+        CHECK(ok, "mc decode: FromRadio декодирован");
+        CHECK(evt.is_admin_response, "mc decode: admin-ответ распознан");
+        CHECK(evt.mc_present, "mc decode: секция получена");
+        CHECK(evt.mc_module == (int32_t)MESHC_MC_TELEMETRY_CONFIG,
+              "mc decode: module == TELEMETRY");
+        CHECK(evt.mc_tel_device_update_interval == 3600, "mc decode: device_update_interval");
+        CHECK(evt.mc_tel_environment_update_interval == 7200, "mc decode: environment_update_interval");
+        CHECK(evt.mc_tel_environment_measurement_enabled, "mc decode: environment_measurement_enabled");
+        CHECK(!evt.mc_tel_device_telemetry_enabled, "mc decode: отсутствующий bool = false");
+        CHECK(evt.mc_tel_power_update_interval == UINT32_MAX, "mc decode: сентинел power_update_interval");
+        CHECK(evt.mc_tel_health_update_interval == UINT32_MAX, "mc decode: сентинел health_update_interval");
+    }
+
+    /* ---- 4. Декод neighbor_info / store_forward / external_notification ---- */
+    {
+        uint8_t ni_body[16], mc[32], adm[64];
+        /* NeighborInfoConfig{enabled=true, update_interval=14400,
+           transmit_over_lora=true} */
+        MeshcWriter nw;
+        meshc_writer_init(&nw, ni_body, sizeof(ni_body));
+        meshc_writer_put_tag(&nw, 1, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&nw, 1);
+        meshc_writer_put_tag(&nw, 2, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&nw, 14400);
+        meshc_writer_put_tag(&nw, 3, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&nw, 1);
+        MeshcWriter mw;
+        meshc_writer_init(&mw, mc, sizeof(mc));
+        meshc_writer_put_message(&mw, 10, ni_body, nw.len);
+        MeshcWriter aw;
+        meshc_writer_init(&aw, adm, sizeof(adm));
+        meshc_writer_put_message(&aw, 8, mc, mw.len);
+        size_t frn = build_admin_response(fr, sizeof(fr), adm, aw.len);
+        ok = meshc_dec_from_radio(fr, frn, &evt);
+        CHECK(ok && evt.mc_present && evt.mc_module == (int32_t)MESHC_MC_NEIGHBORINFO_CONFIG,
+              "mc decode: neighbor_info распознан");
+        CHECK(evt.mc_ni_enabled && evt.mc_ni_update_interval == 14400
+              && evt.mc_ni_transmit_over_lora, "mc decode: поля neighbor_info");
+    }
+    {
+        uint8_t sf_body[32], mc[64], adm[96];
+        MeshcWriter sw;
+        meshc_writer_init(&sw, sf_body, sizeof(sf_body));
+        meshc_writer_put_tag(&sw, 1, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&sw, 1);
+        meshc_writer_put_tag(&sw, 3, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&sw, 250);
+        meshc_writer_put_tag(&sw, 6, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&sw, 1);
+        MeshcWriter mw;
+        meshc_writer_init(&mw, mc, sizeof(mc));
+        meshc_writer_put_message(&mw, 4, sf_body, sw.len);
+        MeshcWriter aw;
+        meshc_writer_init(&aw, adm, sizeof(adm));
+        meshc_writer_put_message(&aw, 8, mc, mw.len);
+        size_t frn = build_admin_response(fr, sizeof(fr), adm, aw.len);
+        ok = meshc_dec_from_radio(fr, frn, &evt);
+        CHECK(ok && evt.mc_present && evt.mc_module == (int32_t)MESHC_MC_STOREFORWARD_CONFIG,
+              "mc decode: store_forward распознан");
+        CHECK(evt.mc_sf_enabled && evt.mc_sf_records == 250 && evt.mc_sf_is_server
+              && !evt.mc_sf_heartbeat, "mc decode: поля store_forward");
+    }
+    {
+        uint8_t en_body[32], mc[64], adm[96];
+        MeshcWriter ew;
+        meshc_writer_init(&ew, en_body, sizeof(en_body));
+        meshc_writer_put_tag(&ew, 1, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&ew, 1);
+        meshc_writer_put_tag(&ew, 2, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&ew, 500);
+        meshc_writer_put_tag(&ew, 14, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&ew, 60);
+        MeshcWriter mw;
+        meshc_writer_init(&mw, mc, sizeof(mc));
+        meshc_writer_put_message(&mw, 3, en_body, ew.len);
+        MeshcWriter aw;
+        meshc_writer_init(&aw, adm, sizeof(adm));
+        meshc_writer_put_message(&aw, 8, mc, mw.len);
+        size_t frn = build_admin_response(fr, sizeof(fr), adm, aw.len);
+        ok = meshc_dec_from_radio(fr, frn, &evt);
+        CHECK(ok && evt.mc_present && evt.mc_module == (int32_t)MESHC_MC_EXTNOTIF_CONFIG,
+              "mc decode: external_notification распознан");
+        CHECK(evt.mc_en_enabled && evt.mc_en_output_ms == 500
+              && evt.mc_en_nag_timeout == 60 && !evt.mc_en_use_pwm,
+              "mc decode: поля external_notification");
+    }
+
+    /* ---- 5. Незнакомая секция модуля (mqtt) — пропускается ---- */
+    {
+        uint8_t garbage[8], mc[32], adm[64];
+        MeshcWriter gw;
+        meshc_writer_init(&gw, garbage, sizeof(garbage));
+        meshc_writer_put_tag(&gw, 1, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&gw, 1); /* enabled (bool) */
+        MeshcWriter mw;
+        meshc_writer_init(&mw, mc, sizeof(mc));
+        meshc_writer_put_message(&mw, 1, garbage, gw.len); /* mqtt — не декодируем */
+        MeshcWriter aw;
+        meshc_writer_init(&aw, adm, sizeof(adm));
+        meshc_writer_put_message(&aw, 8, mc, mw.len);
+        size_t frn = build_admin_response(fr, sizeof(fr), adm, aw.len);
+        ok = meshc_dec_from_radio(fr, frn, &evt);
+        CHECK(ok, "mc decode: незнакомая секция не ломает разбор");
+        CHECK(!evt.mc_present && evt.mc_module == -1,
+              "mc decode: незнакомая секция — mc_present=false");
+    }
+
+    /* ---- 6. PositionConfig: ответ get_config_response и config-дамп ---- */
+    {
+        /* PositionConfig{1: 3600, 2: true, 3: true} */
+        uint8_t pos_body[32];
+        MeshcWriter pw;
+        meshc_writer_init(&pw, pos_body, sizeof(pos_body));
+        meshc_writer_put_tag(&pw, 1, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&pw, 3600);
+        meshc_writer_put_tag(&pw, 2, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&pw, 1);
+        meshc_writer_put_tag(&pw, 3, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&pw, 1);
+        /* Config{position = 2} */
+        uint8_t cfg[64];
+        MeshcWriter cw;
+        meshc_writer_init(&cw, cfg, sizeof(cfg));
+        meshc_writer_put_message(&cw, 2, pos_body, pw.len);
+        /* Путь 1: AdminMessage{get_config_response = 6: Config} */
+        uint8_t adm[96];
+        MeshcWriter aw;
+        meshc_writer_init(&aw, adm, sizeof(adm));
+        meshc_writer_put_message(&aw, 6, cfg, cw.len);
+        size_t frn = build_admin_response(fr, sizeof(fr), adm, aw.len);
+        ok = meshc_dec_from_radio(fr, frn, &evt);
+        CHECK(ok && evt.has_pos_config, "pos decode: get_config_response распознан");
+        CHECK(evt.pos_cfg_broadcast_secs == 3600 && evt.pos_cfg_smart_enabled
+              && evt.pos_cfg_fixed_position && evt.position_fixed == 1,
+              "pos decode: поля PositionConfig (ответ)");
+        CHECK(evt.pos_cfg_gps_update_interval == UINT32_MAX,
+              "pos decode: сентинел gps_update_interval");
+        /* Путь 2: config-дамп FromRadio.config (field 5) → Config{position} */
+        {
+            uint8_t frdump[256];
+            MeshcWriter fw;
+            meshc_writer_init(&fw, frdump, sizeof(frdump));
+            meshc_writer_put_message(&fw, 5, cfg, cw.len);
+            ok = meshc_dec_from_radio(frdump, fw.len, &evt);
+            CHECK(ok && evt.type == MESHC_EVT_CONFIG && evt.has_pos_config,
+                  "pos decode: config-дамп распознан");
+            CHECK(evt.pos_cfg_broadcast_secs == 3600 && evt.pos_cfg_fixed_position
+                  && evt.position_fixed == 1, "pos decode: поля PositionConfig (дамп)");
+        }
+    }
+
+    /* ---- 7. Round-trip copy-modify-send: decode → encode → decode ---- */
+    {
+        /* Ответ: TelemetryConfig{1: 3600, 2: 7200, 14: true} */
+        uint8_t tel[32];
+        MeshcWriter tw;
+        meshc_writer_init(&tw, tel, sizeof(tel));
+        meshc_writer_put_tag(&tw, 1, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&tw, 3600);
+        meshc_writer_put_tag(&tw, 2, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&tw, 7200);
+        meshc_writer_put_tag(&tw, 14, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&tw, 1);
+        uint8_t mc[64];
+        MeshcWriter mw;
+        meshc_writer_init(&mw, mc, sizeof(mc));
+        meshc_writer_put_message(&mw, 6, tel, tw.len);
+        uint8_t adm[96];
+        MeshcWriter aw;
+        meshc_writer_init(&aw, adm, sizeof(adm));
+        meshc_writer_put_message(&aw, 8, mc, mw.len);
+        size_t frn = build_admin_response(fr, sizeof(fr), adm, aw.len);
+        ok = meshc_dec_from_radio(fr, frn, &evt);
+        CHECK(ok && evt.mc_present, "round-trip: исходный ответ декодирован");
+
+        /* Правка: device_update_interval 3600 → 900 (остальное — как есть) */
+        MeshcAdminTelemetry t;
+        memset(&t, 0, sizeof(t));
+        t.packet_id = PID; t.my_node_num = MY;
+        t.device_update_interval = 900;
+        t.environment_update_interval = evt.mc_tel_environment_update_interval;
+        t.environment_measurement_enabled = evt.mc_tel_environment_measurement_enabled;
+        t.environment_screen_enabled = evt.mc_tel_environment_screen_enabled;
+        t.environment_display_fahrenheit = evt.mc_tel_environment_display_fahrenheit;
+        t.air_quality_enabled = evt.mc_tel_air_quality_enabled;
+        t.air_quality_interval = evt.mc_tel_air_quality_interval == UINT32_MAX
+                                   ? 0 : evt.mc_tel_air_quality_interval;
+        t.power_measurement_enabled = evt.mc_tel_power_measurement_enabled;
+        t.power_update_interval = evt.mc_tel_power_update_interval == UINT32_MAX
+                                    ? 0 : evt.mc_tel_power_update_interval;
+        t.power_screen_enabled = evt.mc_tel_power_screen_enabled;
+        t.health_measurement_enabled = evt.mc_tel_health_measurement_enabled;
+        t.health_update_interval = evt.mc_tel_health_update_interval == UINT32_MAX
+                                     ? 0 : evt.mc_tel_health_update_interval;
+        t.health_screen_enabled = evt.mc_tel_health_screen_enabled;
+        t.device_telemetry_enabled = evt.mc_tel_device_telemetry_enabled;
+        t.air_quality_screen_enabled = evt.mc_tel_air_quality_screen_enabled;
+        n = meshc_enc_admin_set_telemetry(buf, sizeof(buf), &t);
+        CHECK(n > 0, "round-trip: правленая секция закодирована");
+        admin = extract_admin_payload(buf, n, &alen);
+        CHECK(admin != NULL, "round-trip: admin payload извлечён");
+        if (admin != NULL) {
+            /* Обёртка AdminMessage{35: ModuleConfig{6: TelemetryConfig}}:
+               извлекаем ModuleConfig и декодируем его как ответ — тот же
+               путь, что и у рации (decode → encode → decode) */
+            MeshcReader rr;
+            meshc_reader_init(&rr, admin, alen);
+            uint32_t f35 = 0, w35 = 0;
+            bool got = meshc_reader_read_tag(&rr, &f35, &w35) && f35 == 35;
+            size_t mc_len = 0;
+            const uint8_t *mc_bytes = got ? meshc_reader_read_bytes(&rr, &mc_len) : NULL;
+            CHECK(got && mc_bytes != NULL && mc_len > 0,
+                  "round-trip: AdminMessage{35: ModuleConfig} есть");
+            if (mc_bytes != NULL) {
+                MeshcReader mr;
+                meshc_reader_init(&mr, mc_bytes, mc_len);
+                uint32_t f6 = 0, w6 = 0;
+                bool got6 = meshc_reader_read_tag(&mr, &f6, &w6) && f6 == 6;
+                CHECK(got6, "round-trip: ModuleConfig{telemetry = 6}");
+                /* Перепакём ModuleConfig в ответ-обёртку AdminMessage{8} и
+                   декодируем штатным путём */
+                uint8_t adm2[96];
+                MeshcWriter aw2;
+                meshc_writer_init(&aw2, adm2, sizeof(adm2));
+                meshc_writer_put_message(&aw2, 8, mc_bytes, mc_len);
+                MeshcFromRadioEvent evt2;
+                size_t frn2 = build_admin_response(fr, sizeof(fr), adm2, aw2.len);
+                bool ok2 = meshc_dec_from_radio(fr, frn2, &evt2);
+                CHECK(ok2 && evt2.mc_present
+                      && evt2.mc_tel_device_update_interval == 900
+                      && evt2.mc_tel_environment_update_interval == 7200
+                      && evt2.mc_tel_device_telemetry_enabled,
+                      "round-trip: значение изменено, остальное сохранено");
+            }
+        }
+    }
+
+    /* ---- 8. JSON события содержит mc_* / pos_cfg_* ключи ---- */
+    {
+        uint8_t tel[32];
+        MeshcWriter tw;
+        meshc_writer_init(&tw, tel, sizeof(tel));
+        meshc_writer_put_tag(&tw, 1, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&tw, 3600);
+        uint8_t mc[64], adm[96];
+        MeshcWriter mw, aw;
+        meshc_writer_init(&mw, mc, sizeof(mc));
+        meshc_writer_put_message(&mw, 6, tel, tw.len);
+        meshc_writer_init(&aw, adm, sizeof(adm));
+        meshc_writer_put_message(&aw, 8, mc, mw.len);
+        size_t frn = build_admin_response(fr, sizeof(fr), adm, aw.len);
+        meshc_dec_from_radio(fr, frn, &evt);
+        char json[2048];
+        size_t jn = meshc_event_to_json(&evt, json, sizeof(json));
+        CHECK(jn > 0, "mc json: сериализовано");
+        CHECK(jn > 0 && strstr(json, "\"mc_module\":5") != NULL, "mc json: mc_module");
+        CHECK(jn > 0 && strstr(json, "\"mc_tel_device_update_interval\":3600") != NULL,
+              "mc json: mc_tel_device_update_interval");
+    }
+    {
+        /* PositionConfig dump → pos_cfg_* ключи */
+        uint8_t pos_body[16], cfg[32], frdump[64];
+        MeshcWriter pw, cw, fw;
+        meshc_writer_init(&pw, pos_body, sizeof(pos_body));
+        meshc_writer_put_tag(&pw, 1, MESHC_WIRE_VARINT);
+        meshc_writer_put_varint(&pw, 7200);
+        meshc_writer_init(&cw, cfg, sizeof(cfg));
+        meshc_writer_put_message(&cw, 2, pos_body, pw.len);
+        meshc_writer_init(&fw, frdump, sizeof(frdump));
+        meshc_writer_put_message(&fw, 5, cfg, cw.len);
+        meshc_dec_from_radio(frdump, fw.len, &evt);
+        char json[2048];
+        size_t jn = meshc_event_to_json(&evt, json, sizeof(json));
+        CHECK(jn > 0 && strstr(json, "\"pos_cfg_present\":true") != NULL
+              && strstr(json, "\"pos_cfg_broadcast_secs\":7200") != NULL,
+              "pos json: pos_cfg_* ключи");
+    }
 }
 
 int main(void) {
@@ -1015,6 +1852,8 @@ int main(void) {
     test_routing_and_nodeinfo();
     test_event_to_json();
     test_cap_zero_accessors();
+    test_canned_messages();
+    test_module_config();
     test_telemetry_decode();
     test_traceroute_decode();
     test_position_message();

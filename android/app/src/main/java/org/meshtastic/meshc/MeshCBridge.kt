@@ -111,6 +111,124 @@ object MeshCBridge {
     ): ByteArray?
 
     /**
+     * AdminMessage{get_canned_message_module_messages_request=10: bool} —
+     * запрос быстрых заготовок сообщений рации (CannedMessageModule).
+     * Ответ — ADMIN_APP-пакет с AdminMessage{11: string} (строка сообщений
+     * через '|'); в JSON-событии — ключ "canned_messages". ACK/NAK —
+     * ROUTING по request_id (want_response несут все admin-запросы).
+     */
+    @JvmStatic external fun nativeEncodeAdminGetCannedMessages(
+        myNodeNum: Int, packetId: Int
+    ): ByteArray?
+
+    /**
+     * AdminMessage{set_canned_message_module_messages=36: string} — полная
+     * новая строка сообщений через '|' (лимит admin-поля рации ~200
+     * символов). Пустая строка — явная команда «очистить список». Прошивка
+     * отвечает HANDLED (ACK/NAK по request_id), payload-ответа нет.
+     */
+    @JvmStatic external fun nativeEncodeAdminSetCannedMessages(
+        myNodeNum: Int, packetId: Int, messages: String
+    ): ByteArray?
+
+    /**
+     * AdminMessage{get_module_config_request=7: ModuleConfigType} — запрос
+     * конфигурации модуля рации (Telemetry/NeighborInfo/StoreForward/
+     * ExternalNotification). Ответ — ADMIN_APP-пакет с
+     * AdminMessage{8: ModuleConfig{oneof}} (ПОЛНАЯ секция модуля);
+     * в JSON-событии — ключи "mc_*" (mc_module + поля секции).
+     * ACK/NAK не требуется: результат — сам payload-ответ (как canned).
+     */
+    @JvmStatic external fun nativeEncodeAdminGetModuleConfig(
+        myNodeNum: Int, packetId: Int, moduleType: Int
+    ): ByteArray?
+
+    /** Номера ModuleConfigType (admin.proto) для модулей-редакторов */
+    object ModuleConfigType {
+        const val EXTNOTIF = 2
+        const val STOREFORWARD = 3
+        const val TELEMETRY = 5
+        const val NEIGHBORINFO = 9
+    }
+
+    /**
+     * AdminMessage{set_module_config=35}: ModuleConfig{telemetry=6} —
+     * полная TelemetryConfig-секция (copy-modify-send: прошивка заменяет
+     * секцию целиком). ACK/NAK по request_id; при успехе рация
+     * перезагружается (~7 c).
+     */
+    @JvmStatic external fun nativeEncodeAdminSetTelemetry(
+        myNodeNum: Int, packetId: Int,
+        deviceUpdateInterval: Int, environmentUpdateInterval: Int,
+        environmentMeasurementEnabled: Boolean, environmentScreenEnabled: Boolean,
+        environmentDisplayFahrenheit: Boolean, airQualityEnabled: Boolean,
+        airQualityInterval: Int, powerMeasurementEnabled: Boolean,
+        powerUpdateInterval: Int, powerScreenEnabled: Boolean,
+        healthMeasurementEnabled: Boolean, healthUpdateInterval: Int,
+        healthScreenEnabled: Boolean, deviceTelemetryEnabled: Boolean,
+        airQualityScreenEnabled: Boolean
+    ): ByteArray?
+
+    /**
+     * AdminMessage{set_module_config=35}: ModuleConfig{neighbor_info=10} —
+     * полная NeighborInfoConfig-секция. Прошивка клампит updateInterval:
+     * < 14400 c (4 ч) → default 21600 c (6 ч).
+     */
+    @JvmStatic external fun nativeEncodeAdminSetNeighborInfo(
+        myNodeNum: Int, packetId: Int,
+        enabled: Boolean, updateInterval: Int, transmitOverLora: Boolean
+    ): ByteArray?
+
+    /**
+     * AdminMessage{set_module_config=35}: ModuleConfig{store_forward=4} —
+     * полная StoreForwardConfig-секция.
+     */
+    @JvmStatic external fun nativeEncodeAdminSetStoreForward(
+        myNodeNum: Int, packetId: Int,
+        enabled: Boolean, heartbeat: Boolean, records: Int,
+        historyReturnMax: Int, historyReturnWindow: Int, isServer: Boolean
+    ): ByteArray?
+
+    /**
+     * AdminMessage{set_module_config=35}: ModuleConfig{external_notification=3}
+     * — полная ExternalNotificationConfig-секция.
+     */
+    @JvmStatic external fun nativeEncodeAdminSetExternalNotification(
+        myNodeNum: Int, packetId: Int,
+        enabled: Boolean, outputMs: Int, output: Int, active: Boolean,
+        alertMessage: Boolean, alertBell: Boolean, usePwm: Boolean,
+        outputVibra: Int, outputBuzzer: Int,
+        alertMessageVibra: Boolean, alertMessageBuzzer: Boolean,
+        alertBellVibra: Boolean, alertBellBuzzer: Boolean,
+        nagTimeout: Int, useI2sAsBuzzer: Boolean
+    ): ByteArray?
+
+    /**
+     * AdminMessage{get_config_request=5: ConfigType POSITION_CONFIG=1} —
+     * точечный перезапрос секции position (PositionConfig живёт в
+     * config.proto, Config{position=2}, НЕ в ModuleConfig). Ответ —
+     * AdminMessage{6: Config{position}}; в JSON-событии — ключи "pos_cfg_*".
+     */
+    @JvmStatic external fun nativeEncodeAdminGetPositionConfig(
+        myNodeNum: Int, packetId: Int
+    ): ByteArray?
+
+    /**
+     * AdminMessage{set_config=34}: Config{position=2} — полная
+     * PositionConfig-секция (copy-modify-send). Прошивка заменяет секцию
+     * целиком и перезагружает рацию; ACK/NAK по request_id.
+     */
+    @JvmStatic external fun nativeEncodeAdminSetPositionConfig(
+        myNodeNum: Int, packetId: Int,
+        positionBroadcastSecs: Int, positionBroadcastSmartEnabled: Boolean,
+        fixedPosition: Boolean, gpsEnabled: Boolean,
+        gpsUpdateInterval: Int, gpsAttemptTime: Int, positionFlags: Int,
+        rxGpio: Int, txGpio: Int,
+        broadcastSmartMinimumDistance: Int, broadcastSmartMinimumIntervalSecs: Int,
+        gpsEnGpio: Int, gpsMode: Int
+    ): ByteArray?
+
+    /**
      * Управление нодами: AdminMessage{field: uint32 nodeNum} — единый
      * энкодер шести операций (номера полей — admin.proto, см. NodeOpField).
      * Неизвестный adminField → null.

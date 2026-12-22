@@ -186,6 +186,26 @@ public struct ChatMessage: Identifiable, Hashable, Codable {
     public var longitude: Double? = nil
     public var altitude: Int32? = nil
 
+    /// Явный публичный инициализатор (зеркалит memberwise): сообщения
+    /// строятся и из других модулей — тесты экспорта истории (MeshCTests),
+    /// паритет с Android (дата-класс с дефолтами)
+    public init(packetID: UInt32, fromNode: UInt32, text: String, date: Date,
+                isIncoming: Bool, status: MessageStatus, channelIndex: Int32,
+                replyID: UInt32? = nil, latitude: Double? = nil,
+                longitude: Double? = nil, altitude: Int32? = nil) {
+        self.packetID = packetID
+        self.fromNode = fromNode
+        self.text = text
+        self.date = date
+        self.isIncoming = isIncoming
+        self.status = status
+        self.channelIndex = channelIndex
+        self.replyID = replyID
+        self.latitude = latitude
+        self.longitude = longitude
+        self.altitude = altitude
+    }
+
     public var id: String {
         "\(fromNode)-\(packetID)-\(date.timeIntervalSince1970)"
     }
@@ -419,6 +439,198 @@ public struct DeviceInfo {
         self.nodedbCount = nodedbCount
         self.deviceID = deviceID
         self.connectedAt = connectedAt
+    }
+}
+
+/// Вид редактируемого конфига модуля (admin.proto ModuleConfigType /
+/// ConfigType). PositionConfig живёт в config.proto (Config{position}),
+/// остальные — в module_config.proto (ModuleConfig{oneof}).
+public enum ModuleConfigKind: String, CaseIterable, Identifiable {
+    case telemetry
+    case neighborInfo
+    case storeForward
+    case externalNotification
+    case position
+
+    public var id: String { rawValue }
+
+    /// Русское имя для статусов/Diagnostics (паритет с Android)
+    public var label: String {
+        switch self {
+        case .telemetry: return "Телеметрия"
+        case .neighborInfo: return "Соседи (Neighbor Info)"
+        case .storeForward: return "Хранение и пересылка"
+        case .externalNotification: return "Внешнее уведомление"
+        case .position: return "Позиционные биены"
+        }
+    }
+}
+
+/// Конфигурация модуля телеметрии (TelemetryConfig, module_config.proto).
+/// Кэш сессии: загружается get_module_config-запросом; редактирование —
+/// copy-modify-send (прошивка заменяет секцию целиком). Поля, отсутствующие
+/// в ответе рации, — proto3-default (0/false).
+public struct ModuleTelemetryConfig: Hashable {
+    public var deviceUpdateInterval: UInt32        /* 1, c; 0 = не рассылать */
+    public var environmentUpdateInterval: UInt32   /* 2, c */
+    public var environmentMeasurementEnabled: Bool /* 3 */
+    public var environmentScreenEnabled: Bool      /* 4 */
+    public var environmentDisplayFahrenheit: Bool  /* 5 */
+    public var airQualityEnabled: Bool             /* 6 */
+    public var airQualityInterval: UInt32          /* 7, c */
+    public var powerMeasurementEnabled: Bool       /* 8 */
+    public var powerUpdateInterval: UInt32         /* 9, c */
+    public var powerScreenEnabled: Bool            /* 10 */
+    public var healthMeasurementEnabled: Bool      /* 11 */
+    public var healthUpdateInterval: UInt32        /* 12, c */
+    public var healthScreenEnabled: Bool           /* 13 */
+    public var deviceTelemetryEnabled: Bool        /* 14 (прошивка ≥ 2.7.13) */
+    public var airQualityScreenEnabled: Bool       /* 15 (прошивка ≥ 2.7.18) */
+
+    public init(deviceUpdateInterval: UInt32 = 0, environmentUpdateInterval: UInt32 = 0,
+                environmentMeasurementEnabled: Bool = false, environmentScreenEnabled: Bool = false,
+                environmentDisplayFahrenheit: Bool = false, airQualityEnabled: Bool = false,
+                airQualityInterval: UInt32 = 0, powerMeasurementEnabled: Bool = false,
+                powerUpdateInterval: UInt32 = 0, powerScreenEnabled: Bool = false,
+                healthMeasurementEnabled: Bool = false, healthUpdateInterval: UInt32 = 0,
+                healthScreenEnabled: Bool = false, deviceTelemetryEnabled: Bool = false,
+                airQualityScreenEnabled: Bool = false) {
+        self.deviceUpdateInterval = deviceUpdateInterval
+        self.environmentUpdateInterval = environmentUpdateInterval
+        self.environmentMeasurementEnabled = environmentMeasurementEnabled
+        self.environmentScreenEnabled = environmentScreenEnabled
+        self.environmentDisplayFahrenheit = environmentDisplayFahrenheit
+        self.airQualityEnabled = airQualityEnabled
+        self.airQualityInterval = airQualityInterval
+        self.powerMeasurementEnabled = powerMeasurementEnabled
+        self.powerUpdateInterval = powerUpdateInterval
+        self.powerScreenEnabled = powerScreenEnabled
+        self.healthMeasurementEnabled = healthMeasurementEnabled
+        self.healthUpdateInterval = healthUpdateInterval
+        self.healthScreenEnabled = healthScreenEnabled
+        self.deviceTelemetryEnabled = deviceTelemetryEnabled
+        self.airQualityScreenEnabled = airQualityScreenEnabled
+    }
+}
+
+/// Конфигурация модуля «соседи» (NeighborInfoConfig, module_config.proto).
+/// Прошивка клампит updateInterval: < 14400 c (4 ч) → default 21600 c (6 ч).
+public struct ModuleNeighborInfoConfig: Hashable {
+    public var enabled: Bool            /* 1 */
+    public var updateInterval: UInt32   /* 2, c; минимум 14400 */
+    public var transmitOverLora: Bool   /* 3 */
+
+    public init(enabled: Bool = false, updateInterval: UInt32 = 0,
+                transmitOverLora: Bool = false) {
+        self.enabled = enabled
+        self.updateInterval = updateInterval
+        self.transmitOverLora = transmitOverLora
+    }
+}
+
+/// Конфигурация store-and-forward (StoreForwardConfig, module_config.proto)
+public struct ModuleStoreForwardConfig: Hashable {
+    public var enabled: Bool             /* 1 */
+    public var heartbeat: Bool           /* 2 */
+    public var records: UInt32           /* 3; 0 = 3/4 свободной PSRAM */
+    public var historyReturnMax: UInt32  /* 4; 0 = 25 */
+    public var historyReturnWindow: UInt32 /* 5, минут; 0 = 240 */
+    public var isServer: Bool            /* 6 */
+
+    public init(enabled: Bool = false, heartbeat: Bool = false, records: UInt32 = 0,
+                historyReturnMax: UInt32 = 0, historyReturnWindow: UInt32 = 0,
+                isServer: Bool = false) {
+        self.enabled = enabled
+        self.heartbeat = heartbeat
+        self.records = records
+        self.historyReturnMax = historyReturnMax
+        self.historyReturnWindow = historyReturnWindow
+        self.isServer = isServer
+    }
+}
+
+/// Конфигурация внешнего уведомления (ExternalNotificationConfig,
+/// module_config.proto): buzzer/вибро/звонок через GPIO или PWM.
+public struct ModuleExternalNotificationConfig: Hashable {
+    public var enabled: Bool               /* 1 */
+    public var outputMs: UInt32            /* 2, мс; default 1000 */
+    public var output: UInt32              /* 3, GPIO */
+    public var active: Bool                /* 4 */
+    public var alertMessage: Bool          /* 5 */
+    public var alertBell: Bool             /* 6 */
+    public var usePwm: Bool                /* 7 */
+    public var outputVibra: UInt32         /* 8, GPIO */
+    public var outputBuzzer: UInt32        /* 9, GPIO */
+    public var alertMessageVibra: Bool     /* 10 */
+    public var alertMessageBuzzer: Bool    /* 11 */
+    public var alertBellVibra: Bool        /* 12 */
+    public var alertBellBuzzer: Bool       /* 13 */
+    public var nagTimeout: UInt32          /* 14, c; 0 = без повтора */
+    public var useI2SAsBuzzer: Bool        /* 15 */
+
+    public init(enabled: Bool = false, outputMs: UInt32 = 0, output: UInt32 = 0,
+                active: Bool = false, alertMessage: Bool = false, alertBell: Bool = false,
+                usePwm: Bool = false, outputVibra: UInt32 = 0, outputBuzzer: UInt32 = 0,
+                alertMessageVibra: Bool = false, alertMessageBuzzer: Bool = false,
+                alertBellVibra: Bool = false, alertBellBuzzer: Bool = false,
+                nagTimeout: UInt32 = 0, useI2SAsBuzzer: Bool = false) {
+        self.enabled = enabled
+        self.outputMs = outputMs
+        self.output = output
+        self.active = active
+        self.alertMessage = alertMessage
+        self.alertBell = alertBell
+        self.usePwm = usePwm
+        self.outputVibra = outputVibra
+        self.outputBuzzer = outputBuzzer
+        self.alertMessageVibra = alertMessageVibra
+        self.alertMessageBuzzer = alertMessageBuzzer
+        self.alertBellVibra = alertBellVibra
+        self.alertBellBuzzer = alertBellBuzzer
+        self.nagTimeout = nagTimeout
+        self.useI2SAsBuzzer = useI2SAsBuzzer
+    }
+}
+
+/// Позиционные настройки рации (PositionConfig, config.proto — секция
+/// Config{position}, НЕ ModuleConfig). Кэш сессии: приходит из config-дампа
+/// и из ответа get_config{position}; редактирование — copy-modify-send
+/// (прошивка заменяет секцию целиком и перезагружается).
+public struct RadioPositionConfig: Hashable {
+    public var positionBroadcastSecs: UInt32          /* 1, c */
+    public var positionBroadcastSmartEnabled: Bool    /* 2 */
+    public var fixedPosition: Bool                    /* 3 */
+    public var gpsEnabled: Bool                       /* 4 */
+    public var gpsUpdateInterval: UInt32              /* 5, c */
+    public var gpsAttemptTime: UInt32                 /* 6, c */
+    public var positionFlags: UInt32                  /* 7, битовая маска PositionFlags */
+    public var rxGpio: UInt32                         /* 8 */
+    public var txGpio: UInt32                         /* 9 */
+    public var broadcastSmartMinimumDistance: UInt32  /* 10, м */
+    public var broadcastSmartMinimumIntervalSecs: UInt32 /* 11, c */
+    public var gpsEnGpio: UInt32                      /* 12 */
+    public var gpsMode: UInt32                        /* 13: 0=disabled, 1=enabled */
+
+    public init(positionBroadcastSecs: UInt32 = 0, positionBroadcastSmartEnabled: Bool = false,
+                fixedPosition: Bool = false, gpsEnabled: Bool = false,
+                gpsUpdateInterval: UInt32 = 0, gpsAttemptTime: UInt32 = 0,
+                positionFlags: UInt32 = 0, rxGpio: UInt32 = 0, txGpio: UInt32 = 0,
+                broadcastSmartMinimumDistance: UInt32 = 0,
+                broadcastSmartMinimumIntervalSecs: UInt32 = 0,
+                gpsEnGpio: UInt32 = 0, gpsMode: UInt32 = 0) {
+        self.positionBroadcastSecs = positionBroadcastSecs
+        self.positionBroadcastSmartEnabled = positionBroadcastSmartEnabled
+        self.fixedPosition = fixedPosition
+        self.gpsEnabled = gpsEnabled
+        self.gpsUpdateInterval = gpsUpdateInterval
+        self.gpsAttemptTime = gpsAttemptTime
+        self.positionFlags = positionFlags
+        self.rxGpio = rxGpio
+        self.txGpio = txGpio
+        self.broadcastSmartMinimumDistance = broadcastSmartMinimumDistance
+        self.broadcastSmartMinimumIntervalSecs = broadcastSmartMinimumIntervalSecs
+        self.gpsEnGpio = gpsEnGpio
+        self.gpsMode = gpsMode
     }
 }
 

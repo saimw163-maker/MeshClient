@@ -90,6 +90,29 @@ public final class MeshSession: ObservableObject {
     @Published public var pairingIsOpen = false
     /// Версия прошивки (из DeviceMetadata)
     @Published public var firmwareVersion: String?
+    /// Быстрые заготовки сообщений рации (CannedMessageModule): список,
+    /// распарсенный из строки через '|' (админ-поле рации, лимит ~200
+    /// символов). Кнопка «быстрый ответ» в чатах; редактирование — настройки
+    /// устройства. Кэш сессии: загружается get-запросом по требованию
+    @Published public private(set) var cannedMessages: [String] = []
+    /// Идёт загрузка/установка быстрых сообщений (UI: индикатор, блокировка)
+    @Published public private(set) var cannedMessagesBusy = false
+    /// Кэши конфигов модулей рации (AdminMessage{get_module_config_response}):
+    /// телеметрия / соседи / store-forward / внешнее уведомление. Загружаются
+    /// по требованию (refreshModuleConfig); сбрасываются при подключении
+    /// (config-дамп содержит только Config, не ModuleConfig). Редактирование —
+    /// copy-modify-send: set отправляет полную секцию (прошивка заменяет её
+    /// целиком и перезагружает рацию ~7 c после ACK)
+    @Published public private(set) var telemetryConfig: ModuleTelemetryConfig?
+    @Published public private(set) var neighborInfoConfig: ModuleNeighborInfoConfig?
+    @Published public private(set) var storeForwardConfig: ModuleStoreForwardConfig?
+    @Published public private(set) var externalNotificationConfig: ModuleExternalNotificationConfig?
+    /// Позиционные настройки (PositionConfig, config.proto): приходят из
+    /// config-дампа при подключении и из ответа get_config{position};
+    /// сбрасываются при подключении (дампа заполняет заново)
+    @Published public private(set) var positionConfig: RadioPositionConfig?
+    /// Идёт get/set конфига модуля (UI: индикатор, блокировка)
+    @Published public private(set) var moduleConfigBusy = false
     /// Сводная информация о подключённой рации (для панели «Устройство»)
     @Published public var deviceInfo = DeviceInfo()
     /// Узел, на который нужно отцентрировать карту (nil — вписать все узлы)
@@ -167,6 +190,25 @@ public final class MeshSession: ObservableObject {
     private var lastPositionMessages: [UInt32: (Int32, Int32, Date)] = [:]
     /// packetID → описание админ-запроса (для корреляции ACK/NAK на set_channel и пр.)
     private var adminRequests: [UInt32: String] = [:]
+    /// packetID ожидающего ответа get_canned (корреляция ADMIN_APP-ответа)
+    private var pendingCannedGet: UInt32?
+    /// Таймер ожидания ответа на get_canned (страховка: рация может не
+    /// ответить — старая прошивка без модуля; UI не должен висеть в «загрузке»)
+    private var cannedGetTimeoutTask: Task<Void, Never>?
+    /// packetID установки быстрых сообщений (ожидание ACK/NAK в adminRequests)
+    private var pendingCannedSet: UInt32?
+    /// packetID ожидающего ответа get_module_config/get_config (корреляция
+    /// ADMIN_APP-ответа по kind секции; один get одновременно)
+    private var pendingModuleGet: (packetID: UInt32, kind: ModuleConfigKind)?
+    /// Таймер ожидания ответа на get конфига модуля (страховка: рация может
+    /// не ответить — UI не должен висеть в «загрузке»)
+    private var moduleGetTimeoutTask: Task<Void, Never>?
+    /// packetID ожидания ACK/NAK установки конфига модуля (в adminRequests)
+    private var pendingModuleSet: (packetID: UInt32, kind: ModuleConfigKind)?
+    /// Отложенный best-effort перезапрос модуля после ACK: прошивка может
+    /// клампит значения (neighbor_info < 4 ч → 6 ч); ответ обычно приходит
+    /// до перезагрузки (~7 c). При обрыве — отменяется
+    private var moduleSetRefreshTask: Task<Void, Never>?
     /// packetID реакции → (ключ разговора, id целевого сообщения) — доставка
     private var reactionPackets: [UInt32: (convKey: String, targetID: UInt32)] = [:]
     /// packetID операции над нодой → (kind, узел): rollback/commit по ACK/NAK
@@ -1020,6 +1062,496 @@ public final class MeshSession: ObservableObject {
                        description: "remove_fixed_position")
     }
 
+    // MARK: Быстрые сообщения (CannedMessageModule)
+
+    /// Запросить быстрые заготовки сообщений рации:
+    /// AdminMessage{get_canned_message_module_messages_request} через MeshC.
+    /// Ответ — ADMIN_APP-пакет с полем 11 (строка через '|'); ACK/NAK по
+    /// request_id приходит отдельным ROUTING-пакетом (в adminRequests не
+    /// регистрируем: результат — сам payload-ответ, а не статус канала).
+    /// Страховка по таймауту — 10 секунд (рация может не ответить).
+    public func refreshCannedMessages() {
+        guard state == .connected, myNodeNum != 0 else {
+            lastError = "Рация не подключена"
+            return
+        }
+        guard !cannedMessagesBusy, pendingCannedSet == nil else { return }
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+        let n = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+            Int(meshc_enc_admin_get_canned_messages(ptr.baseAddress!, ptr.count,
+                                                    packetID, myNodeNum))
+        }
+        guard n > 0 else {
+            lastError = "MeshC: ошибка кодирования get_canned"
+            return
+        }
+        pendingCannedGet = packetID
+        cannedMessagesBusy = true
+        ble.send(Data(buf.prefix(n)))
+        Diagnostics.log("admin: get_canned_messages packet=\(packetID) [MeshC]")
+        cannedGetTimeoutTask?.cancel()
+        cannedGetTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.pendingCannedGet == packetID else { return }
+                self.pendingCannedGet = nil
+                self.cannedMessagesBusy = false
+                self.statusText = "Быстрые сообщения: рация не ответила"
+                Diagnostics.log("MeshSession: get_canned — таймаут ожидания ответа [MeshC]")
+            }
+        }
+    }
+
+    /// Установить быстрые сообщения: join('|') →
+    /// AdminMessage{set_canned_message_module_messages} через MeshC →
+    /// дождаться ACK/NAK по request_id (механизм adminRequests; статус —
+    /// свой, не «Канал сохранён»). Пустой список — явная команда «очистить»
+    /// (энкодер всегда пишет поле 36, даже с пустой строкой).
+    /// Config-перезапрос не нужен: canned messages не входят в config-дамп.
+    public func setCannedMessages(_ messages: [String]) {
+        guard state == .connected, myNodeNum != 0 else {
+            lastError = "Рация не подключена"
+            return
+        }
+        guard !cannedMessagesBusy, pendingCannedSet == nil else { return }
+        let joined = messages.joined(separator: "|")
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        let bytes = Array(joined.utf8)
+        // Прошивка хранит messages в char[201]: 200 БАЙТ + NUL (ревью P1.2).
+        // Строка длиннее обрезается strncpy без NUL (UB прошивки) и рвётся
+        // посередине UTF-8. Жёсткий лимит на уровне сессии; UI предупреждает
+        // о суммарной длине в БАЙТАХ.
+        guard bytes.count <= 200 else {
+            lastError = "Слишком длинно: рация хранит не более 200 байт (у вас \(bytes.count))"
+            Diagnostics.log("MeshSession: set_canned отклонён — \(bytes.count) байт > 200 [MeshC]")
+            return
+        }
+        var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+        let n = bytes.withUnsafeBufferPointer { msgBuf -> Int in
+            buf.withUnsafeMutableBufferPointer { ptr -> Int in
+                Int(meshc_enc_admin_set_canned_messages(ptr.baseAddress!, ptr.count,
+                                                        packetID, myNodeNum,
+                                                        msgBuf.baseAddress, msgBuf.count))
+            }
+        }
+        guard n > 0 else {
+            lastError = "MeshC: ошибка кодирования set_canned"
+            return
+        }
+        adminRequests[packetID] = "быстрые сообщения"
+        pendingCannedSet = packetID
+        cannedMessagesBusy = true
+        ble.send(Data(buf.prefix(n)))
+        Diagnostics.log("admin: set_canned_messages (\(messages.count) шт., \(bytes.count) байт) [MeshC]")
+        statusText = "Сохраняю быстрые сообщения на рации…"
+    }
+
+    /// ADMIN_APP-ответ с canned messages (AdminMessage{11: string}):
+    /// строка через '|' → список; пустые элементы отбрасываются (хвостовой
+    /// разделитель или пустой список рации). Ответ может прийти и после
+    /// таймаута get-запроса — список всё равно обновляем (данные валидны).
+    private func applyCannedMessagesResponse(_ evt: MeshcFromRadioEvent) {
+        var e = evt // изменяемая копия для C-аксессора
+        cannedGetTimeoutTask?.cancel()
+        cannedGetTimeoutTask = nil
+        pendingCannedGet = nil
+        let raw = cString(Int(MESHC_MAX_CANNED_LEN)) {
+            meshc_evt_canned_messages(&e, $0, Int(MESHC_MAX_CANNED_LEN))
+        }
+        cannedMessages = raw.split(separator: "|", omittingEmptySubsequences: true)
+            .map(String.init)
+        if pendingCannedSet == nil {
+            cannedMessagesBusy = false
+            statusText = "Быстрые сообщения загружены"
+        }
+        Diagnostics.log("admin: быстрые сообщения загружены (\(cannedMessages.count) шт.) [MeshC]")
+    }
+
+    // MARK: Конфигурации модулей (ModuleConfig / PositionConfig)
+
+    /// Запросить конфиг модуля рации: для четырёх модулей —
+    /// AdminMessage{get_module_config_request} через MeshC (ответ — полная
+    /// секция в AdminMessage{8}); для позиции — AdminMessage{get_config_request:
+    /// POSITION_CONFIG} (PositionConfig живёт в config.proto, ответ —
+    /// AdminMessage{6: Config{position}}). Ответ может прийти и после
+    /// таймаута — кэш всё равно обновляем (данные валидны). Страховка по
+    /// таймауту — 10 секунд (рация может не ответить).
+    public func refreshModuleConfig(_ kind: ModuleConfigKind) {
+        guard state == .connected, myNodeNum != 0 else {
+            lastError = "Рация не подключена"
+            return
+        }
+        guard !moduleConfigBusy, pendingModuleSet == nil else { return }
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+        let n = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+            switch kind {
+            case .telemetry:
+                return Int(meshc_enc_admin_get_module_config(ptr.baseAddress!, ptr.count,
+                                                             packetID, myNodeNum,
+                                                             MESHC_MC_TELEMETRY_CONFIG))
+            case .neighborInfo:
+                return Int(meshc_enc_admin_get_module_config(ptr.baseAddress!, ptr.count,
+                                                             packetID, myNodeNum,
+                                                             MESHC_MC_NEIGHBORINFO_CONFIG))
+            case .storeForward:
+                return Int(meshc_enc_admin_get_module_config(ptr.baseAddress!, ptr.count,
+                                                             packetID, myNodeNum,
+                                                             MESHC_MC_STOREFORWARD_CONFIG))
+            case .externalNotification:
+                return Int(meshc_enc_admin_get_module_config(ptr.baseAddress!, ptr.count,
+                                                             packetID, myNodeNum,
+                                                             MESHC_MC_EXTNOTIF_CONFIG))
+            case .position:
+                return Int(meshc_enc_admin_get_position_config(ptr.baseAddress!, ptr.count,
+                                                               packetID, myNodeNum))
+            }
+        }
+        guard n > 0 else {
+            lastError = "MeshC: ошибка кодирования get для \(kind.label)"
+            return
+        }
+        pendingModuleGet = (packetID, kind)
+        moduleConfigBusy = true
+        ble.send(Data(buf.prefix(n)))
+        Diagnostics.log("admin: get_module_config \(kind.label) packet=\(packetID) [MeshC]")
+        moduleGetTimeoutTask?.cancel()
+        moduleGetTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.pendingModuleGet?.packetID == packetID else { return }
+                self.pendingModuleGet = nil
+                self.moduleConfigBusy = false
+                self.statusText = "\(kind.label): рация не ответила"
+                Diagnostics.log("MeshSession: get_module_config \(kind.label) — таймаут ожидания ответа [MeshC]")
+            }
+        }
+    }
+
+    /// Отправка уже закодированных байт установки конфига модуля + корреляция
+    /// ACK/NAK (паттерн sendAdminBytes, но без scheduleConfigRefresh:
+    /// ModuleConfig не входит в config-дамп; вместо него после ACK —
+    /// best-effort перезапрос модуля, см. scheduleModuleSetRefresh)
+    private func sendModuleSetBytes(_ data: Data, packetID: UInt32, kind: ModuleConfigKind) {
+        adminRequests[packetID] = "модуль \(kind.label)"
+        pendingModuleSet = (packetID, kind)
+        moduleConfigBusy = true
+        ble.send(data)
+        Diagnostics.log("admin: set_module_config \(kind.label) packet=\(packetID) [MeshC]")
+        statusText = "Сохраняю \(kind.label) на рации…"
+    }
+
+    /// Установка конфига модуля: полная секция (copy-modify-send — черновик
+    /// UI инициализируется из кэша сессии) → AdminMessage{set_module_config}
+    /// → ACK/NAK по request_id. Прошивка заменяет секцию целиком и
+    /// перезагружает рацию (~7 c после ACK; BLE-обрыв → авто-reconnect).
+    /// Требует загруженного кэша (иначе сеттер не может собрать полную секцию).
+    public func setTelemetryConfig(_ cfg: ModuleTelemetryConfig) {
+        guard telemetryConfig != nil else {
+            lastError = "Конфигурация телеметрии ещё не загружена — «Обновить с рации»"
+            return
+        }
+        guard state == .connected, myNodeNum != 0 else {
+            lastError = "Рация не подключена"
+            return
+        }
+        guard !moduleConfigBusy, pendingModuleSet == nil else { return }
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+        let n = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+            var t = MeshcAdminTelemetry()
+            t.packet_id = packetID
+            t.my_node_num = myNodeNum
+            t.device_update_interval = cfg.deviceUpdateInterval
+            t.environment_update_interval = cfg.environmentUpdateInterval
+            t.environment_measurement_enabled = cfg.environmentMeasurementEnabled
+            t.environment_screen_enabled = cfg.environmentScreenEnabled
+            t.environment_display_fahrenheit = cfg.environmentDisplayFahrenheit
+            t.air_quality_enabled = cfg.airQualityEnabled
+            t.air_quality_interval = cfg.airQualityInterval
+            t.power_measurement_enabled = cfg.powerMeasurementEnabled
+            t.power_update_interval = cfg.powerUpdateInterval
+            t.power_screen_enabled = cfg.powerScreenEnabled
+            t.health_measurement_enabled = cfg.healthMeasurementEnabled
+            t.health_update_interval = cfg.healthUpdateInterval
+            t.health_screen_enabled = cfg.healthScreenEnabled
+            t.device_telemetry_enabled = cfg.deviceTelemetryEnabled
+            t.air_quality_screen_enabled = cfg.airQualityScreenEnabled
+            return Int(meshc_enc_admin_set_telemetry(ptr.baseAddress!, ptr.count, &t))
+        }
+        guard n > 0 else {
+            lastError = "MeshC: ошибка кодирования set telemetry"
+            return
+        }
+        sendModuleSetBytes(Data(buf.prefix(n)), packetID: packetID, kind: .telemetry)
+    }
+
+    /// Установка конфига «соседи» (NeighborInfoConfig). Прошивка клампит
+    /// updateInterval < 14400 c → 21600 c (предупреждение — в UI).
+    public func setNeighborInfoConfig(_ cfg: ModuleNeighborInfoConfig) {
+        guard neighborInfoConfig != nil else {
+            lastError = "Конфигурация Neighbor Info ещё не загружена — «Обновить с рации»"
+            return
+        }
+        guard state == .connected, myNodeNum != 0 else {
+            lastError = "Рация не подключена"
+            return
+        }
+        guard !moduleConfigBusy, pendingModuleSet == nil else { return }
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+        let n = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+            var ni = MeshcAdminNeighborInfo()
+            ni.packet_id = packetID
+            ni.my_node_num = myNodeNum
+            ni.enabled = cfg.enabled
+            ni.update_interval = cfg.updateInterval
+            ni.transmit_over_lora = cfg.transmitOverLora
+            return Int(meshc_enc_admin_set_neighbor_info(ptr.baseAddress!, ptr.count, &ni))
+        }
+        guard n > 0 else {
+            lastError = "MeshC: ошибка кодирования set neighbor_info"
+            return
+        }
+        sendModuleSetBytes(Data(buf.prefix(n)), packetID: packetID, kind: .neighborInfo)
+    }
+
+    /// Установка конфига store-and-forward (StoreForwardConfig)
+    public func setStoreForwardConfig(_ cfg: ModuleStoreForwardConfig) {
+        guard storeForwardConfig != nil else {
+            lastError = "Конфигурация Store & Forward ещё не загружена — «Обновить с рации»"
+            return
+        }
+        guard state == .connected, myNodeNum != 0 else {
+            lastError = "Рация не подключена"
+            return
+        }
+        guard !moduleConfigBusy, pendingModuleSet == nil else { return }
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+        let n = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+            var sf = MeshcAdminStoreForward()
+            sf.packet_id = packetID
+            sf.my_node_num = myNodeNum
+            sf.enabled = cfg.enabled
+            sf.heartbeat = cfg.heartbeat
+            sf.records = cfg.records
+            sf.history_return_max = cfg.historyReturnMax
+            sf.history_return_window = cfg.historyReturnWindow
+            sf.is_server = cfg.isServer
+            return Int(meshc_enc_admin_set_store_forward(ptr.baseAddress!, ptr.count, &sf))
+        }
+        guard n > 0 else {
+            lastError = "MeshC: ошибка кодирования set store_forward"
+            return
+        }
+        sendModuleSetBytes(Data(buf.prefix(n)), packetID: packetID, kind: .storeForward)
+    }
+
+    /// Установка конфига внешнего уведомления (ExternalNotificationConfig)
+    public func setExternalNotificationConfig(_ cfg: ModuleExternalNotificationConfig) {
+        guard externalNotificationConfig != nil else {
+            lastError = "Конфигурация внешнего уведомления ещё не загружена — «Обновить с рации»"
+            return
+        }
+        guard state == .connected, myNodeNum != 0 else {
+            lastError = "Рация не подключена"
+            return
+        }
+        guard !moduleConfigBusy, pendingModuleSet == nil else { return }
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+        let n = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+            var en = MeshcAdminExternalNotification()
+            en.packet_id = packetID
+            en.my_node_num = myNodeNum
+            en.enabled = cfg.enabled
+            en.output_ms = cfg.outputMs
+            en.output = cfg.output
+            en.active = cfg.active
+            en.alert_message = cfg.alertMessage
+            en.alert_bell = cfg.alertBell
+            en.use_pwm = cfg.usePwm
+            en.output_vibra = cfg.outputVibra
+            en.output_buzzer = cfg.outputBuzzer
+            en.alert_message_vibra = cfg.alertMessageVibra
+            en.alert_message_buzzer = cfg.alertMessageBuzzer
+            en.alert_bell_vibra = cfg.alertBellVibra
+            en.alert_bell_buzzer = cfg.alertBellBuzzer
+            en.nag_timeout = cfg.nagTimeout
+            en.use_i2s_as_buzzer = cfg.useI2SAsBuzzer
+            return Int(meshc_enc_admin_set_external_notification(ptr.baseAddress!, ptr.count, &en))
+        }
+        guard n > 0 else {
+            lastError = "MeshC: ошибка кодирования set external_notification"
+            return
+        }
+        sendModuleSetBytes(Data(buf.prefix(n)), packetID: packetID, kind: .externalNotification)
+    }
+
+    /// Установка позиционных настроек (PositionConfig, config.proto):
+    /// AdminMessage{set_config: Config{position}} — полная секция
+    /// (copy-modify-send). Прошивка заменяет секцию и перезагружает рацию.
+    public func setPositionConfig(_ cfg: RadioPositionConfig) {
+        guard positionConfig != nil else {
+            lastError = "Позиционные настройки ещё не загружены — «Обновить с рации»"
+            return
+        }
+        guard state == .connected, myNodeNum != 0 else {
+            lastError = "Рация не подключена"
+            return
+        }
+        guard !moduleConfigBusy, pendingModuleSet == nil else { return }
+        let packetID = UInt32.random(in: 1...UInt32.max)
+        var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+        let n = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+            var p = MeshcAdminPositionConfig()
+            p.packet_id = packetID
+            p.my_node_num = myNodeNum
+            p.position_broadcast_secs = cfg.positionBroadcastSecs
+            p.position_broadcast_smart_enabled = cfg.positionBroadcastSmartEnabled
+            p.fixed_position = cfg.fixedPosition
+            p.gps_enabled = cfg.gpsEnabled
+            p.gps_update_interval = cfg.gpsUpdateInterval
+            p.gps_attempt_time = cfg.gpsAttemptTime
+            p.position_flags = cfg.positionFlags
+            p.rx_gpio = cfg.rxGpio
+            p.tx_gpio = cfg.txGpio
+            p.broadcast_smart_minimum_distance = cfg.broadcastSmartMinimumDistance
+            p.broadcast_smart_minimum_interval_secs = cfg.broadcastSmartMinimumIntervalSecs
+            p.gps_en_gpio = cfg.gpsEnGpio
+            p.gps_mode = cfg.gpsMode
+            return Int(meshc_enc_admin_set_position_config(ptr.baseAddress!, ptr.count, &p))
+        }
+        guard n > 0 else {
+            lastError = "MeshC: ошибка кодирования set position_config"
+            return
+        }
+        sendModuleSetBytes(Data(buf.prefix(n)), packetID: packetID, kind: .position)
+    }
+
+    /// ADMIN_APP-ответ с конфигом модуля (AdminMessage{8: ModuleConfig}):
+    /// секция определяется тегом oneof (evt.mc_module). Кэш обновляется
+    /// всегда (данные валидны, даже если get-таймаут уже сработал); pending
+    /// и busy снимаются, если секция соответствует ожидавшему get.
+    private func applyModuleConfigResponse(_ evt: MeshcFromRadioEvent) {
+        let kind: ModuleConfigKind
+        switch evt.mc_module {
+        case Int32(MESHC_MC_TELEMETRY_CONFIG):
+            telemetryConfig = ModuleTelemetryConfig(
+                deviceUpdateInterval: evt.mc_tel_device_update_interval == UInt32.max ? 0 : evt.mc_tel_device_update_interval,
+                environmentUpdateInterval: evt.mc_tel_environment_update_interval == UInt32.max ? 0 : evt.mc_tel_environment_update_interval,
+                environmentMeasurementEnabled: evt.mc_tel_environment_measurement_enabled,
+                environmentScreenEnabled: evt.mc_tel_environment_screen_enabled,
+                environmentDisplayFahrenheit: evt.mc_tel_environment_display_fahrenheit,
+                airQualityEnabled: evt.mc_tel_air_quality_enabled,
+                airQualityInterval: evt.mc_tel_air_quality_interval == UInt32.max ? 0 : evt.mc_tel_air_quality_interval,
+                powerMeasurementEnabled: evt.mc_tel_power_measurement_enabled,
+                powerUpdateInterval: evt.mc_tel_power_update_interval == UInt32.max ? 0 : evt.mc_tel_power_update_interval,
+                powerScreenEnabled: evt.mc_tel_power_screen_enabled,
+                healthMeasurementEnabled: evt.mc_tel_health_measurement_enabled,
+                healthUpdateInterval: evt.mc_tel_health_update_interval == UInt32.max ? 0 : evt.mc_tel_health_update_interval,
+                healthScreenEnabled: evt.mc_tel_health_screen_enabled,
+                deviceTelemetryEnabled: evt.mc_tel_device_telemetry_enabled,
+                airQualityScreenEnabled: evt.mc_tel_air_quality_screen_enabled)
+            kind = .telemetry
+        case Int32(MESHC_MC_NEIGHBORINFO_CONFIG):
+            neighborInfoConfig = ModuleNeighborInfoConfig(
+                enabled: evt.mc_ni_enabled,
+                updateInterval: evt.mc_ni_update_interval == UInt32.max ? 0 : evt.mc_ni_update_interval,
+                transmitOverLora: evt.mc_ni_transmit_over_lora)
+            kind = .neighborInfo
+        case Int32(MESHC_MC_STOREFORWARD_CONFIG):
+            storeForwardConfig = ModuleStoreForwardConfig(
+                enabled: evt.mc_sf_enabled,
+                heartbeat: evt.mc_sf_heartbeat,
+                records: evt.mc_sf_records == UInt32.max ? 0 : evt.mc_sf_records,
+                historyReturnMax: evt.mc_sf_history_return_max == UInt32.max ? 0 : evt.mc_sf_history_return_max,
+                historyReturnWindow: evt.mc_sf_history_return_window == UInt32.max ? 0 : evt.mc_sf_history_return_window,
+                isServer: evt.mc_sf_is_server)
+            kind = .storeForward
+        case Int32(MESHC_MC_EXTNOTIF_CONFIG):
+            externalNotificationConfig = ModuleExternalNotificationConfig(
+                enabled: evt.mc_en_enabled,
+                outputMs: evt.mc_en_output_ms == UInt32.max ? 0 : evt.mc_en_output_ms,
+                output: evt.mc_en_output == UInt32.max ? 0 : evt.mc_en_output,
+                active: evt.mc_en_active,
+                alertMessage: evt.mc_en_alert_message,
+                alertBell: evt.mc_en_alert_bell,
+                usePwm: evt.mc_en_use_pwm,
+                outputVibra: evt.mc_en_output_vibra == UInt32.max ? 0 : evt.mc_en_output_vibra,
+                outputBuzzer: evt.mc_en_output_buzzer == UInt32.max ? 0 : evt.mc_en_output_buzzer,
+                alertMessageVibra: evt.mc_en_alert_message_vibra,
+                alertMessageBuzzer: evt.mc_en_alert_message_buzzer,
+                alertBellVibra: evt.mc_en_alert_bell_vibra,
+                alertBellBuzzer: evt.mc_en_alert_bell_buzzer,
+                nagTimeout: evt.mc_en_nag_timeout == UInt32.max ? 0 : evt.mc_en_nag_timeout,
+                useI2SAsBuzzer: evt.mc_en_use_i2s_as_buzzer)
+            kind = .externalNotification
+        default:
+            return /* неизвестный модуль — кэш не трогаем */
+        }
+        Diagnostics.log("admin: конфиг модуля \(kind.label) загружен [MeshC]")
+        if pendingModuleGet?.kind == kind {
+            // Таймер гасим ТОЛЬКО для того запроса, на который пришёл ответ
+            // (ревью P1.4: безусловный cancel проглатывал таймер нового get,
+            // если приходил запоздалый ответ старого — busy мог зависнуть)
+            moduleGetTimeoutTask?.cancel()
+            moduleGetTimeoutTask = nil
+            pendingModuleGet = nil
+            moduleConfigBusy = false
+            statusText = "\(kind.label): конфигурация получена"
+        }
+    }
+
+    /// Ответ/дамп с PositionConfig (AdminMessage{6: Config{position}} или
+    /// FromRadio.config): кэш обновляется всегда; pending get-запроса
+    /// снимается, если это был именно он. Вызывается и из config-дампа
+    /// (MESHC_EVT_CONFIG) — при подключении секция приходит без запроса.
+    private func applyPositionConfigResponse(_ evt: MeshcFromRadioEvent) {
+        positionConfig = RadioPositionConfig(
+            positionBroadcastSecs: evt.pos_cfg_broadcast_secs == UInt32.max ? 0 : evt.pos_cfg_broadcast_secs,
+            positionBroadcastSmartEnabled: evt.pos_cfg_smart_enabled,
+            fixedPosition: evt.pos_cfg_fixed_position,
+            gpsEnabled: evt.pos_cfg_gps_enabled,
+            gpsUpdateInterval: evt.pos_cfg_gps_update_interval == UInt32.max ? 0 : evt.pos_cfg_gps_update_interval,
+            gpsAttemptTime: evt.pos_cfg_gps_attempt_time == UInt32.max ? 0 : evt.pos_cfg_gps_attempt_time,
+            positionFlags: evt.pos_cfg_position_flags == UInt32.max ? 0 : evt.pos_cfg_position_flags,
+            rxGpio: evt.pos_cfg_rx_gpio == UInt32.max ? 0 : evt.pos_cfg_rx_gpio,
+            txGpio: evt.pos_cfg_tx_gpio == UInt32.max ? 0 : evt.pos_cfg_tx_gpio,
+            broadcastSmartMinimumDistance: evt.pos_cfg_smart_min_distance == UInt32.max ? 0 : evt.pos_cfg_smart_min_distance,
+            broadcastSmartMinimumIntervalSecs: evt.pos_cfg_smart_min_interval_secs == UInt32.max ? 0 : evt.pos_cfg_smart_min_interval_secs,
+            gpsEnGpio: evt.pos_cfg_gps_en_gpio == UInt32.max ? 0 : evt.pos_cfg_gps_en_gpio,
+            gpsMode: evt.pos_cfg_gps_mode == UInt32.max ? 0 : evt.pos_cfg_gps_mode)
+        Diagnostics.log("admin: позиционные настройки загружены (broadcast=\(positionConfig?.positionBroadcastSecs ?? 0) c) [MeshC]")
+        if pendingModuleGet?.kind == .position {
+            moduleGetTimeoutTask?.cancel()
+            moduleGetTimeoutTask = nil
+            pendingModuleGet = nil
+            moduleConfigBusy = false
+            statusText = "Позиционные настройки загружены"
+        }
+    }
+
+    /// Best-effort перезапрос модуля после ACK установки: прошивка могла
+    /// клампит значения; ответ обычно приходит до перезагрузки (~7 c).
+    /// При обрыве соединения отменяется (pending чистит failPendingOnDisconnect).
+    private func scheduleModuleSetRefresh(_ kind: ModuleConfigKind) {
+        moduleSetRefreshTask?.cancel()
+        moduleSetRefreshTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.moduleSetRefreshTask = nil
+                self.refreshModuleConfig(kind)
+            }
+        }
+    }
+
     // MARK: Управление нодами (избранное / игнор / mute / удаление)
 
     /// Вид операции над нодой (для корреляции ACK/NAK и отката)
@@ -1254,6 +1786,21 @@ public final class MeshSession: ObservableObject {
             bluetoothInfo = nil
             loraInfo = nil
             positionFixed = nil
+            // Кэши конфигов модулей — сброс (как bluetooth/lora: состояние
+            // другой рации не наследуем; positionConfig дампа заполнит
+            // заново, модульные — по требованию UI)
+            telemetryConfig = nil
+            neighborInfoConfig = nil
+            storeForwardConfig = nil
+            externalNotificationConfig = nil
+            positionConfig = nil
+            moduleConfigBusy = false
+            pendingModuleGet = nil
+            moduleGetTimeoutTask?.cancel()
+            moduleGetTimeoutTask = nil
+            pendingModuleSet = nil
+            moduleSetRefreshTask?.cancel()
+            moduleSetRefreshTask = nil
             ownHwLogged = false
             requestConfig()
             statusText = "Подключено. Запрашиваю базу узлов…"
@@ -1662,6 +2209,11 @@ public final class MeshSession: ObservableObject {
                 // выключен)
                 Diagnostics.log("MeshSession: config position, fixed=\(evt.position_fixed != 0) [MeshC]")
             }
+            // PositionConfig из дампа — кэш позиционных настроек
+            // (та же секция, что в ответе get_config{position})
+            if evt.has_pos_config {
+                applyPositionConfigResponse(evt)
+            }
 
         case MESHC_EVT_METADATA:
             let fw = cString(32) { meshc_evt_firmware_version(&evt, $0, 32) }
@@ -1764,6 +2316,36 @@ public final class MeshSession: ObservableObject {
             }
             if let adminDesc = adminRequests[requestID] {
                 adminRequests.removeValue(forKey: requestID)
+                // Конфиги модулей: свой текст статуса (рация перезагружается
+                // после установки — не «Канал сохранён»)
+                if let ms = pendingModuleSet, requestID == ms.packetID {
+                    pendingModuleSet = nil
+                    moduleConfigBusy = false
+                    if let errorReason, errorReason != 0 {
+                        Diagnostics.log("admin NAK (\(ms.kind.label)): \(routingErrorText(errorReason)) [MeshC]")
+                        lastError = "Рация отклонила \(ms.kind.label): \(routingErrorText(errorReason))"
+                        statusText = "Ошибка сохранения: \(ms.kind.label)"
+                    } else {
+                        Diagnostics.log("admin ACK (\(ms.kind.label)) [MeshC]")
+                        statusText = "\(ms.kind.label): сохранено — рация скоро перезагрузится"
+                        scheduleModuleSetRefresh(ms.kind)
+                    }
+                    return
+                }
+                // Быстрые сообщения: свой текст статуса (не «Канал сохранён»)
+                if requestID == pendingCannedSet {
+                    pendingCannedSet = nil
+                    cannedMessagesBusy = false
+                    if let errorReason, errorReason != 0 {
+                        Diagnostics.log("admin NAK (быстрые сообщения): \(routingErrorText(errorReason)) [MeshC]")
+                        lastError = "Рация отклонила быстрые сообщения: \(routingErrorText(errorReason))"
+                        statusText = "Ошибка сохранения быстрых сообщений"
+                    } else {
+                        Diagnostics.log("admin ACK (быстрые сообщения) [MeshC]")
+                        statusText = "Быстрые сообщения сохранены"
+                    }
+                    return
+                }
                 if let errorReason, errorReason != 0 {
                     Diagnostics.log("admin NAK (\(adminDesc)): \(routingErrorText(errorReason)) [MeshC]")
                     lastError = "Рация отклонила настройку (\(adminDesc)): \(routingErrorText(errorReason))"
@@ -1931,6 +2513,29 @@ public final class MeshSession: ObservableObject {
 
         case UInt32(MESHC_PORT_ADMIN):
             Diagnostics.log("admin response: \(evt.pkt_payload_len) bytes [MeshC]")
+            // Защитный гейт (ревью P1.3): admin-payload-ответы (поля 11/8/6)
+            // применяем только от своей рации (pkt_from == myNodeNum; 0 —
+            // прошивка без номера узла). AdminMessage маршрутизируется по
+            // mesh: чужая нода может прислать такой пакет — применение
+            // отравило бы кэш, а последующий copy-modify-send записал бы
+            // отравленную секцию на рацию.
+            if evt.pkt_from == myNodeNum || evt.pkt_from == 0 {
+                // AdminMessage{get_canned_message_module_messages_response=11}:
+                // строка быстрых сообщений через '|'
+                if evt.has_canned_messages {
+                    applyCannedMessagesResponse(evt)
+                }
+                // AdminMessage{get_module_config_response=8}: секция модуля
+                if evt.mc_present {
+                    applyModuleConfigResponse(evt)
+                }
+                // AdminMessage{get_config_response=6}: секция position
+                if evt.has_pos_config {
+                    applyPositionConfigResponse(evt)
+                }
+            } else {
+                Diagnostics.log("MeshSession: admin-ответ от ноды \(evt.pkt_from) проигнорирован (ожидали \(myNodeNum)) [MeshC]")
+            }
 
         default:
             if evt.pkt_portnum != 0, evt.pkt_portnum != UInt32(MESHC_PORT_NODEINFO) {
@@ -2544,6 +3149,24 @@ public final class MeshSession: ObservableObject {
     /// помечаем failed и чистим реестры корреляции (иначе утечки и
     /// зависшие статусы реакций/админ-запросов/операций над нодами)
     private func failPendingOnDisconnect() {
+        // Быстрые сообщения: отложенные get/set уже не дождутся ответа —
+        // снимаем pending-состояние и таймер (кэш списка остаётся: при
+        // переподключении UI перезапросит по требованию)
+        cannedGetTimeoutTask?.cancel()
+        cannedGetTimeoutTask = nil
+        pendingCannedGet = nil
+        pendingCannedSet = nil
+        cannedMessagesBusy = false
+        // Конфиги модулей: отложенные get/set уже не дождутся ответа —
+        // снимаем pending-состояние и таймеры (кэши сбросит следующее
+        // подключение: состояние другой рации не наследуем)
+        moduleGetTimeoutTask?.cancel()
+        moduleGetTimeoutTask = nil
+        moduleSetRefreshTask?.cancel()
+        moduleSetRefreshTask = nil
+        pendingModuleGet = nil
+        pendingModuleSet = nil
+        moduleConfigBusy = false
         guard !pendingAcks.isEmpty || !reactionPackets.isEmpty
             || !adminRequests.isEmpty || !nodeOps.isEmpty else { return }
         Diagnostics.log("MeshSession: обрыв — \(pendingAcks.count) ждут ACK, \(reactionPackets.count) реакций, \(adminRequests.count) admin, \(nodeOps.count) nodeOps → failed")

@@ -3,7 +3,169 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 проект следует [семантическому версионированию](https://semver.org/lang/ru/).
 
-## [Unreleased]
+## [0.10.0] — 2026-12-22
+
+### Добавлено
+- **Быстрые сообщения (CannedMessageModule) — macOS + Android**: чтение и
+  установка заготовок сообщений рации + кнопка «быстрый ответ» в чатах.
+  Заготовки хранятся на рации одной строкой через '|' (admin-поле, лимит
+  прошивки ~200 символов). Протокол:
+  `AdminMessage{get_canned_message_module_messages_request=10}` — запрос
+  (ответ — ADMIN_APP-пакет с полем 11, строка через '|'; ACK/NAK по
+  request_id, как у всех admin-запросов с want_response),
+  `AdminMessage{set_canned_message_module_messages=36}` — установка полной
+  новой строки (рация отвечает HANDLED — ACK/NAK). MeshC: энкодеры get/set
+  (set кодирует поле 36 ВСЕГДА, даже с пустой строкой — протокольно-
+  корректная передача «пустого списка»; прошивка v2.8.x на пустую строку —
+  no-op: список не очищается, поэтому UI очистку не обещает, а кнопка
+  «Сохранить» при пустом черновике неактивна), декод ADMIN_APP-ответа
+  (поле 11; незнакомые поля
+  AdminMessage молча пропускаются, строка обрезается до буфера события),
+  строковый аксессор с cap-гаардом (паттерн P-S1), JSON-ключ
+  `canned_messages` для JNI-моста. Сессии (логика 1:1): состояние
+  `cannedMessages` (список, распарсенный из строки '|'; пустые элементы
+  отбрасываются) и флаг загрузки; `refreshCannedMessages()` — get +
+  страховочный таймаут 10 с («рация не ответила»); `setCannedMessages()` —
+  join('|') → set → ACK/NAK через механизм adminRequests со своим статусом
+  («Быстрые сообщения сохранены» вместо «Канал сохранён», NAK — ошибка в
+  lastError); pending-состояние и таймер снимаются при обрыве соединения.
+  Сессия жёстко ограничивает строку быстрых сообщений 200 БАЙТАМИ (прошивка
+  хранит char[201]: strncpy без NUL при переполнении и обрезка UTF-8
+  посередине — лимит UI считается в байтах, кнопка «Сохранить» блокируется);
+  admin-payload-ответы (поля 11/8/6) применяются только от своей рации
+  (защита от отравления кэша чужой нодой mesh).
+  UI (паритет): секция «Быстрые сообщения» в настройках устройства —
+  добавление/правка/удаление строк, «Сохранить на рации» (отправка set +
+  ожидание подтверждения), «Обновить с рации» (get), предупреждение при
+  суммарной длине больше ~200 символов, автозагрузка при пустом кэше;
+  кнопка «быстрый ответ» (⚡ / bolt) в строке ввода личного и группового
+  чата — меню заготовок, тап отправляет текст как обычное сообщение чата;
+  если заготовки не загружены — загрузка по требованию, пустой список —
+  подсказка. JNI: `nativeEncodeAdminGetCannedMessages` /
+  `nativeEncodeAdminSetCannedMessages`. Тесты: C-тесты (структурная
+  проверка ToRadio→MeshPacket→Data→AdminMessage, golden-байты полей 10/36,
+  декод ответа со строкой через '|', пустой строкой, без разделителя,
+  среди незнакомых полей, обрезка, JSON), MeshCTests — кросс-валидация
+  против SwiftProtobuf (включая явную пустую строку на проводе), host-JNI
+  тесты моста, Android-пайплайн-тесты (байты → JNI → C → JSON → сессия:
+  golden get-запроса, ответ → список, golden set + ACK/NAK, пустой set
+  (явное поле 36), отклонение >200 байт, гейт admin-ответов по источнику).
+- **Экспорт истории чатов (macOS + Android)**: JSON/CSV/HTML по чату
+  (личному/групповому) и всей истории одним файлом. Кнопка «Экспорт
+  истории…» в тулбаре личного и группового чатов (macOS — меню
+  square.and.arrow.up с тремя форматами; Android — 📤 в топбаре с диалогом
+  выбора формата) и «Экспорт всей истории…» в настройках (macOS: секция в
+  SettingsView; Android: секция «Экспорт истории» в SettingsScreen). Пустые
+  чаты в «всей истории» опускаются; кнопки неактивны без истории. Сохранение
+  файла: macOS — NSSavePanel (UTI формата, санитизированное suggested
+  filename «MeshClient-<чат>-YYYY-MM-DD.<ext>», атомарная запись); Android —
+  системный выбор файла (SAF CreateDocument: application/json / text/csv /
+  text/html). Форматы (логика 1:1 на обеих платформах; чистый слой
+  ChatExport.swift / ChatExport.kt — только Foundation/org.json):
+  JSON — {exportedAt, app, version, chats:[{kind, target, title, messages:
+  [{date, from, fromName, own, text, status, channel, replyTo?, lat?, lon?,
+  alt?}]}]}, детерминированный порядок (личные по номеру узла, каналы по
+  индексу), tapback-реакции не экспортируются (осознанно); CSV — RFC 4180
+  (CRLF, экранирование кавычек/запятых/переводов строк), заголовок
+  chat,kind,target,date,from,from_name,own,text; HTML — самодостаточная
+  страница (inline CSS, без JS, светлая/тёмная темы), секции чатов,
+  пузыри «Вы»/входящие, полное экранирование пользовательских данных.
+  Версия в шапке — runtime (CFBundleShortVersionString бандла /
+  packageManager versionName Android). Ошибки экспорта — диагностика +
+  alert (macOS) / Toast (Android). Тесты: MeshCTests — 5 сценариев
+  (фолбэки имён, структура JSON/own/replyTo/геопозиция/порядок, CSV RFC
+  4180, HTML-экранирование, пустая история; 1 200 458 проверок — зелёные),
+  Android ChatExportTest — 7 тестов (:app:testDebugUnitTest — 70/70
+  зелёные). UI-путь сохранения проверен компиляцией и типами.
+- **Маршрут трассировки на карте (macOS + Android)**: для фокусной ноды с
+  данными трассировки карта рисует не прямую «своя—целевая», а маршрут по
+  hop-нодам: полилайн через узлы цепочки RouteDiscovery (своя нода →
+  промежуточные хопы → целевая; цепочка хранится на целевой ноде и уже
+  полная — проверено по коду сессий), номерные бейджи «1», «2», … у
+  промежуточных hop-ов (нумерация не смещается при пропуске hop-а без
+  позиции), легенда «Маршрут: N хоп(ов)[, M без позиции]» / «Маршрут: прямая
+  связь». Hop-ы без позиции (включая (0,0)) пропускаются в геометрии —
+  координаты не выдумываются, пропуск виден по легенде и разрыву нумерации;
+  если hop-ов с позициями нет вовсе — прежняя оранжевая прямая (фолбэк не
+  тронут). Стиль маршрута: фиолетовый пунктир (macOS MapPolyline .purple
+  2.5pt dash [6,4]; Android Polyline 0xFF9C27B0 dash 8/5×density) —
+  отличается от прямой. Бейджи: macOS — кружок с номером поверх точки
+  (allowsHitTesting(false), тап/балун не ломаются); Android — номер внутри
+  иконки узла (makeNodeIcon). Геометрия — чистый слой TraceRoutePath.swift /
+  TraceRoutePath.kt (русское склонение «хоп/хопа/хопов», общий текст
+  легенды — гарантия паритета). Тесты: MeshCTests — сценарий геометрии
+  (цепочка, пропуски, (0,0), пустой/nil маршрут, pkt_to==0, нумерация
+  бейджей, склонение, легенда; 1 200 483 проверки — зелёные), Android
+  TraceRoutePathTest — 6 тестов (:app:testDebugUnitTest — 76/76 зелёные).
+- **Редактирование настроек модулей рации (ModuleConfig) — macOS +
+  Android**: чтение, редактирование и установка для модулей Телеметрия,
+  Neighbor Info, Store & Forward, Внешнее уведомление + Позиционные биены.
+  Протокол (сверено с admin.proto/module_config.proto/config.proto и
+  AdminModule прошивки): `AdminMessage{get_module_config_request=7:
+  ModuleConfigType}` → ответ ПОЛНОЙ секцией `get_module_config_response=8:
+  ModuleConfig{oneof payload_variant}` (требуется want_response);
+  `set_module_config=35` ЗАМЕНЯЕТ секцию целиком (handleSetModuleConfig) →
+  стратегия get→править→полный set (copy-modify-send); при ошибке
+  валидации — NAK (BAD_REQUEST), при успехе рация перезагружается (~7 c,
+  saveChanges) — UI предупреждает «рация скоро перезагрузится» + best-effort
+  перезапрос секции через 3 c (прошивка клампит значения). Позиционные
+  биены — протокольно через слой Config: PositionConfig живёт в config.proto
+  (Config{position=2}), а не в ModuleConfig: `get_config_request=5:
+  POSITION_CONFIG=1` → `get_config_response=6`, установка — `set_config=34:
+  Config{position}`. ModuleConfigType: EXTNOTIF=2, STOREFORWARD=3,
+  TELEMETRY=5, NEIGHBORINFO=9; теги oneof ModuleConfig:
+  external_notification=3, store_forward=4, telemetry=6, neighbor_info=10.
+  MeshC: энкодеры get/set для 4 модулей + секции position (полные секции,
+  proto3 default omission — нули не кодируются), декодеры секций +
+  расширение parse_admin_message (поля 8/6) + parse_config (position),
+  JSON-ключи mc_*/pos_cfg_*; все редактируемые секции состоят только из
+  скалярных varint-полей (repeated-полей нет — риск P-S2/packed не
+  распространяется; decode-соглашение о незнакомых/packed-полях сохранено).
+  Сессии (логика 1:1): состояние по модулям, refresh/set с ACK/NAK по
+  request_id (свой текст статуса), очистка pending при обрыве, сброс кэшей
+  при подключении (состояние другой рации не наследуется); set без
+  загруженного кэша отклоняется. UI (паритет состава и текстов): 5 секций
+  в настройках устройства (macOS DeviceSettingsView / Android SettingsScreen):
+  «Телеметрия» (интервалы device/environment/air/power/health + bool-флаги,
+  15 полей), «Соседи (Neighbor Info)» (минимум 14400 c — прошивка клампит в
+  21600, предупреждение в UI), «Хранение и пересылка», «Внешнее уведомление»,
+  «Позиционные биены» (position_broadcast_secs, smart-биен). Тесты: C-тесты
+  (golden get/set, round-trip decode→encode, незнакомые секции, JSON —
+  800 365 проверок), MeshCTests — кросс-валидация против SwiftProtobuf для
+  всех 5 секций (1 200 613 проверок), JNI host-тесты (34), Android
+  ModuleConfigPipelineTest — 9 сценариев (get-запросы, ответы→кэши, set +
+  ACK/NAK, PositionConfig из дампа/ответа/set, очистка при обрыве;
+  :app:testDebugUnitTest — 85/85).
+
+### Изменено
+- **Подпись macOS-бандла: стабильная self-signed идентичность «MeshClient
+  Dev»** вместо ad-hoc. Ad-hoc подпись блокировала UNUserNotificationCenter
+  («Notifications are not allowed for this application» — 7+ ошибок в
+  diagnostics.log) и сбрасывала TCC-разрешение Bluetooth после каждой
+  пересборки (менялся designated requirement). Новый `Scripts/sign_app.sh`
+  (вызывается из `make_app.sh`): при первом запуске создаёт идентичность
+  RSA-2048 (10 лет, `extendedKeyUsage=codeSigning`), импортирует её в
+  логический keychain и подписывает бандл; материалы — в
+  `build/sign-identity/` (не коммитятся); доверие политике Code Signing
+  добавляется автоматически (best-effort, при неудаче — команда для ручного
+  доверия печатается). Повторные сборки переиспользуют идентичность —
+  разрешения Bluetooth и уведомления переживают пересборки. Переопределение:
+  `MESHC_SIGN_IDENTITY` (пустая строка — ad-hoc; так подписываются
+  CI-артефакты). Проверено: идентичность валидна, бандл «valid on disk /
+  satisfies its Designated Requirement», доверие TrustAsRoot для Code
+  Signing. Документация: CONTRIBUTING.md («Подпись macOS и уведомления»),
+  README.md. Живая проверка уведомлений — пункт 10 чек-листа Фазы 0.
+
+### Исправлено
+- **Сборка MeshC на x86_64 (macOS)**: ARM64-ассемблерный остров варинтов
+  (`mesh_varint_asm.S`) теперь исключается архитектурным guard'ом
+  препроцессора на не-ARM64. SPM, в отличие от CMakeLists.txt, компилировал
+  .S-файлы на всех архитектурах — на Intel Mac сборка падала на ассемблере
+  (находка P-S3 анализа). На не-ARM64 символы `meshc_varint_encode/decode`
+  предоставляет C-фолбэк в `mesh_proto.c`. CI: шаг кросс-сборки MeshC на
+  x86_64 (`swift build --triple`). Проверено: кросс-сборки x86_64 и arm64
+  (символы asm/fолбэка по архитектурам), `Scripts/run_ctests.sh` и
+  MeshCTests (1 200 388 проверок) — зелёные.
 
 ## [0.9.0] — 2026-12-22
 
@@ -659,6 +821,8 @@
   позиция), редактирование каналов, история чатов в JSON,
   авто-reconnect, классификация pairing-ошибок (код 133 и др.).
 
+[0.10.0]: https://github.com/saimw163-maker/MeshClient/commits/main
+[0.9.0]: https://github.com/saimw163-maker/MeshClient/commits/main
 [0.8.0]: https://github.com/saimw163-maker/MeshClient/commits/main
 [0.7.0]: https://github.com/saimw163-maker/MeshClient/commits/main
 [0.6.0]: https://github.com/saimw163-maker/MeshClient/commits/main

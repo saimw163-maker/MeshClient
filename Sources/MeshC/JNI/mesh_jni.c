@@ -295,6 +295,256 @@ Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminRemoveFixedPosition(JNIEn
     return n > 0 ? to_jbytes(env, buf, n) : NULL;
 }
 
+/* ---- Быстрые сообщения (CannedMessageModule) ----
+   Запрос: AdminMessage{get_canned_message_module_messages_request=10};
+   ответ — ADMIN_APP-пакет с полем 11 (строка через '|'), в JSON-событии —
+   ключ "canned_messages". Установка: AdminMessage{set_canned_message_module_messages=36}. */
+JNIEXPORT jbyteArray JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminGetCannedMessages(JNIEnv *env,
+                                                                          jclass cls,
+                                                                          jint myNodeNum,
+                                                                          jint packetId) {
+    (void)cls;
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    size_t n = meshc_enc_admin_get_canned_messages(buf, sizeof(buf),
+                                                    (uint32_t)packetId, (uint32_t)myNodeNum);
+    return n > 0 ? to_jbytes(env, buf, n) : NULL;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminSetCannedMessages(JNIEnv *env,
+                                                                          jclass cls,
+                                                                          jint myNodeNum,
+                                                                          jint packetId,
+                                                                          jstring messages) {
+    (void)cls;
+    const char *msgs = (*env)->GetStringUTFChars(env, messages, NULL);
+    if (msgs == NULL) return NULL;
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    size_t n = meshc_enc_admin_set_canned_messages(buf, sizeof(buf),
+                                                    (uint32_t)packetId, (uint32_t)myNodeNum,
+                                                    (const uint8_t *)msgs, strlen(msgs));
+    (*env)->ReleaseStringUTFChars(env, messages, msgs);
+    return n > 0 ? to_jbytes(env, buf, n) : NULL;
+}
+
+/* ---- Конфигурации модулей (ModuleConfig, module_config.proto) ----
+    Запрос: AdminMessage{get_module_config_request=7: ModuleConfigType};
+    ответ — ADMIN_APP-пакет с AdminMessage{8: ModuleConfig{oneof}} (полная
+    секция модуля), в JSON-событии — ключи "mc_*". Установка:
+    AdminMessage{set_module_config=35} — полная секция (copy-modify-send);
+    ACK/NAK по request_id, при успехе рация перезагружается (~7 c).
+    PositionConfig живёт в config.proto (Config{position=2}): get_config_request=5
+    / get_config_response=6 / set_config=34; ключи JSON — "pos_cfg_*". */
+JNIEXPORT jbyteArray JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminGetModuleConfig(JNIEnv *env,
+                                                                       jclass cls,
+                                                                       jint myNodeNum,
+                                                                       jint packetId,
+                                                                       jint moduleType) {
+    (void)cls;
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    size_t n = meshc_enc_admin_get_module_config(buf, sizeof(buf),
+                                                 (uint32_t)packetId, (uint32_t)myNodeNum,
+                                                 (uint32_t)moduleType);
+    return n > 0 ? to_jbytes(env, buf, n) : NULL;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminGetPositionConfig(JNIEnv *env,
+                                                                          jclass cls,
+                                                                          jint myNodeNum,
+                                                                          jint packetId) {
+    (void)cls;
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    size_t n = meshc_enc_admin_get_position_config(buf, sizeof(buf),
+                                                   (uint32_t)packetId, (uint32_t)myNodeNum);
+    return n > 0 ? to_jbytes(env, buf, n) : NULL;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminSetTelemetry(JNIEnv *env, jclass cls,
+                                                                    jint myNodeNum,
+                                                                    jint packetId,
+                                                                    jint deviceUpdateInterval,
+                                                                    jint environmentUpdateInterval,
+                                                                    jboolean environmentMeasurementEnabled,
+                                                                    jboolean environmentScreenEnabled,
+                                                                    jboolean environmentDisplayFahrenheit,
+                                                                    jboolean airQualityEnabled,
+                                                                    jint airQualityInterval,
+                                                                    jboolean powerMeasurementEnabled,
+                                                                    jint powerUpdateInterval,
+                                                                    jboolean powerScreenEnabled,
+                                                                    jboolean healthMeasurementEnabled,
+                                                                    jint healthUpdateInterval,
+                                                                    jboolean healthScreenEnabled,
+                                                                    jboolean deviceTelemetryEnabled,
+                                                                    jboolean airQualityScreenEnabled) {
+    (void)cls;
+    MeshcAdminTelemetry t;
+    memset(&t, 0, sizeof(t));
+    t.packet_id = (uint32_t)packetId;
+    t.my_node_num = (uint32_t)myNodeNum;
+    t.device_update_interval = (uint32_t)deviceUpdateInterval;
+    t.environment_update_interval = (uint32_t)environmentUpdateInterval;
+    t.environment_measurement_enabled = environmentMeasurementEnabled ? true : false;
+    t.environment_screen_enabled = environmentScreenEnabled ? true : false;
+    t.environment_display_fahrenheit = environmentDisplayFahrenheit ? true : false;
+    t.air_quality_enabled = airQualityEnabled ? true : false;
+    t.air_quality_interval = (uint32_t)airQualityInterval;
+    t.power_measurement_enabled = powerMeasurementEnabled ? true : false;
+    t.power_update_interval = (uint32_t)powerUpdateInterval;
+    t.power_screen_enabled = powerScreenEnabled ? true : false;
+    t.health_measurement_enabled = healthMeasurementEnabled ? true : false;
+    t.health_update_interval = (uint32_t)healthUpdateInterval;
+    t.health_screen_enabled = healthScreenEnabled ? true : false;
+    t.device_telemetry_enabled = deviceTelemetryEnabled ? true : false;
+    t.air_quality_screen_enabled = airQualityScreenEnabled ? true : false;
+
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    size_t n = meshc_enc_admin_set_telemetry(buf, sizeof(buf), &t);
+    return n > 0 ? to_jbytes(env, buf, n) : NULL;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminSetNeighborInfo(JNIEnv *env,
+                                                                       jclass cls,
+                                                                       jint myNodeNum,
+                                                                       jint packetId,
+                                                                       jboolean enabled,
+                                                                       jint updateInterval,
+                                                                       jboolean transmitOverLora) {
+    (void)cls;
+    MeshcAdminNeighborInfo ni;
+    memset(&ni, 0, sizeof(ni));
+    ni.packet_id = (uint32_t)packetId;
+    ni.my_node_num = (uint32_t)myNodeNum;
+    ni.enabled = enabled ? true : false;
+    ni.update_interval = (uint32_t)updateInterval;
+    ni.transmit_over_lora = transmitOverLora ? true : false;
+
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    size_t n = meshc_enc_admin_set_neighbor_info(buf, sizeof(buf), &ni);
+    return n > 0 ? to_jbytes(env, buf, n) : NULL;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminSetStoreForward(JNIEnv *env,
+                                                                       jclass cls,
+                                                                       jint myNodeNum,
+                                                                       jint packetId,
+                                                                       jboolean enabled,
+                                                                       jboolean heartbeat,
+                                                                       jint records,
+                                                                       jint historyReturnMax,
+                                                                       jint historyReturnWindow,
+                                                                       jboolean isServer) {
+    (void)cls;
+    MeshcAdminStoreForward sf;
+    memset(&sf, 0, sizeof(sf));
+    sf.packet_id = (uint32_t)packetId;
+    sf.my_node_num = (uint32_t)myNodeNum;
+    sf.enabled = enabled ? true : false;
+    sf.heartbeat = heartbeat ? true : false;
+    sf.records = (uint32_t)records;
+    sf.history_return_max = (uint32_t)historyReturnMax;
+    sf.history_return_window = (uint32_t)historyReturnWindow;
+    sf.is_server = isServer ? true : false;
+
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    size_t n = meshc_enc_admin_set_store_forward(buf, sizeof(buf), &sf);
+    return n > 0 ? to_jbytes(env, buf, n) : NULL;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminSetExternalNotification(JNIEnv *env,
+                                                                               jclass cls,
+                                                                               jint myNodeNum,
+                                                                               jint packetId,
+                                                                               jboolean enabled,
+                                                                               jint outputMs,
+                                                                               jint output,
+                                                                               jboolean active,
+                                                                               jboolean alertMessage,
+                                                                               jboolean alertBell,
+                                                                               jboolean usePwm,
+                                                                               jint outputVibra,
+                                                                               jint outputBuzzer,
+                                                                               jboolean alertMessageVibra,
+                                                                               jboolean alertMessageBuzzer,
+                                                                               jboolean alertBellVibra,
+                                                                               jboolean alertBellBuzzer,
+                                                                               jint nagTimeout,
+                                                                               jboolean useI2sAsBuzzer) {
+    (void)cls;
+    MeshcAdminExternalNotification en;
+    memset(&en, 0, sizeof(en));
+    en.packet_id = (uint32_t)packetId;
+    en.my_node_num = (uint32_t)myNodeNum;
+    en.enabled = enabled ? true : false;
+    en.output_ms = (uint32_t)outputMs;
+    en.output = (uint32_t)output;
+    en.active = active ? true : false;
+    en.alert_message = alertMessage ? true : false;
+    en.alert_bell = alertBell ? true : false;
+    en.use_pwm = usePwm ? true : false;
+    en.output_vibra = (uint32_t)outputVibra;
+    en.output_buzzer = (uint32_t)outputBuzzer;
+    en.alert_message_vibra = alertMessageVibra ? true : false;
+    en.alert_message_buzzer = alertMessageBuzzer ? true : false;
+    en.alert_bell_vibra = alertBellVibra ? true : false;
+    en.alert_bell_buzzer = alertBellBuzzer ? true : false;
+    en.nag_timeout = (uint32_t)nagTimeout;
+    en.use_i2s_as_buzzer = useI2sAsBuzzer ? true : false;
+
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    size_t n = meshc_enc_admin_set_external_notification(buf, sizeof(buf), &en);
+    return n > 0 ? to_jbytes(env, buf, n) : NULL;
+}
+
+JNIEXPORT jbyteArray JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEncodeAdminSetPositionConfig(JNIEnv *env,
+                                                                          jclass cls,
+                                                                          jint myNodeNum,
+                                                                          jint packetId,
+                                                                          jint positionBroadcastSecs,
+                                                                          jboolean positionBroadcastSmartEnabled,
+                                                                          jboolean fixedPosition,
+                                                                          jboolean gpsEnabled,
+                                                                          jint gpsUpdateInterval,
+                                                                          jint gpsAttemptTime,
+                                                                          jint positionFlags,
+                                                                          jint rxGpio,
+                                                                          jint txGpio,
+                                                                          jint broadcastSmartMinimumDistance,
+                                                                          jint broadcastSmartMinimumIntervalSecs,
+                                                                          jint gpsEnGpio,
+                                                                          jint gpsMode) {
+    (void)cls;
+    MeshcAdminPositionConfig p;
+    memset(&p, 0, sizeof(p));
+    p.packet_id = (uint32_t)packetId;
+    p.my_node_num = (uint32_t)myNodeNum;
+    p.position_broadcast_secs = (uint32_t)positionBroadcastSecs;
+    p.position_broadcast_smart_enabled = positionBroadcastSmartEnabled ? true : false;
+    p.fixed_position = fixedPosition ? true : false;
+    p.gps_enabled = gpsEnabled ? true : false;
+    p.gps_update_interval = (uint32_t)gpsUpdateInterval;
+    p.gps_attempt_time = (uint32_t)gpsAttemptTime;
+    p.position_flags = (uint32_t)positionFlags;
+    p.rx_gpio = (uint32_t)rxGpio;
+    p.tx_gpio = (uint32_t)txGpio;
+    p.broadcast_smart_minimum_distance = (uint32_t)broadcastSmartMinimumDistance;
+    p.broadcast_smart_minimum_interval_secs = (uint32_t)broadcastSmartMinimumIntervalSecs;
+    p.gps_en_gpio = (uint32_t)gpsEnGpio;
+    p.gps_mode = (uint32_t)gpsMode;
+
+    uint8_t buf[MESHC_MAX_MSG_LEN];
+    size_t n = meshc_enc_admin_set_position_config(buf, sizeof(buf), &p);
+    return n > 0 ? to_jbytes(env, buf, n) : NULL;
+}
+
 /* ---- Управление нодами: AdminMessage{field: uint32 node_num} ----
    adminField — номер поля AdminMessage (admin.proto):
    38 remove_by_nodenum, 39 set_favorite_node, 40 remove_favorite_node,

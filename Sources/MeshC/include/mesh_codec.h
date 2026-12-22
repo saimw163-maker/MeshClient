@@ -17,6 +17,11 @@ extern "C" {
 
 #define MESHC_MAX_MSG_LEN 1024
 
+/* Максимум байт строки быстрых сообщений (CannedMessageModule): admin-поле
+   рации — строка сообщений через '|' (лимит прошивки ~200 символов);
+   буфер события с запасом на UTF-8 (4 байта на символ) */
+#define MESHC_MAX_CANNED_LEN 512
+
 /* PortNum */
 #define MESHC_PORT_TEXT_MESSAGE 1u
 #define MESHC_PORT_NODEINFO 4u
@@ -172,6 +177,159 @@ size_t meshc_enc_admin_toggle_muted_node(uint8_t *buf, size_t cap,
                                          uint32_t packet_id, uint32_t my_node_num,
                                          uint32_t node_num);
 
+/* ---- Быстрые сообщения (CannedMessageModule, admin.proto) ----
+   Список заготовок хранится на рации ОДНОЙ строкой через '|' (admin-поле,
+   лимит прошивки ~200 символов).
+   Запрос: AdminMessage{get_canned_message_module_messages_request = 10
+   (bool)}; ответ — ADMIN_APP-пакет с полем 11 (строка через '|') +
+   ACK/NAK по request_id (want_response несут все admin-запросы).
+   Установка: AdminMessage{set_canned_message_module_messages = 36 (string)}
+   — полная новая строка через '|'; прошивка отвечает HANDLED (ACK/NAK по
+   request_id), payload-ответа нет. */
+size_t meshc_enc_admin_get_canned_messages(uint8_t *buf, size_t cap,
+                                           uint32_t packet_id, uint32_t my_node_num);
+size_t meshc_enc_admin_set_canned_messages(uint8_t *buf, size_t cap,
+                                           uint32_t packet_id, uint32_t my_node_num,
+                                           const uint8_t *messages, size_t messages_len);
+
+/* ---- Конфигурации модулей (ModuleConfig, module_config.proto) ----
+    Запрос: AdminMessage{get_module_config_request = 7: ModuleConfigType};
+    ответ — ADMIN_APP-пакет с AdminMessage{get_module_config_response = 8:
+    ModuleConfig{oneof payload_variant}}: прошивка возвращает ПОЛНУЮ секцию
+    модуля (AdminModule::handleGetModuleConfig; требуется Data.want_response —
+    его ставит enc_admin_packet). Установка:
+    AdminMessage{set_module_config = 35: ModuleConfig{oneof}} — прошивка
+    ЗАМЕНЯЕТ секцию целиком (handleSetModuleConfig), поэтому энкодеры пишут
+    полную секцию (copy-modify-send на стороне сессии); при валидационной
+    ошибке — NAK (BAD_REQUEST), при успехе рация перезагружается (~7 c,
+    saveChanges(SEGMENT_MODULECONFIG, true)); ACK/NAK — по request_id.
+    ModuleConfigType (admin.proto): EXTNOTIF=2, STOREFORWARD=3, TELEMETRY=5,
+    NEIGHBORINFO=9; теги oneof ModuleConfig: external_notification=3,
+    store_forward=4, telemetry=6, neighbor_info=10. */
+#define MESHC_MC_EXTNOTIF_CONFIG 2u
+#define MESHC_MC_STOREFORWARD_CONFIG 3u
+#define MESHC_MC_TELEMETRY_CONFIG 5u
+#define MESHC_MC_NEIGHBORINFO_CONFIG 9u
+
+/* ConfigType (admin.proto) — секции Config; PositionConfig живёт в
+   config.proto (Config{position = 2}), НЕ в ModuleConfig: запрашивается
+   AdminMessage{get_config_request = 5: POSITION_CONFIG = 1}, ответ —
+   AdminMessage{get_config_response = 6: Config{position}}; установка —
+   AdminMessage{set_config = 34: Config{position = 2: PositionConfig}}
+   (прошивка мерджит по секциям: handleSetConfig). */
+#define MESHC_CFG_POSITION 1u
+
+size_t meshc_enc_admin_get_module_config(uint8_t *buf, size_t cap,
+                                         uint32_t packet_id, uint32_t my_node_num,
+                                         uint32_t module_type);
+
+/* AdminMessage{set_module_config = 35}: ModuleConfig{telemetry = 6}:
+   полная TelemetryConfig-секция (поля в порядке возрастания, нули
+   пропускаются — proto3 default omission; прошивка декодирует отсутствующие
+   как 0 и заменяет секцию целиком). */
+typedef struct {
+    uint32_t packet_id;
+    uint32_t my_node_num;
+    uint32_t device_update_interval;      /* 1 */
+    uint32_t environment_update_interval; /* 2 */
+    bool environment_measurement_enabled; /* 3 */
+    bool environment_screen_enabled;      /* 4 */
+    bool environment_display_fahrenheit;  /* 5 */
+    bool air_quality_enabled;             /* 6 */
+    uint32_t air_quality_interval;        /* 7 */
+    bool power_measurement_enabled;       /* 8 */
+    uint32_t power_update_interval;       /* 9 */
+    bool power_screen_enabled;            /* 10 */
+    bool health_measurement_enabled;      /* 11 */
+    uint32_t health_update_interval;      /* 12 */
+    bool health_screen_enabled;           /* 13 */
+    bool device_telemetry_enabled;        /* 14 */
+    bool air_quality_screen_enabled;      /* 15 */
+} MeshcAdminTelemetry;
+size_t meshc_enc_admin_set_telemetry(uint8_t *buf, size_t cap,
+                                     const MeshcAdminTelemetry *t);
+
+/* AdminMessage{set_module_config = 35}: ModuleConfig{neighbor_info = 10}:
+   полная NeighborInfoConfig-секция. Прошивка клампит update_interval:
+   < 14400 c (4 ч) → default 21600 c (6 ч) (Default.h). */
+typedef struct {
+    uint32_t packet_id;
+    uint32_t my_node_num;
+    bool enabled;             /* 1 */
+    uint32_t update_interval; /* 2, минимум 14400 */
+    bool transmit_over_lora;  /* 3 */
+} MeshcAdminNeighborInfo;
+size_t meshc_enc_admin_set_neighbor_info(uint8_t *buf, size_t cap,
+                                         const MeshcAdminNeighborInfo *n);
+
+/* AdminMessage{set_module_config = 35}: ModuleConfig{store_forward = 4}:
+   полная StoreForwardConfig-секция. */
+typedef struct {
+    uint32_t packet_id;
+    uint32_t my_node_num;
+    bool enabled;              /* 1 */
+    bool heartbeat;            /* 2 */
+    uint32_t records;          /* 3, 0 = 3/4 свободной PSRAM */
+    uint32_t history_return_max;    /* 4, 0 = 25 */
+    uint32_t history_return_window; /* 5, 0 = 240 минут */
+    bool is_server;            /* 6 */
+} MeshcAdminStoreForward;
+size_t meshc_enc_admin_set_store_forward(uint8_t *buf, size_t cap,
+                                         const MeshcAdminStoreForward *s);
+
+/* AdminMessage{set_module_config = 35}: ModuleConfig{external_notification = 3}:
+   полная ExternalNotificationConfig-секция. */
+typedef struct {
+    uint32_t packet_id;
+    uint32_t my_node_num;
+    bool enabled;               /* 1 */
+    uint32_t output_ms;         /* 2, default 1000 мс */
+    uint32_t output;            /* 3 */
+    bool active;                /* 4 */
+    bool alert_message;         /* 5 */
+    bool alert_bell;            /* 6 */
+    bool use_pwm;               /* 7 */
+    uint32_t output_vibra;      /* 8 */
+    uint32_t output_buzzer;     /* 9 */
+    bool alert_message_vibra;   /* 10 */
+    bool alert_message_buzzer;  /* 11 */
+    bool alert_bell_vibra;      /* 12 */
+    bool alert_bell_buzzer;     /* 13 */
+    uint32_t nag_timeout;       /* 14, 0 = без повтора */
+    bool use_i2s_as_buzzer;     /* 15 */
+} MeshcAdminExternalNotification;
+size_t meshc_enc_admin_set_external_notification(uint8_t *buf, size_t cap,
+                                                 const MeshcAdminExternalNotification *e);
+
+/* AdminMessage{set_config = 34}: Config{position = 2}: полная
+   PositionConfig-секция (config.proto). Прошивка заменяет секцию целиком
+   (config.position = ...) и перезагружает рацию; поля пишутся только при
+   ненулевых значениях (proto3 default omission). */
+typedef struct {
+    uint32_t packet_id;
+    uint32_t my_node_num;
+    uint32_t position_broadcast_secs;          /* 1 */
+    bool position_broadcast_smart_enabled;     /* 2 */
+    bool fixed_position;                       /* 3 */
+    bool gps_enabled;                          /* 4 */
+    uint32_t gps_update_interval;              /* 5 */
+    uint32_t gps_attempt_time;                 /* 6 */
+    uint32_t position_flags;                   /* 7 */
+    uint32_t rx_gpio;                          /* 8 */
+    uint32_t tx_gpio;                          /* 9 */
+    uint32_t broadcast_smart_minimum_distance;       /* 10 */
+    uint32_t broadcast_smart_minimum_interval_secs; /* 11 */
+    uint32_t gps_en_gpio;                      /* 12 */
+    uint32_t gps_mode;                         /* 13 */
+} MeshcAdminPositionConfig;
+size_t meshc_enc_admin_set_position_config(uint8_t *buf, size_t cap,
+                                           const MeshcAdminPositionConfig *p);
+
+/* AdminMessage{get_config_request = 5: ConfigType POSITION_CONFIG = 1} —
+    точечный перезапрос секции position (ответ — get_config_response = 6). */
+size_t meshc_enc_admin_get_position_config(uint8_t *buf, size_t cap,
+                                           uint32_t packet_id, uint32_t my_node_num);
+
 /* ---- Traceroute (TRACEROUTE_APP, portnum 70) ----
    Запрос: Data{portnum=TRACEROUTE_APP, want_response=true}, payload пуст
    (пустой RouteDiscovery); MeshPacket.want_ack=true — прошивка копирует
@@ -319,6 +477,84 @@ typedef struct {
     uint32_t pkt_emoji_flag;     /* Data.emoji (0 = обычный текст, !=0 — реакция) */
     int32_t routing_error;      /* -1 если не routing-пакет */
     bool is_admin_response;     /* portnum == ADMIN_APP */
+    /* AdminMessage{get_canned_message_module_messages_response = 11}:
+       строка быстрых сообщений через '|' (ADMIN_APP-ответ на get-запрос).
+       has_* — поле действительно передано (пустая строка валидна: список
+       рации пуст). Обрезается до MESHC_MAX_CANNED_LEN-1 байт + NUL. */
+    bool has_canned_messages;
+    char canned_messages[MESHC_MAX_CANNED_LEN];
+
+    /* AdminMessage{get_module_config_response = 8}: декодированная секция
+       модуля (telemetry/neighbor_info/store_forward/external_notification).
+       mc_present — известная секция получена; mc_module — ModuleConfigType
+       секции (MESHC_MC_*, -1 = нет). Поля-сентинелы «поле не передано»
+       (proto3 default omission): UINT32_MAX для uint32; bool-поля по
+       умолчанию false (= proto3 default, presence не нужен). */
+    bool mc_present;
+    int32_t mc_module;
+    /* TelemetryConfig (mc_module == MESHC_MC_TELEMETRY_CONFIG) */
+    uint32_t mc_tel_device_update_interval;    /* UINT32_MAX = не передано */
+    uint32_t mc_tel_environment_update_interval;
+    bool mc_tel_environment_measurement_enabled;
+    bool mc_tel_environment_screen_enabled;
+    bool mc_tel_environment_display_fahrenheit;
+    bool mc_tel_air_quality_enabled;
+    uint32_t mc_tel_air_quality_interval;
+    bool mc_tel_power_measurement_enabled;
+    uint32_t mc_tel_power_update_interval;
+    bool mc_tel_power_screen_enabled;
+    bool mc_tel_health_measurement_enabled;
+    uint32_t mc_tel_health_update_interval;
+    bool mc_tel_health_screen_enabled;
+    bool mc_tel_device_telemetry_enabled;
+    bool mc_tel_air_quality_screen_enabled;
+    /* NeighborInfoConfig (mc_module == MESHC_MC_NEIGHBORINFO_CONFIG) */
+    bool mc_ni_enabled;
+    uint32_t mc_ni_update_interval;
+    bool mc_ni_transmit_over_lora;
+    /* StoreForwardConfig (mc_module == MESHC_MC_STOREFORWARD_CONFIG) */
+    bool mc_sf_enabled;
+    bool mc_sf_heartbeat;
+    uint32_t mc_sf_records;
+    uint32_t mc_sf_history_return_max;
+    uint32_t mc_sf_history_return_window;
+    bool mc_sf_is_server;
+    /* ExternalNotificationConfig (mc_module == MESHC_MC_EXTNOTIF_CONFIG) */
+    bool mc_en_enabled;
+    uint32_t mc_en_output_ms;
+    uint32_t mc_en_output;
+    bool mc_en_active;
+    bool mc_en_alert_message;
+    bool mc_en_alert_bell;
+    bool mc_en_use_pwm;
+    uint32_t mc_en_output_vibra;
+    uint32_t mc_en_output_buzzer;
+    bool mc_en_alert_message_vibra;
+    bool mc_en_alert_message_buzzer;
+    bool mc_en_alert_bell_vibra;
+    bool mc_en_alert_bell_buzzer;
+    uint32_t mc_en_nag_timeout;
+    bool mc_en_use_i2s_as_buzzer;
+
+    /* PositionConfig (config.proto): из config-дампа (FromRadio.config →
+       Config{position = 2}) или ответа AdminMessage{get_config_response = 6:
+       Config{position}}. has_pos_config — секция получена; UINT32_MAX-
+       сентинелы «поле не передано» (эквивалент 0 при copy-modify-send). */
+    bool has_pos_config;
+    uint32_t pos_cfg_broadcast_secs;           /* 1, UINT32_MAX = не передано */
+    bool pos_cfg_smart_enabled;                /* 2 */
+    bool pos_cfg_fixed_position;               /* 3 */
+    bool pos_cfg_gps_enabled;                  /* 4 */
+    uint32_t pos_cfg_gps_update_interval;      /* 5 */
+    uint32_t pos_cfg_gps_attempt_time;         /* 6 */
+    uint32_t pos_cfg_position_flags;           /* 7 */
+    uint32_t pos_cfg_rx_gpio;                  /* 8 */
+    uint32_t pos_cfg_tx_gpio;                  /* 9 */
+    uint32_t pos_cfg_smart_min_distance;       /* 10 */
+    uint32_t pos_cfg_smart_min_interval_secs;  /* 11 */
+    uint32_t pos_cfg_gps_en_gpio;              /* 12 */
+    uint32_t pos_cfg_gps_mode;                 /* 13 */
+
     /* Data.want_response (только true, если поле передано и != 0): для
        POSITION_APP отличает входящий ping-запрос уровня приёма (запрос
        «верни свою позицию одноадресно») от обычного сообщения геопозиции
@@ -391,6 +627,8 @@ size_t meshc_evt_short_name(const MeshcFromRadioEvent *evt, char *out, size_t ca
 size_t meshc_evt_user_id(const MeshcFromRadioEvent *evt, char *out, size_t cap);
 size_t meshc_evt_channel_name(const MeshcFromRadioEvent *evt, char *out, size_t cap);
 size_t meshc_evt_firmware_version(const MeshcFromRadioEvent *evt, char *out, size_t cap);
+/* Строка быстрых сообщений (ADMIN_APP-ответ); cap-гаард как у copy_field. */
+size_t meshc_evt_canned_messages(const MeshcFromRadioEvent *evt, char *out, size_t cap);
 /* Копирует PSK без NUL; возвращает число скопированных байт. */
 size_t meshc_evt_psk(const MeshcFromRadioEvent *evt, uint8_t *out, size_t cap);
 /* device_id своей ноды в hex (строчными, без префикса); возвращает длину. */

@@ -25,6 +25,28 @@ public class MeshCBridge {
                                                    String userId, String longName, String shortName);
     static native byte[] nativeEncodeAdminSetBluetooth(int myNodeNum, int packetId,
                                                        boolean enabled, int mode, int fixedPin);
+    static native byte[] nativeEncodeAdminGetCannedMessages(int myNodeNum, int packetId);
+    static native byte[] nativeEncodeAdminSetCannedMessages(int myNodeNum, int packetId,
+                                                            String messages);
+    static native byte[] nativeEncodeAdminGetModuleConfig(int myNodeNum, int packetId,
+                                                          int moduleType);
+    static native byte[] nativeEncodeAdminSetNeighborInfo(int myNodeNum, int packetId,
+                                                          boolean enabled, int updateInterval,
+                                                          boolean transmitOverLora);
+    static native byte[] nativeEncodeAdminSetStoreForward(int myNodeNum, int packetId,
+                                                          boolean enabled, boolean heartbeat,
+                                                          int records, int historyReturnMax,
+                                                          int historyReturnWindow, boolean isServer);
+    static native byte[] nativeEncodeAdminSetPositionConfig(int myNodeNum, int packetId,
+                                                            int positionBroadcastSecs,
+                                                            boolean positionBroadcastSmartEnabled,
+                                                            boolean fixedPosition, boolean gpsEnabled,
+                                                            int gpsUpdateInterval, int gpsAttemptTime,
+                                                            int positionFlags, int rxGpio, int txGpio,
+                                                            int broadcastSmartMinimumDistance,
+                                                            int broadcastSmartMinimumIntervalSecs,
+                                                            int gpsEnGpio, int gpsMode);
+    static native byte[] nativeEncodeAdminGetPositionConfig(int myNodeNum, int packetId);
     static native String nativeDecodeFromRadio(byte[] bytes);
 
     static int checks = 0;
@@ -128,6 +150,131 @@ public class MeshCBridge {
         // 8. Битый пакет → null (без падения)
         byte[] garbage = {(byte) 0xFF, (byte) 0xFF, (byte) 0xFF};
         check(nativeDecodeFromRadio(garbage) == null, "garbage → null");
+
+        // 9. Быстрые сообщения: get-запрос → encode → обёртка → decode
+        byte[] getCanned = nativeEncodeAdminGetCannedMessages(42, 103);
+        check(getCanned != null && getCanned.length > 0, "get_canned encoded");
+        if (getCanned != null) {
+            byte[] fr = wrapAsFromRadio(getCanned);
+            String json = fr != null ? nativeDecodeFromRadio(fr) : null;
+            check(json != null && json.contains("\"is_admin_response\":true")
+                            && json.contains("\"pkt_portnum\":6")
+                            && json.contains("\"pkt_id\":103"),
+                    "get_canned admin JSON");
+        }
+
+        // 10. set_canned: encode → обёртка → decode; payload содержит
+        //     AdminMessage{36: "A|B"} (tag 36,LEN = A2 02, len 03, 'A|B')
+        byte[] setCanned = nativeEncodeAdminSetCannedMessages(42, 104, "A|B");
+        check(setCanned != null && setCanned.length > 0, "set_canned encoded");
+        if (setCanned != null) {
+            byte[] fr = wrapAsFromRadio(setCanned);
+            String json = fr != null ? nativeDecodeFromRadio(fr) : null;
+            check(json != null && json.contains("\"is_admin_response\":true")
+                            && json.contains("a20203417c42"),
+                    "set_canned admin JSON: payload AdminMessage{36: \"A|B\"}");
+        }
+
+        // 11. Декод ADMIN_APP-ответа AdminMessage{11: "A|B"} → JSON
+        //     FromRadio{packet{from=7, decoded{portnum=6, payload}, id=42}}
+        byte[] adminResp = {(byte) 0x12, 0x15,
+                0x0D, 7, 0, 0, 0,                        // from (fixed32)
+                0x22, 9, 0x08, 6, 0x12, 5, 0x5A, 3, 'A', '|', 'B', // decoded
+                0x35, 0x2A, 0, 0, 0};                    // id (fixed32)
+        String jsonCanned = nativeDecodeFromRadio(adminResp);
+        check(jsonCanned != null && jsonCanned.contains("\"canned_messages\":\"A|B\""),
+                "canned response JSON: ключ canned_messages");
+
+        // 12. Конфигурации модулей: get-запрос → encode → payload
+        //     AdminMessage{7: type} (golden: tag 0x38 + значение типа)
+        byte[] getMc = nativeEncodeAdminGetModuleConfig(42, 105, 5 /* TELEMETRY */);
+        check(getMc != null && getMc.length > 0, "get_module_config encoded");
+        if (getMc != null) {
+            byte[] fr = wrapAsFromRadio(getMc);
+            String json = fr != null ? nativeDecodeFromRadio(fr) : null;
+            // pkt_payload = байты AdminMessage: tag(7,VARINT)=0x38 + тип 5
+            check(json != null && json.contains("\"is_admin_response\":true")
+                            && json.contains("\"pkt_payload\":\"3805\""),
+                    "get_module_config admin JSON: payload AdminMessage{7: 5}");
+        }
+        byte[] getMcNi = nativeEncodeAdminGetModuleConfig(42, 106, 9 /* NEIGHBORINFO */);
+        check(getMcNi != null && getMcNi.length > 0, "get_module_config neighbor_info encoded");
+
+        // 13. set neighbor_info: AdminMessage{35: ModuleConfig{10: {1: true, 2: 21600}}}
+        byte[] setNi = nativeEncodeAdminSetNeighborInfo(42, 107, true, 21600, false);
+        check(setNi != null && setNi.length > 0, "set_neighbor_info encoded");
+        if (setNi != null) {
+            byte[] fr = wrapAsFromRadio(setNi);
+            String json = fr != null ? nativeDecodeFromRadio(fr) : null;
+            // payload: 9a02 08 5206 0801 10e0a801 — tag(35,LEN) + len,
+            // ModuleConfig{10: len 6}, enabled=true, update_interval=21600
+            check(json != null && json.contains("9a02085206080110e0a801"),
+                    "set_neighbor_info admin JSON: секция ModuleConfig{neighbor_info}");
+        }
+
+        // 14. set store_forward: enabled=true, records=100
+        byte[] setSf = nativeEncodeAdminSetStoreForward(42, 108, true, false, 100, 0, 0, false);
+        check(setSf != null && setSf.length > 0, "set_store_forward encoded");
+        if (setSf != null) {
+            byte[] fr = wrapAsFromRadio(setSf);
+            String json = fr != null ? nativeDecodeFromRadio(fr) : null;
+            // payload: 9a02 06 2204 0801 1864 — tag(35,LEN) + len,
+            // ModuleConfig{4: len 4}, enabled=true, records=100
+            check(json != null && json.contains("9a0206220408011864"),
+                    "set_store_forward admin JSON: секция ModuleConfig{store_forward}");
+        }
+
+        // 15. set position_config: broadcast_secs=3600, smart=true
+        byte[] setPos = nativeEncodeAdminSetPositionConfig(42, 109, 3600, true, false, false,
+                0, 0, 0, 0, 0, 0, 0, 0, 0);
+        check(setPos != null && setPos.length > 0, "set_position_config encoded");
+        if (setPos != null) {
+            byte[] fr = wrapAsFromRadio(setPos);
+            String json = fr != null ? nativeDecodeFromRadio(fr) : null;
+            // payload: 9202 07 1205 08 901c 1001 — tag(34,LEN) + len,
+            // Config{position: len 5}, broadcast_secs=3600, smart=true
+            check(json != null && json.contains("920207120508901c1001"),
+                    "set_position_config admin JSON: секция Config{position}");
+        }
+
+        // 16. get position_config: AdminMessage{5: 1} (golden: 0x28 0x01)
+        byte[] getPos = nativeEncodeAdminGetPositionConfig(42, 110);
+        check(getPos != null && getPos.length > 0, "get_position_config encoded");
+        if (getPos != null) {
+            byte[] fr = wrapAsFromRadio(getPos);
+            String json = fr != null ? nativeDecodeFromRadio(fr) : null;
+            // pkt_payload = байты AdminMessage: tag(5,VARINT)=0x28 + POSITION_CONFIG=1
+            check(json != null && json.contains("\"pkt_payload\":\"2801\""),
+                    "get_position_config admin JSON: payload AdminMessage{5: 1}");
+        }
+
+        // 17. Декод ADMIN_APP-ответа AdminMessage{8: ModuleConfig{6: TelemetryConfig{1: 3600}}}
+        //     → JSON с ключами mc_module / mc_tel_device_update_interval
+        byte[] telBody = {0x08, (byte) 0x90, 0x1C};       // field 1 = 3600
+        byte[] mcMsg = new byte[2 + telBody.length];
+        mcMsg[0] = 0x32;                                   // ModuleConfig{telemetry = 6}
+        mcMsg[1] = (byte) telBody.length;
+        System.arraycopy(telBody, 0, mcMsg, 2, telBody.length);
+        byte[] admMsg = new byte[2 + mcMsg.length];
+        admMsg[0] = 0x42;                                   // AdminMessage{get_module_config_response = 8}
+        admMsg[1] = (byte) mcMsg.length;
+        System.arraycopy(mcMsg, 0, admMsg, 2, mcMsg.length);
+        byte[] dataMsg = new byte[4 + admMsg.length];
+        dataMsg[0] = 0x08; dataMsg[1] = 0x06;              // Data.portnum = ADMIN_APP
+        dataMsg[2] = 0x12; dataMsg[3] = (byte) admMsg.length;
+        System.arraycopy(admMsg, 0, dataMsg, 4, admMsg.length);
+        byte[] pktMsg = new byte[7 + dataMsg.length];      // from(1+4) + tag/len(2)
+        pktMsg[0] = 0x0D;                                  // MeshPacket.from (fixed32)
+        pktMsg[1] = 7; pktMsg[2] = 0; pktMsg[3] = 0; pktMsg[4] = 0;
+        pktMsg[5] = 0x22; pktMsg[6] = (byte) dataMsg.length;
+        System.arraycopy(dataMsg, 0, pktMsg, 7, dataMsg.length);
+        byte[] frResp = new byte[2 + pktMsg.length];
+        frResp[0] = 0x12; frResp[1] = (byte) pktMsg.length; // FromRadio.packet
+        System.arraycopy(pktMsg, 0, frResp, 2, pktMsg.length);
+        String jsonMc = nativeDecodeFromRadio(frResp);
+        check(jsonMc != null && jsonMc.contains("\"mc_module\":5")
+                        && jsonMc.contains("\"mc_tel_device_update_interval\":3600"),
+                "module_config response JSON: mc_module + mc_tel_device_update_interval");
 
         System.out.println();
         System.out.println("Проверок выполнено: " + checks);

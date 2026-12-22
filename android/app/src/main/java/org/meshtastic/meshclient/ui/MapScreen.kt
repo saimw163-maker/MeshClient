@@ -42,6 +42,7 @@ import org.meshtastic.meshclient.MeshNode
 import org.meshtastic.meshclient.MeshSession
 import org.meshtastic.meshclient.MeshtasticService
 import org.meshtastic.meshclient.R
+import org.meshtastic.meshclient.TraceRoutePath
 import org.osmdroid.views.overlay.infowindow.MarkerInfoWindow
 import android.view.View
 import android.widget.TextView
@@ -145,13 +146,42 @@ fun MapScreen(
     // список ссылок «равен» сам себе по значению, и LaunchedEffect с
     // ссылками не перезапустился бы при смене позиции ноды
     val markersKey = nodesWithGeo.map { Triple(it.num, it.latitude, it.longitude) }
-    LaunchedEffect(markersKey, session.myNodeNum, focusNodeNum, focusPoint) {
+
+    // Маршрут трассировки фокусной ноды (фича 2.4): полилайн по hop-нодам
+    // с бейджами (паритет с macOS MapView.traceRoute). nil — нет данных
+    // (пустой маршрут / нет позиций у hop-ов / нет позиции своей ноды) —
+    // карта рисует прежнюю прямую «своя—целевая».
+    val focusRoute = focusNodeNum?.let { session.node(it)?.tracerouteRoute }
+    val traceRoute = remember(markersKey, focusRoute, focusNodeNum, session.myNodeNum) {
+        val ownNum = session.myNodeNum
+        if (focusNodeNum == null || focusNodeNum == ownNum || ownNum == 0u
+            || ownNode?.hasValidPosition != true
+        ) {
+            null
+        } else {
+            TraceRoutePath.build(
+                route = focusRoute,
+                ownNodeNum = ownNum,
+                positions = nodesWithGeo.associate {
+                    it.num to (it.latitude!! to it.longitude!!)
+                },
+            )?.takeIf { path -> path.points.any { it.badge != null } }
+        }
+    }
+
+    LaunchedEffect(markersKey, session.myNodeNum, focusNodeNum, focusPoint, traceRoute) {
         mapView.overlays.clear()
         // Трасса между своей нодой и выбранной (фокусной) — под маркерами
-        addRouteLine(mapView, session, context, focusNodeNum)
+        addRouteLine(mapView, session, context, focusNodeNum, traceRoute)
         // Балун с информацией о ноде — один экземпляр на все маркеры:
         // showInfoWindow передаёт маркер в onOpen, NodeMarker несёт nodeNum
         val balloonWindow = NodeBalloonInfoWindow(session, onOpenChat, mapView)
+        // Бейджи hop-ов маршрута трассировки (номер ноды → номер «1», «2», …)
+        val hopBadges = traceRoute?.points
+            ?.filter { it.badge != null }
+            ?.groupBy({ it.nodeNum }, { it.badge!! })
+            ?.mapValues { it.value.first() }
+            ?: emptyMap()
         nodesWithGeo.forEach { node ->
             val isOwn = session.myNodeNum != 0u && node.num == session.myNodeNum
             val isFocus = focusNodeNum != null && node.num == focusNodeNum
@@ -166,7 +196,8 @@ fun MapScreen(
             // У каждой ноды — точка с именем в капсуле (паритет с macOS
             // Annotation: подпись видна всегда, а не только у фокуса)
             val (icon, anchorV) =
-                makeNodeIcon(context.resources, node.displayName, color, isFocus)
+                makeNodeIcon(context.resources, node.displayName, color, isFocus,
+                             hopBadges[node.num])
             marker.setIcon(icon)
             marker.setAnchor(0.5f, anchorV)
             marker.position = GeoPoint(node.latitude!!, node.longitude!!)
@@ -280,6 +311,16 @@ fun MapScreen(
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.outline,
                     )
+                    // Легенда маршрута трассировки (фича 2.4; паритет с
+                    // overlay на macOS MapView): число hop-ов и сколько
+                    // пропущено в геометрии (нет позиции)
+                    traceRoute?.let {
+                        Text(
+                            TraceRoutePath.legend(it.hopCount, it.missingCount),
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.secondary,
+                        )
+                    }
                 }
                 Button(
                     onClick = { fitAllNodes(mapView, nodesWithGeo) },
@@ -305,6 +346,11 @@ private val COLOR_MARKER_OTHER = 0xFF2196F3.toInt()
 
 /** Цвет линии-трассы между своей нодой и выбранной (пунктир) */
 private val COLOR_ROUTE_LINE = 0xFFFF6D00.toInt()
+
+/** Цвет маршрута трассировки по hop-нодам (пунктир; паритет с
+    MapPolyline(.purple) на macOS — фиолетовый, отличается от оранжевой
+    прямой «своя—целевая») и номерных бейджей hop-ов */
+private val COLOR_TRACE_ROUTE = 0xFF9C27B0.toInt()
 
 /**
  * Зум вида «нода в центре» — своя нода при открытии карты и фокус-нода
@@ -356,22 +402,35 @@ private fun centerOnPoint(mapView: MapView, lat: Double, lon: Double,
 }
 
 /**
- * Трасса между своей нодой и выбранной (фокусной) — пунктирная линия
- * (паритет с MapPolyline на macOS). Рисуется под маркерами. Нет линии —
- * без фокуса / фокус == своя / у кого-то нет позиции.
+ * Линия маршрута. Маршрут трассировки (фича 2.4): полилайн по hop-нодам с
+ * позициями (hop-ы без позиции пропущены в геометрии — TraceRoutePath);
+ * фиолетовый пунктир — отличается от прежней прямой. Нет данных маршрута —
+ * прежняя трасса между своей нодой и выбранной (фокусной) нодой (паритет с
+ * MapPolyline на macOS). Рисуется под маркерами. Нет линии — без фокуса /
+ * фокус == своя / у кого-то нет позиции.
  */
 private fun addRouteLine(
     mapView: MapView,
     session: MeshSession,
     context: Context,
     focusNodeNum: UInt?,
+    traceRoute: TraceRoutePath.Path?,
 ) {
+    val d = context.resources.displayMetrics.density
+    if (traceRoute != null && traceRoute.points.size >= 2) {
+        val route = Polyline(mapView)
+        route.setPoints(traceRoute.points.map { GeoPoint(it.latitude, it.longitude) })
+        route.outlinePaint.color = COLOR_TRACE_ROUTE
+        route.outlinePaint.strokeWidth = 2.5f * d
+        route.outlinePaint.pathEffect = DashPathEffect(floatArrayOf(8f * d, 5f * d), 0f)
+        mapView.overlays.add(route)
+        return
+    }
     val ownNum = session.myNodeNum
     if (focusNodeNum == null || focusNodeNum == ownNum || ownNum == 0u) return
     val own = session.node(ownNum) ?: return
     val focus = session.node(focusNodeNum) ?: return
     if (!own.hasValidPosition || !focus.hasValidPosition) return
-    val d = context.resources.displayMetrics.density
     val line = Polyline(mapView)
     line.setPoints(
         listOf(
@@ -504,12 +563,17 @@ private fun safeBox(box: BoundingBox): BoundingBox {
  * — синие. Размеры в dp × density: osmdroid рисует маркеры 1:1 в пикселях.
  * Возвращает иконку и вертикальный якорь (центр точки должен совпасть с
  * гео-позицией).
+ *
+ * badge — номер hop-а маршрута трассировки («1», «2», …): маленький
+ * номерной кружок фиолетового цвета сверху справа точки (фича 2.4;
+ * совмещён с существующим маркером ноды, паритет с macOS MapView).
  */
 private fun makeNodeIcon(
     resources: Resources,
     name: String,
     color: Int,
     isSelected: Boolean,
+    badge: Int? = null,
 ): Pair<BitmapDrawable, Float> {
     val density = resources.displayMetrics.density
     // macOS: точка 12pt (выбранная — 16pt), белая обводка 1.5/2pt
@@ -523,6 +587,9 @@ private fun makeNodeIcon(
     val gap = 2f * density
     // Запас под тень точки (macOS .shadow(radius: 1))
     val shadowPad = (3f * density).toInt()
+    // Запас под номерной кружок бейджа hop-а (сверху справа точки)
+    val badgeR = 7f * density
+    val badgePad = if (badge != null) (badgeR + 1f * density).toInt() else 0
 
     val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = if (isSelected) Typeface.DEFAULT_BOLD
@@ -535,12 +602,12 @@ private fun makeNodeIcon(
     val capWidth = textWidth + capPadH * 2
     val capHeight = textHeight + capPadV * 2
 
-    val bmpWidth = maxOf(dotSize, capWidth).toInt() + shadowPad * 2
-    val bmpHeight = (dotSize + gap + capHeight).toInt() + shadowPad * 2
+    val bmpWidth = maxOf(dotSize, capWidth).toInt() + shadowPad * 2 + badgePad * 2
+    val bmpHeight = (dotSize + gap + capHeight).toInt() + shadowPad * 2 + badgePad
     val bmp = Bitmap.createBitmap(bmpWidth, bmpHeight, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
     val cx = bmpWidth / 2f
-    val dotTop = shadowPad.toFloat()
+    val dotTop = (shadowPad + badgePad).toFloat()
     val r = dotSize / 2f
     // Точка: закрашенный круг с тенью + белая обводка
     // (macOS overlay Circle().strokeBorder(.white))
@@ -566,6 +633,28 @@ private fun makeNodeIcon(
     textPaint.color = Color.WHITE
     val baseline = capTop + capHeight / 2f - (fm.descent + fm.ascent) / 2f
     canvas.drawText(name, cx - textWidth / 2f, baseline, textPaint)
+    // Бейдж hop-а маршрута трассировки: номерной кружок (цвет линии
+    // маршрута) сверху справа точки; тап по маркеру не ломается — бейдж
+    // нарисован внутри той же иконки
+    if (badge != null) {
+        val bcx = cx + r * 0.75f
+        val bcy = dotTop + r * 0.35f
+        // this.color — свойство Paint (параметр функции `color` его затеняет,
+        // как в capPaint выше)
+        val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = COLOR_TRACE_ROUTE }
+        canvas.drawCircle(bcx, bcy, badgeR, badgePaint)
+        badgePaint.color = Color.WHITE
+        badgePaint.style = Paint.Style.STROKE
+        badgePaint.strokeWidth = 1f * density
+        canvas.drawCircle(bcx, bcy, badgeR, badgePaint)
+        badgePaint.style = Paint.Style.FILL
+        badgePaint.typeface = Typeface.DEFAULT_BOLD
+        badgePaint.textSize = 10f * density
+        badgePaint.textAlign = Paint.Align.CENTER
+        val bfm = badgePaint.fontMetrics
+        canvas.drawText(badge.toString(), bcx,
+                        bcy - (bfm.descent + bfm.ascent) / 2f, badgePaint)
+    }
     // Якорь: центр точки на гео-позиции
     val anchorV = (dotTop + r) / bmpHeight
     return BitmapDrawable(resources, bmp) to anchorV

@@ -67,6 +67,38 @@ class MeshSession(
     @Volatile var loraInfo: RadioLoraInfo? = null
         private set
     @Volatile var positionFixed: Boolean? = null
+    /** Быстрые заготовки сообщений рации (CannedMessageModule): список,
+        распарсенный из строки через '|' (админ-поле рации, лимит ~200
+        символов). Кнопка «быстрый ответ» в чатах; редактирование — настройки
+        устройства. Кэш сессии: загружается get-запросом по требованию */
+    @Volatile var cannedMessages: List<String> = emptyList()
+        private set
+    /** Идёт загрузка/установка быстрых сообщений (UI: индикатор, блокировка) */
+    @Volatile var cannedMessagesBusy: Boolean = false
+        private set
+
+    /** Кэши конфигов модулей рации (AdminMessage{get_module_config_response}):
+        телеметрия / соседи / store-forward / внешнее уведомление. Загружаются
+        по требованию (refreshModuleConfig); сбрасываются при подключении
+        (config-дамп содержит только Config, не ModuleConfig). Редактирование —
+        copy-modify-send: set отправляет полную секцию (прошивка заменяет её
+        целиком и перезагружает рацию ~7 c после ACK). Порт macOS-версии */
+    @Volatile var telemetryConfig: ModuleTelemetryConfig? = null
+        private set
+    @Volatile var neighborInfoConfig: ModuleNeighborInfoConfig? = null
+        private set
+    @Volatile var storeForwardConfig: ModuleStoreForwardConfig? = null
+        private set
+    @Volatile var externalNotificationConfig: ModuleExternalNotificationConfig? = null
+        private set
+    /** Позиционные настройки (PositionConfig, config.proto): приходят из
+        config-дампа при подключении и из ответа get_config{position};
+        сбрасываются при подключении (дампа заполняет заново) */
+    @Volatile var positionConfig: RadioPositionConfig? = null
+        private set
+    /** Идёт get/set конфига модуля (UI: индикатор, блокировка) */
+    @Volatile var moduleConfigBusy: Boolean = false
+        private set
 
     /** Диагностика: модель железа своей ноды уже залогирована (однократно) */
     private var ownHwLogged = false
@@ -220,6 +252,24 @@ class MeshSession(
         5 минут в чат повторно не добавляется */
     private val lastPositionMessages = mutableMapOf<UInt, Triple<Int, Int, Date>>()
     private val adminRequests = mutableMapOf<UInt, String>()      // packetID → описание
+    /** packetID ожидающего ответа get_canned (корреляция ADMIN_APP-ответа) */
+    private var pendingCannedGet: UInt? = null
+    /** Таймер ожидания ответа на get_canned (canceller; страховка от
+        «зависшей» загрузки — рация может не ответить) */
+    private var cannedGetTimeout: (() -> Unit)? = null
+    /** packetID установки быстрых сообщений (ожидание ACK/NAK в adminRequests) */
+    private var pendingCannedSet: UInt? = null
+    /** packetID ожидающего ответа get_module_config/get_config (корреляция
+        ADMIN_APP-ответа по kind секции; один get одновременно) */
+    private var pendingModuleGet: Pair<UInt, ModuleConfigKind>? = null
+    /** Таймер ожидания ответа на get конфига модуля (canceller; страховка —
+        рация может не ответить: UI не должен висеть в «загрузке») */
+    private var moduleGetTimeout: (() -> Unit)? = null
+    /** packetID ожидания ACK/NAK установки конфига модуля (в adminRequests) */
+    private var pendingModuleSet: Pair<UInt, ModuleConfigKind>? = null
+    /** Отложенный best-effort перезапрос модуля после ACK (canceller):
+        прошивка может клампит значения; при обрыве — отменяется */
+    private var moduleSetRefresh: (() -> Unit)? = null
     private val reactionPackets = mutableMapOf<UInt, Pair<String, UInt>>() // packetID → (convKey, targetID)
     /** packetID операции над нодой → (вид, узел): rollback/commit по ACK/NAK */
     private val nodeOps = mutableMapOf<UInt, Pair<NodeOpKind, UInt>>()
@@ -303,6 +353,14 @@ class MeshSession(
         channelMessages[channelIndex]?.toList() ?: emptyList()
     }
 
+    /** Снапшот всех личных чатов (номер узла → сообщения) — для «экспорта
+        всей истории» (порт macOS session.conversations; копия списков,
+        thread-safe). В отличие от conversation(num) отдаёт сразу весь
+        словарь, чтобы UI не обходил все ноды по отдельности */
+    fun directConversationsSnapshot(): Map<UInt, List<ChatMessage>> = synchronized(this) {
+        conversations.mapValues { it.value.toList() }
+    }
+
     fun node(num: UInt): MeshNode? = synchronized(this) { nodes[num] }
 
     // MARK: Подключение / конфигурация
@@ -323,6 +381,21 @@ class MeshSession(
                 bluetoothInfo = null
                 loraInfo = null
                 positionFixed = null
+                // Кэши конфигов модулей — сброс (как bluetooth/lora: состояние
+                // другой рации не наследуем; positionConfig дампа заполнит
+                // заново, модульные — по требованию UI)
+                telemetryConfig = null
+                neighborInfoConfig = null
+                storeForwardConfig = null
+                externalNotificationConfig = null
+                positionConfig = null
+                moduleConfigBusy = false
+                pendingModuleGet = null
+                moduleGetTimeout?.invoke()
+                moduleGetTimeout = null
+                pendingModuleSet = null
+                moduleSetRefresh?.invoke()
+                moduleSetRefresh = null
                 ownHwLogged = false
                 requestConfig()
                 scheduleConfigRetry()
@@ -333,6 +406,24 @@ class MeshSession(
                 configRefreshCancel = null
                 nodeDbRefreshCancel?.invoke()
                 nodeDbRefreshCancel = null
+                // Быстрые сообщения: отложенные get/set уже не дождутся
+                // ответа — снимаем pending-состояние и таймер (кэш списка
+                // остаётся: при переподключении UI перезапросит по требованию)
+                cannedGetTimeout?.invoke()
+                cannedGetTimeout = null
+                pendingCannedGet = null
+                pendingCannedSet = null
+                cannedMessagesBusy = false
+                // Конфиги модулей: отложенные get/set уже не дождутся ответа —
+                // снимаем pending-состояние и таймеры (кэши сбросит следующее
+                // подключение: состояние другой рации не наследуем)
+                moduleGetTimeout?.invoke()
+                moduleGetTimeout = null
+                moduleSetRefresh?.invoke()
+                moduleSetRefresh = null
+                pendingModuleGet = null
+                pendingModuleSet = null
+                moduleConfigBusy = false
                 refreshingNodes = false
                 configReady = false
                 statusText = "Отключено"
@@ -656,6 +747,9 @@ class MeshSession(
         // Диагностика: включён ли fixed_position у рации (почему не вещает
         // позицию: нет GPS-источника и/или выключен fixed_position)
         Diagnostics.log("MeshSession: config position, fixed=${config.positionFixed?.toString() ?: "нет поля"} [MeshC]")
+        // PositionConfig из дампа — кэш позиционных настроек (та же секция,
+        // что в ответе get_config{position})
+        config.positionConfig?.let { applyPositionConfigResponse(it) }
     }
 
     private fun handlePacketEvent(pkt: MeshEvent.MeshPacketEvent) {
@@ -734,6 +828,38 @@ class MeshSession(
                 // Admin ACK/NAK
                 adminRequests[requestID]?.let { adminDesc ->
                     adminRequests.remove(requestID)
+                    // Конфиги модулей: свой текст статуса (рация перезагружается
+                    // после установки — не «Канал сохранён»)
+                    pendingModuleSet?.takeIf { it.first == requestID }?.let { (_, kind) ->
+                        pendingModuleSet = null
+                        moduleConfigBusy = false
+                        if (errorReason != null && errorReason != 0) {
+                            Diagnostics.log("admin NAK (${kind.label}): ${routingErrorText(errorReason)} [MeshC]")
+                            lastError = "Рация отклонила ${kind.label}: ${routingErrorText(errorReason)}"
+                            statusText = "Ошибка сохранения: ${kind.label}"
+                        } else {
+                            Diagnostics.log("admin ACK (${kind.label}) [MeshC]")
+                            statusText = "${kind.label}: сохранено — рация скоро перезагрузится"
+                            scheduleModuleSetRefresh(kind)
+                        }
+                        notifyChanged()
+                        return
+                    }
+                    // Быстрые сообщения: свой текст статуса (не «Канал сохранён»)
+                    if (requestID == pendingCannedSet) {
+                        pendingCannedSet = null
+                        cannedMessagesBusy = false
+                        if (errorReason != null && errorReason != 0) {
+                            Diagnostics.log("admin NAK (быстрые сообщения): ${routingErrorText(errorReason)} [MeshC]")
+                            lastError = "Рация отклонила быстрые сообщения: ${routingErrorText(errorReason)}"
+                            statusText = "Ошибка сохранения быстрых сообщений"
+                        } else {
+                            Diagnostics.log("admin ACK (быстрые сообщения) [MeshC]")
+                            statusText = "Быстрые сообщения сохранены"
+                        }
+                        notifyChanged()
+                        return
+                    }
                     if (errorReason != null && errorReason != 0) {
                         Diagnostics.log("admin NAK ($adminDesc): ${routingErrorText(errorReason)} [MeshC]")
                         lastError = "Рация отклонила настройку ($adminDesc): ${routingErrorText(errorReason)}"
@@ -911,6 +1037,23 @@ class MeshSession(
 
             MeshEventParser.PORT_ADMIN -> {
                 Diagnostics.log("admin response: ${pkt.payload.size} bytes [MeshC]")
+                // Защитный гейт (ревью P1.3): admin-payload-ответы (поля 11/8/6)
+                // применяем только от своей рации (pkt.from == myNodeNum; 0 —
+                // прошивка без номера узла). AdminMessage маршрутизируется по
+                // mesh: чужая нода может прислать такой пакет — применение
+                // отравило бы кэш, а последующий copy-modify-send записал бы
+                // отравленную секцию на рацию. Порт ADMIN Swift.
+                if (pkt.from == myNodeNum || pkt.from == 0u) {
+                    // AdminMessage{get_canned_message_module_messages_response=11}:
+                    // строка быстрых сообщений через '|'
+                    pkt.cannedMessages?.let { applyCannedMessagesResponse(it) }
+                    // AdminMessage{get_module_config_response=8}: секция модуля
+                    pkt.moduleConfig?.let { applyModuleConfigResponse(it) }
+                    // AdminMessage{get_config_response=6}: секция position
+                    pkt.positionConfig?.let { applyPositionConfigResponse(it) }
+                } else {
+                    Diagnostics.log("MeshSession: admin-ответ от ноды ${pkt.from} проигнорирован (ожидали $myNodeNum) [MeshC]")
+                }
             }
 
             MeshEventParser.PORT_NODEINFO -> {} // nodeinfo-пакеты — база грузится через node_info-события
@@ -1837,6 +1980,438 @@ class MeshSession(
             return
         }
         sendAdminBytes(encoded, packetID, "remove_fixed_position")
+    }
+
+    // MARK: - Быстрые сообщения (CannedMessageModule)
+
+    /** Запросить быстрые заготовки сообщений рации:
+        AdminMessage{get_canned_message_module_messages_request} через MeshC.
+        Ответ — ADMIN_APP-пакет с полем 11 (строка через '|'); ACK/NAK по
+        request_id — отдельный ROUTING-пакет (в adminRequests не
+        регистрируем: результат — сам payload-ответ, а не статус канала).
+        Страховка по таймауту — 10 секунд (порт refreshCannedMessages Swift). */
+    fun refreshCannedMessages() {
+        synchronized(this) {
+            if (!connected || myNodeNum == 0u) {
+                lastError = "Рация не подключена"
+                notifyChanged()
+                return
+            }
+            if (cannedMessagesBusy || pendingCannedSet != null) return
+            val packetID = randomPacketID()
+            val encoded = MeshCBridge.nativeEncodeAdminGetCannedMessages(
+                myNodeNum.toInt(), packetID.toInt(),
+            )
+            if (encoded == null) {
+                lastError = "MeshC: ошибка кодирования get_canned"
+                notifyChanged()
+                return
+            }
+            pendingCannedGet = packetID
+            cannedMessagesBusy = true
+            transport.send(encoded)
+            Diagnostics.log("admin: get_canned_messages packet=$packetID [MeshC]")
+            cannedGetTimeout?.invoke()
+            cannedGetTimeout = scheduler.schedule(10_000) {
+                synchronized(this) {
+                    if (pendingCannedGet != packetID) return@synchronized
+                    pendingCannedGet = null
+                    cannedMessagesBusy = false
+                    statusText = "Быстрые сообщения: рация не ответила"
+                    Diagnostics.log("MeshSession: get_canned — таймаут ожидания ответа [MeshC]")
+                }
+                notifyChanged()
+            }
+        }
+        notifyChanged()
+    }
+
+    /** Установить быстрые сообщения: join('|') →
+        AdminMessage{set_canned_message_module_messages} через MeshC →
+        дождаться ACK/NAK по request_id (механизм adminRequests; статус —
+        свой, не «Канал сохранён»). Пустой список — явная команда «очистить»
+        (энкодер всегда пишет поле 36, даже с пустой строкой).
+        Config-перезапрос не нужен: canned messages не входят в config-дамп. */
+    fun setCannedMessages(messages: List<String>) {
+        synchronized(this) {
+            if (!connected || myNodeNum == 0u) {
+                lastError = "Рация не подключена"
+                notifyChanged()
+                return
+            }
+            if (cannedMessagesBusy || pendingCannedSet != null) return
+            val joined = messages.joinToString("|")
+            val joinedBytes = joined.toByteArray()
+            // Прошивка хранит messages в char[201]: 200 БАЙТ + NUL (ревью P1.2).
+            // Строка длиннее обрезается strncpy без NUL (UB прошивки) и рвётся
+            // посередине UTF-8. Жёсткий лимит на уровне сессии; UI предупреждает
+            // о суммарной длине в БАЙТАХ. Порт setCannedMessages Swift.
+            if (joinedBytes.size > 200) {
+                lastError = "Слишком длинно: рация хранит не более 200 байт (у вас ${joinedBytes.size})"
+                Diagnostics.log("MeshSession: set_canned отклонён — ${joinedBytes.size} байт > 200 [MeshC]")
+                notifyChanged()
+                return
+            }
+            val packetID = randomPacketID()
+            val encoded = MeshCBridge.nativeEncodeAdminSetCannedMessages(
+                myNodeNum.toInt(), packetID.toInt(), joined,
+            )
+            if (encoded == null) {
+                lastError = "MeshC: ошибка кодирования set_canned"
+                notifyChanged()
+                return
+            }
+            adminRequests[packetID] = "быстрые сообщения"
+            pendingCannedSet = packetID
+            cannedMessagesBusy = true
+            transport.send(encoded)
+            Diagnostics.log("admin: set_canned_messages (${messages.size} шт., " +
+                "${joinedBytes.size} байт) [MeshC]")
+            statusText = "Сохраняю быстрые сообщения на рации…"
+        }
+        notifyChanged()
+    }
+
+    /** ADMIN_APP-ответ с canned messages (AdminMessage{11}): строка через
+        '|' → список; пустые элементы отбрасываются (хвостовой разделитель
+        или пустой список рации). Ответ может прийти и после таймаута
+        get-запроса — список всё равно обновляем (данные валидны).
+        Порт applyCannedMessagesResponse Swift. */
+    private fun applyCannedMessagesResponse(raw: String) {
+        cannedGetTimeout?.invoke()
+        cannedGetTimeout = null
+        pendingCannedGet = null
+        cannedMessages = raw.split('|').filter { it.isNotEmpty() }
+        if (pendingCannedSet == null) {
+            cannedMessagesBusy = false
+            statusText = "Быстрые сообщения загружены"
+        }
+        Diagnostics.log("admin: быстрые сообщения загружены (${cannedMessages.size} шт.) [MeshC]")
+        notifyChanged()
+    }
+
+    // MARK: - Конфигурации модулей (ModuleConfig / PositionConfig)
+
+    /** Запросить конфиг модуля рации: для четырёх модулей —
+        AdminMessage{get_module_config_request} через MeshC (ответ — полная
+        секция в AdminMessage{8}); для позиции — AdminMessage{get_config_request:
+        POSITION_CONFIG} (PositionConfig живёт в config.proto, ответ —
+        AdminMessage{6: Config{position}}). Ответ может прийти и после
+        таймаута — кэш всё равно обновляем (данные валидны). Страховка по
+        таймауту — 10 секунд. Порт refreshModuleConfig Swift. */
+    fun refreshModuleConfig(kind: ModuleConfigKind) {
+        synchronized(this) {
+            if (!connected || myNodeNum == 0u) {
+                lastError = "Рация не подключена"
+                notifyChanged()
+                return
+            }
+            if (moduleConfigBusy || pendingModuleSet != null) return
+            val packetID = randomPacketID()
+            val moduleType = when (kind) {
+                ModuleConfigKind.TELEMETRY -> MeshCBridge.ModuleConfigType.TELEMETRY
+                ModuleConfigKind.NEIGHBOR_INFO -> MeshCBridge.ModuleConfigType.NEIGHBORINFO
+                ModuleConfigKind.STORE_FORWARD -> MeshCBridge.ModuleConfigType.STOREFORWARD
+                ModuleConfigKind.EXTERNAL_NOTIFICATION -> MeshCBridge.ModuleConfigType.EXTNOTIF
+                ModuleConfigKind.POSITION -> -1 /* отдельный энкодер */
+            }
+            val encoded = if (kind == ModuleConfigKind.POSITION) {
+                MeshCBridge.nativeEncodeAdminGetPositionConfig(
+                    myNodeNum.toInt(), packetID.toInt(),
+                )
+            } else {
+                MeshCBridge.nativeEncodeAdminGetModuleConfig(
+                    myNodeNum.toInt(), packetID.toInt(), moduleType,
+                )
+            }
+            if (encoded == null) {
+                lastError = "MeshC: ошибка кодирования get для ${kind.label}"
+                notifyChanged()
+                return
+            }
+            pendingModuleGet = packetID to kind
+            moduleConfigBusy = true
+            transport.send(encoded)
+            Diagnostics.log("admin: get_module_config ${kind.label} packet=$packetID [MeshC]")
+            moduleGetTimeout?.invoke()
+            moduleGetTimeout = scheduler.schedule(10_000) {
+                synchronized(this) {
+                    if (pendingModuleGet?.first != packetID) return@synchronized
+                    pendingModuleGet = null
+                    moduleConfigBusy = false
+                    statusText = "${kind.label}: рация не ответила"
+                    Diagnostics.log("MeshSession: get_module_config ${kind.label} — таймаут ожидания ответа [MeshC]")
+                }
+                notifyChanged()
+            }
+        }
+        notifyChanged()
+    }
+
+    /** Отправка уже закодированных байт установки конфига модуля + корреляция
+        ACK/NAK (паттерн sendAdminBytes, но без scheduleConfigRefresh:
+        ModuleConfig не входит в config-дамп; вместо него после ACK —
+        best-effort перезапрос модуля, см. scheduleModuleSetRefresh) */
+    private fun sendModuleSetBytes(encoded: ByteArray, packetID: UInt, kind: ModuleConfigKind) {
+        adminRequests[packetID] = "модуль ${kind.label}"
+        pendingModuleSet = packetID to kind
+        moduleConfigBusy = true
+        transport.send(encoded)
+        Diagnostics.log("admin: set_module_config ${kind.label} packet=$packetID [MeshC]")
+        statusText = "Сохраняю ${kind.label} на рации…"
+    }
+
+    /** Установка конфига модуля телеметрии: полная TelemetryConfig-секция
+        (copy-modify-send — черновик UI инициализируется из кэша сессии) →
+        AdminMessage{set_module_config} → ACK/NAK по request_id. Прошивка
+        заменяет секцию целиком и перезагружает рацию (~7 c после ACK;
+        BLE-обрыв → авто-reconnect). Требует загруженного кэша.
+        Порт setTelemetryConfig Swift. */
+    fun setTelemetryConfig(cfg: ModuleTelemetryConfig) {
+        synchronized(this) {
+            if (telemetryConfig == null) {
+                lastError = "Конфигурация телеметрии ещё не загружена — «Обновить с рации»"
+                notifyChanged()
+                return
+            }
+            if (!connected || myNodeNum == 0u) {
+                lastError = "Рация не подключена"
+                notifyChanged()
+                return
+            }
+            if (moduleConfigBusy || pendingModuleSet != null) return
+            val packetID = randomPacketID()
+            val encoded = MeshCBridge.nativeEncodeAdminSetTelemetry(
+                myNodeNum.toInt(), packetID.toInt(),
+                cfg.deviceUpdateInterval.toInt(), cfg.environmentUpdateInterval.toInt(),
+                cfg.environmentMeasurementEnabled, cfg.environmentScreenEnabled,
+                cfg.environmentDisplayFahrenheit, cfg.airQualityEnabled,
+                cfg.airQualityInterval.toInt(), cfg.powerMeasurementEnabled,
+                cfg.powerUpdateInterval.toInt(), cfg.powerScreenEnabled,
+                cfg.healthMeasurementEnabled, cfg.healthUpdateInterval.toInt(),
+                cfg.healthScreenEnabled, cfg.deviceTelemetryEnabled,
+                cfg.airQualityScreenEnabled,
+            )
+            if (encoded == null) {
+                lastError = "MeshC: ошибка кодирования set telemetry"
+                notifyChanged()
+                return
+            }
+            sendModuleSetBytes(encoded, packetID, ModuleConfigKind.TELEMETRY)
+        }
+        notifyChanged()
+    }
+
+    /** Установка конфига «соседи» (NeighborInfoConfig). Прошивка клампит
+        updateInterval < 14400 c → 21600 c (предупреждение — в UI).
+        Порт setNeighborInfoConfig Swift. */
+    fun setNeighborInfoConfig(cfg: ModuleNeighborInfoConfig) {
+        synchronized(this) {
+            if (neighborInfoConfig == null) {
+                lastError = "Конфигурация Neighbor Info ещё не загружена — «Обновить с рации»"
+                notifyChanged()
+                return
+            }
+            if (!connected || myNodeNum == 0u) {
+                lastError = "Рация не подключена"
+                notifyChanged()
+                return
+            }
+            if (moduleConfigBusy || pendingModuleSet != null) return
+            val packetID = randomPacketID()
+            val encoded = MeshCBridge.nativeEncodeAdminSetNeighborInfo(
+                myNodeNum.toInt(), packetID.toInt(),
+                cfg.enabled, cfg.updateInterval.toInt(), cfg.transmitOverLora,
+            )
+            if (encoded == null) {
+                lastError = "MeshC: ошибка кодирования set neighbor_info"
+                notifyChanged()
+                return
+            }
+            sendModuleSetBytes(encoded, packetID, ModuleConfigKind.NEIGHBOR_INFO)
+        }
+        notifyChanged()
+    }
+
+    /** Установка конфига store-and-forward (StoreForwardConfig).
+        Порт setStoreForwardConfig Swift. */
+    fun setStoreForwardConfig(cfg: ModuleStoreForwardConfig) {
+        synchronized(this) {
+            if (storeForwardConfig == null) {
+                lastError = "Конфигурация Store & Forward ещё не загружена — «Обновить с рации»"
+                notifyChanged()
+                return
+            }
+            if (!connected || myNodeNum == 0u) {
+                lastError = "Рация не подключена"
+                notifyChanged()
+                return
+            }
+            if (moduleConfigBusy || pendingModuleSet != null) return
+            val packetID = randomPacketID()
+            val encoded = MeshCBridge.nativeEncodeAdminSetStoreForward(
+                myNodeNum.toInt(), packetID.toInt(),
+                cfg.enabled, cfg.heartbeat, cfg.records.toInt(),
+                cfg.historyReturnMax.toInt(), cfg.historyReturnWindow.toInt(), cfg.isServer,
+            )
+            if (encoded == null) {
+                lastError = "MeshC: ошибка кодирования set store_forward"
+                notifyChanged()
+                return
+            }
+            sendModuleSetBytes(encoded, packetID, ModuleConfigKind.STORE_FORWARD)
+        }
+        notifyChanged()
+    }
+
+    /** Установка конфига внешнего уведомления (ExternalNotificationConfig).
+        Порт setExternalNotificationConfig Swift. */
+    fun setExternalNotificationConfig(cfg: ModuleExternalNotificationConfig) {
+        synchronized(this) {
+            if (externalNotificationConfig == null) {
+                lastError = "Конфигурация внешнего уведомления ещё не загружена — «Обновить с рации»"
+                notifyChanged()
+                return
+            }
+            if (!connected || myNodeNum == 0u) {
+                lastError = "Рация не подключена"
+                notifyChanged()
+                return
+            }
+            if (moduleConfigBusy || pendingModuleSet != null) return
+            val packetID = randomPacketID()
+            val encoded = MeshCBridge.nativeEncodeAdminSetExternalNotification(
+                myNodeNum.toInt(), packetID.toInt(),
+                cfg.enabled, cfg.outputMs.toInt(), cfg.output.toInt(), cfg.active,
+                cfg.alertMessage, cfg.alertBell, cfg.usePwm,
+                cfg.outputVibra.toInt(), cfg.outputBuzzer.toInt(),
+                cfg.alertMessageVibra, cfg.alertMessageBuzzer,
+                cfg.alertBellVibra, cfg.alertBellBuzzer,
+                cfg.nagTimeout.toInt(), cfg.useI2SAsBuzzer,
+            )
+            if (encoded == null) {
+                lastError = "MeshC: ошибка кодирования set external_notification"
+                notifyChanged()
+                return
+            }
+            sendModuleSetBytes(encoded, packetID, ModuleConfigKind.EXTERNAL_NOTIFICATION)
+        }
+        notifyChanged()
+    }
+
+    /** Установка позиционных настроек (PositionConfig, config.proto):
+        AdminMessage{set_config: Config{position}} — полная секция
+        (copy-modify-send). Прошивка заменяет секцию и перезагружает рацию.
+        Порт setPositionConfig Swift. */
+    fun setPositionConfig(cfg: RadioPositionConfig) {
+        synchronized(this) {
+            if (positionConfig == null) {
+                lastError = "Позиционные настройки ещё не загружены — «Обновить с рации»"
+                notifyChanged()
+                return
+            }
+            if (!connected || myNodeNum == 0u) {
+                lastError = "Рация не подключена"
+                notifyChanged()
+                return
+            }
+            if (moduleConfigBusy || pendingModuleSet != null) return
+            val packetID = randomPacketID()
+            val encoded = MeshCBridge.nativeEncodeAdminSetPositionConfig(
+                myNodeNum.toInt(), packetID.toInt(),
+                cfg.positionBroadcastSecs.toInt(), cfg.positionBroadcastSmartEnabled,
+                cfg.fixedPosition, cfg.gpsEnabled,
+                cfg.gpsUpdateInterval.toInt(), cfg.gpsAttemptTime.toInt(),
+                cfg.positionFlags.toInt(), cfg.rxGpio.toInt(), cfg.txGpio.toInt(),
+                cfg.broadcastSmartMinimumDistance.toInt(),
+                cfg.broadcastSmartMinimumIntervalSecs.toInt(),
+                cfg.gpsEnGpio.toInt(), cfg.gpsMode.toInt(),
+            )
+            if (encoded == null) {
+                lastError = "MeshC: ошибка кодирования set position_config"
+                notifyChanged()
+                return
+            }
+            sendModuleSetBytes(encoded, packetID, ModuleConfigKind.POSITION)
+        }
+        notifyChanged()
+    }
+
+    /** ADMIN_APP-ответ с конфигом модуля (AdminMessage{8}): секция определяется
+        тегом oneof (mc_module). Кэш обновляется всегда (данные валидны, даже
+        если get-таймаут уже сработал); pending и busy снимаются, если секция
+        соответствует ожидавшему get. Порт applyModuleConfigResponse Swift. */
+    private fun applyModuleConfigResponse(data: ModuleConfigData) {
+        val kind = when (data.module) {
+            MeshCBridge.ModuleConfigType.TELEMETRY -> ModuleConfigKind.TELEMETRY
+            MeshCBridge.ModuleConfigType.NEIGHBORINFO -> ModuleConfigKind.NEIGHBOR_INFO
+            MeshCBridge.ModuleConfigType.STOREFORWARD -> ModuleConfigKind.STORE_FORWARD
+            MeshCBridge.ModuleConfigType.EXTNOTIF -> ModuleConfigKind.EXTERNAL_NOTIFICATION
+            else -> {
+                Diagnostics.log("admin: неизвестный модуль $data.module — кэш не обновлён [MeshC]")
+                return
+            }
+        }
+        data.telemetry?.let { telemetryConfig = it }
+        data.neighborInfo?.let { neighborInfoConfig = it }
+        data.storeForward?.let { storeForwardConfig = it }
+        data.externalNotification?.let { externalNotificationConfig = it }
+        Diagnostics.log("admin: конфиг модуля ${kind.label} загружен [MeshC]")
+        if (pendingModuleGet?.second == kind) {
+            // Таймер гасим ТОЛЬКО для того запроса, на который пришёл ответ
+            // (ревью P1.4: безусловный cancel проглатывал таймер нового get,
+            // если приходил запоздалый ответ старого — busy мог зависнуть).
+            // Порт applyModuleConfigResponse Swift.
+            moduleGetTimeout?.invoke()
+            moduleGetTimeout = null
+            pendingModuleGet = null
+            moduleConfigBusy = false
+            statusText = "${kind.label}: конфигурация получена"
+        }
+    }
+
+    /** Ответ/дамп с PositionConfig (AdminMessage{6: Config{position}} или
+        FromRadio.config): кэш обновляется всегда; pending get-запроса
+        снимается, если это был именно он. Вызывается и из config-дампа
+        (applyConfig) — при подключении секция приходит без запроса.
+        Порт applyPositionConfigResponse Swift. */
+    private fun applyPositionConfigResponse(pc: PositionConfigData) {
+        positionConfig = RadioPositionConfig(
+            positionBroadcastSecs = pc.positionBroadcastSecs,
+            positionBroadcastSmartEnabled = pc.smartEnabled,
+            fixedPosition = pc.fixedPosition,
+            gpsEnabled = pc.gpsEnabled,
+            gpsUpdateInterval = pc.gpsUpdateInterval,
+            gpsAttemptTime = pc.gpsAttemptTime,
+            positionFlags = pc.positionFlags,
+            rxGpio = pc.rxGpio,
+            txGpio = pc.txGpio,
+            broadcastSmartMinimumDistance = pc.smartMinDistance,
+            broadcastSmartMinimumIntervalSecs = pc.smartMinIntervalSecs,
+            gpsEnGpio = pc.gpsEnGpio,
+            gpsMode = pc.gpsMode,
+        )
+        Diagnostics.log("admin: позиционные настройки загружены (broadcast=${pc.positionBroadcastSecs} c) [MeshC]")
+        if (pendingModuleGet?.second == ModuleConfigKind.POSITION) {
+            moduleGetTimeout?.invoke()
+            moduleGetTimeout = null
+            pendingModuleGet = null
+            moduleConfigBusy = false
+            statusText = "Позиционные настройки загружены"
+        }
+    }
+
+    /** Best-effort перезапрос модуля после ACK установки: прошивка могла
+        клампит значения; ответ обычно приходит до перезагрузки (~7 c).
+        При обрыве соединения отменяется (pending чистит handleConnectionChanged). */
+    private fun scheduleModuleSetRefresh(kind: ModuleConfigKind) {
+        moduleSetRefresh?.invoke()
+        moduleSetRefresh = scheduler.schedule(3_000) {
+            synchronized(this) {
+                moduleSetRefresh = null
+            }
+            refreshModuleConfig(kind)
+        }
     }
 
     /** Включить/выключить показ позиционных рассылок каналов как сообщений

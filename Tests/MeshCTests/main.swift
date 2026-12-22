@@ -1391,6 +1391,605 @@ func testAdminEncodersCrossValidation() throws {
     check(flag, "remove_fixed_position = true")
 }
 
+// MARK: - Canned messages (CannedMessageModule) ↔ SwiftProtobuf
+
+func testCannedMessagesCrossValidation() throws {
+    /// ToRadio → packet → decoded(ADMIN_APP) → AdminMessage (+ проверка пакета)
+    func decodeAdmin(_ bytes: [UInt8], expectedID: UInt32) throws -> AdminMessage {
+        let toRadio = try ToRadio(serializedBytes: bytes)
+        guard case .some(.packet(let pkt))? = toRadio.payloadVariant else {
+            failures.append("canned: ожидали packet")
+            throw URLError(.badServerResponse)
+        }
+        expectEqual(pkt.id, expectedID, "canned: packet id")
+        expectEqual(pkt.to, UInt32(42), "canned: packet to=my_node_num")
+        guard case .some(.decoded(let data))? = pkt.payloadVariant else {
+            failures.append("canned: ожидали decoded")
+            throw URLError(.badServerResponse)
+        }
+        expectEqual(data.portnum, .adminApp, "canned: portnum")
+        check(data.wantResponse, "canned: want_response=true (ACK/NAK по request_id)")
+        return try AdminMessage(serializedBytes: data.payload)
+    }
+
+    /// Сырые байты AdminMessage → FromRadio{packet{decoded{ADMIN_APP}}}
+    /// (для случаев, где SwiftProtobuf опускает пустую строку на проводе)
+    func wrapAdminAsFromRadio(_ adminBytes: [UInt8], packetID: UInt32) -> [UInt8] {
+        var out: [UInt8] = []
+        out.append(0x0D) // MeshPacket.from (fixed32) = 42
+        out.append(contentsOf: [42, 0, 0, 0])
+        var data: [UInt8] = [0x08, 0x06] // Data.portnum = ADMIN_APP (6)
+        data.append(0x12)                // Data.payload (LEN)
+        data.append(UInt8(adminBytes.count))
+        data.append(contentsOf: adminBytes)
+        out.append(0x22) // MeshPacket.decoded (LEN)
+        out.append(UInt8(data.count))
+        out.append(contentsOf: data)
+        out.append(0x35) // MeshPacket.id (fixed32)
+        out.append(contentsOf: [UInt8(packetID & 0xFF), UInt8((packetID >> 8) & 0xFF),
+                                UInt8((packetID >> 16) & 0xFF), UInt8((packetID >> 24) & 0xFF)])
+        var fr: [UInt8] = [0x12, UInt8(out.count)] // FromRadio.packet (LEN)
+        fr.append(contentsOf: out)
+        return fr
+    }
+
+    var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+
+    // 1. Запрос get: AdminMessage{getCannedMessageModuleMessagesRequest = true}
+    let nGet = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+        Int(meshc_enc_admin_get_canned_messages(ptr.baseAddress!, ptr.count, 201, 42))
+    }
+    check(nGet > 0, "get_canned закодирован")
+    let adminGet = try decodeAdmin(Array(buf.prefix(nGet)), expectedID: 201)
+    guard case .some(.getCannedMessageModuleMessagesRequest(let req))? = adminGet.payloadVariant
+    else {
+        failures.append("get_canned: ожидали getCannedMessageModuleMessagesRequest")
+        return
+    }
+    check(req, "get_canned request = true")
+
+    // 2. Установка: AdminMessage{setCannedMessageModuleMessages = "A|B|C"}
+    let msgs = "Помогите|Ок|Извините"
+    let nSet = msgs.withCString { msgPtr -> Int in
+        buf.withUnsafeMutableBufferPointer { ptr -> Int in
+            Int(meshc_enc_admin_set_canned_messages(ptr.baseAddress!, ptr.count,
+                                                    202, 42, msgPtr, msgs.utf8.count))
+        }
+    }
+    check(nSet > 0, "set_canned закодирован")
+    let adminSet = try decodeAdmin(Array(buf.prefix(nSet)), expectedID: 202)
+    guard case .some(.setCannedMessageModuleMessages(let s))? = adminSet.payloadVariant else {
+        failures.append("set_canned: ожидали setCannedMessageModuleMessages")
+        return
+    }
+    expectEqual(s, msgs, "set_canned messages через '|'")
+
+    // 3. Пустая установка: поле 36 присутствует на проводе (len=0) —
+    //    явная команда «очистить список»; SwiftProtobuf парсит её как
+    //    установленный oneof-вариант с пустой строкой
+    let nEmpty = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+        Int(meshc_enc_admin_set_canned_messages(ptr.baseAddress!, ptr.count, 203, 42, nil, 0))
+    }
+    check(nEmpty > 0, "set_canned (пусто) закодирован")
+    let adminEmpty = try decodeAdmin(Array(buf.prefix(nEmpty)), expectedID: 203)
+    if case .some(.setCannedMessageModuleMessages(let s))? = adminEmpty.payloadVariant {
+        expectEqual(s, "", "set_canned (пусто): пустая строка на проводе")
+    } else {
+        // SwiftProtobuf не пометил вариант — проверяем сырые байты:
+        // AdminMessage payload ровно tag(36,LEN)+len=0 = [0xA2, 0x02, 0x00]
+        let toRadio = try ToRadio(serializedBytes: Array(buf.prefix(nEmpty)))
+        guard case .some(.packet(let pkt))? = toRadio.payloadVariant,
+              case .some(.decoded(let data))? = pkt.payloadVariant else { return }
+        check(data.payload.count == 3
+              && data.payload[0] == 0xA2 && data.payload[1] == 0x02
+              && data.payload[2] == 0x00,
+              "set_canned (пусто): tag 36 LEN 0 на проводе")
+    }
+
+    // 4. Декод ответа: SwiftProtobuf FromRadio → MeshC (строка через '|')
+    func cannedResponse(_ messages: String) throws -> [UInt8] {
+        var admin = AdminMessage()
+        admin.payloadVariant = .getCannedMessageModuleMessagesResponse(messages)
+        var data = DataMessage()
+        data.portnum = .adminApp
+        data.payload = try admin.serializedData()
+        var pkt = MeshPacket()
+        pkt.id = 301
+        pkt.from = 42
+        pkt.to = 7
+        pkt.decoded = data
+        var fr = FromRadio()
+        fr.payloadVariant = .packet(pkt)
+        return [UInt8](try fr.serializedData())
+    }
+
+    let respBytes = try cannedResponse("A|B|C")
+    var evt = MeshcFromRadioEvent()
+    let ok = respBytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, $0.count, &evt)
+    }
+    check(ok, "canned response декодирован")
+    check(evt.is_admin_response, "canned response: admin-ответ распознан")
+    check(evt.has_canned_messages, "canned response: поле 11 передано")
+    let raw = evtString(Int(MESHC_MAX_CANNED_LEN)) {
+        meshc_evt_canned_messages(&evt, $0, Int(MESHC_MAX_CANNED_LEN))
+    }
+    expectEqual(raw, "A|B|C", "canned response: строка через '|'")
+
+    // 5. Пустая строка ответа: SwiftProtobuf опускает пустую строку на проводе
+    //    (proto3 default omission) — собираем AdminMessage{11: LEN 0} вручную
+    let emptyResp = wrapAdminAsFromRadio([0x5A, 0x00], packetID: 302)
+    var evtEmpty = MeshcFromRadioEvent()
+    let okEmpty = emptyResp.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, $0.count, &evtEmpty)
+    }
+    check(okEmpty && evtEmpty.has_canned_messages, "canned response (пусто): поле передано")
+    let rawEmpty = evtString(Int(MESHC_MAX_CANNED_LEN)) {
+        meshc_evt_canned_messages(&evtEmpty, $0, Int(MESHC_MAX_CANNED_LEN))
+    }
+    expectEqual(rawEmpty, "", "canned response (пусто): пустая строка")
+
+    // 6. Незнакомые поля AdminMessage молча пропускаются
+    //    field 7 LEN 2 (мусор) + field 11 "x|y" + field 99 LEN 1 (мусор)
+    let mixedAdmin: [UInt8] = [
+        0x3A, 0x02, 0x01, 0x02,        // field 7, LEN 2 — неизвестно MeshC
+        0x5A, 0x03, 0x78, 0x7C, 0x79,  // field 11: "x|y"
+        0xF2, 0x06, 0x01, 0xFF,        // field 99, LEN 1 — неизвестно MeshC
+    ]
+    let mixedResp = wrapAdminAsFromRadio(mixedAdmin, packetID: 303)
+    var evtMixed = MeshcFromRadioEvent()
+    let okMixed = mixedResp.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, $0.count, &evtMixed)
+    }
+    check(okMixed && evtMixed.has_canned_messages, "canned response: незнакомые поля пропущены")
+    let rawMixed = evtString(Int(MESHC_MAX_CANNED_LEN)) {
+        meshc_evt_canned_messages(&evtMixed, $0, Int(MESHC_MAX_CANNED_LEN))
+    }
+    expectEqual(rawMixed, "x|y", "canned response: строка среди незнакомых полей")
+}
+
+// MARK: - Конфигурации модулей (ModuleConfig / PositionConfig) ↔ SwiftProtobuf
+
+func testModuleConfigCrossValidation() throws {
+    /// ToRadio → packet → decoded(ADMIN_APP) → AdminMessage (+ проверка пакета)
+    func decodeAdmin(_ bytes: [UInt8], expectedID: UInt32) throws -> AdminMessage {
+        let toRadio = try ToRadio(serializedBytes: bytes)
+        guard case .some(.packet(let pkt))? = toRadio.payloadVariant else {
+            failures.append("mc: ожидали packet")
+            throw URLError(.badServerResponse)
+        }
+        expectEqual(pkt.id, expectedID, "mc: packet id")
+        expectEqual(pkt.to, UInt32(42), "mc: packet to=my_node_num")
+        guard case .some(.decoded(let data))? = pkt.payloadVariant else {
+            failures.append("mc: ожидали decoded")
+            throw URLError(.badServerResponse)
+        }
+        expectEqual(data.portnum, .adminApp, "mc: portnum")
+        check(data.wantResponse, "mc: want_response=true (ACK/NAK по request_id)")
+        return try AdminMessage(serializedBytes: data.payload)
+    }
+
+    /// Сырые байты AdminMessage → FromRadio{packet{decoded{ADMIN_APP}}}
+    func wrapAdminAsFromRadio(_ adminBytes: [UInt8], packetID: UInt32) -> [UInt8] {
+        var out: [UInt8] = []
+        out.append(0x0D) // MeshPacket.from (fixed32) = 42
+        out.append(contentsOf: [42, 0, 0, 0])
+        var data: [UInt8] = [0x08, 0x06] // Data.portnum = ADMIN_APP (6)
+        data.append(0x12)                // Data.payload (LEN)
+        data.append(UInt8(adminBytes.count))
+        data.append(contentsOf: adminBytes)
+        out.append(0x22) // MeshPacket.decoded (LEN)
+        out.append(UInt8(data.count))
+        out.append(contentsOf: data)
+        out.append(0x35) // MeshPacket.id (fixed32)
+        out.append(contentsOf: [UInt8(packetID & 0xFF), UInt8((packetID >> 8) & 0xFF),
+                                UInt8((packetID >> 16) & 0xFF), UInt8((packetID >> 24) & 0xFF)])
+        var fr: [UInt8] = [0x12, UInt8(out.count)] // FromRadio.packet (LEN)
+        fr.append(contentsOf: out)
+        return fr
+    }
+
+    var buf = [UInt8](repeating: 0, count: Int(MESHC_MAX_MSG_LEN))
+
+    // 1. Запросы get: AdminMessage{get_module_config_request = type}
+    let getCases: [(UInt32, AdminMessage.ModuleConfigType, String)] = [
+        (MESHC_MC_TELEMETRY_CONFIG, .telemetryConfig, "telemetry"),
+        (MESHC_MC_NEIGHBORINFO_CONFIG, .neighborinfoConfig, "neighbor_info"),
+        (MESHC_MC_STOREFORWARD_CONFIG, .storeforwardConfig, "store_forward"),
+        (MESHC_MC_EXTNOTIF_CONFIG, .extnotifConfig, "extnotif"),
+    ]
+    for (i, tc) in getCases.enumerated() {
+        let n = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+            Int(meshc_enc_admin_get_module_config(ptr.baseAddress!, ptr.count,
+                                                  UInt32(501 + i), 42, tc.0))
+        }
+        check(n > 0, "mc get \(tc.2): закодирован")
+        let admin = try decodeAdmin(Array(buf.prefix(n)), expectedID: UInt32(501 + i))
+        guard case .some(.getModuleConfigRequest(let got))? = admin.payloadVariant else {
+            failures.append("mc get \(tc.2): ожидали getModuleConfigRequest")
+            continue
+        }
+        expectEqual(got, tc.1, "mc get \(tc.2): ModuleConfigType")
+    }
+    // Запрос position: AdminMessage{get_config_request = positionConfig}
+    let nPosGet = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+        Int(meshc_enc_admin_get_position_config(ptr.baseAddress!, ptr.count, 505, 42))
+    }
+    check(nPosGet > 0, "mc get position: закодирован")
+    let adminPosGet = try decodeAdmin(Array(buf.prefix(nPosGet)), expectedID: 505)
+    guard case .some(.getConfigRequest(let cfgType))? = adminPosGet.payloadVariant else {
+        failures.append("mc get position: ожидали getConfigRequest")
+        throw URLError(.badServerResponse)
+    }
+    expectEqual(cfgType, AdminMessage.ConfigType.positionConfig, "mc get position: ConfigType")
+
+    // 2. Установка telemetry: MeshC-байты побайтно == сериализация SwiftProtobuf
+    //    (порядок полей + proto3 default omission совпадают — golden wire)
+    var telSP = ModuleConfig.TelemetryConfig()
+    telSP.deviceUpdateInterval = 3600
+    telSP.environmentUpdateInterval = 7200
+    telSP.environmentMeasurementEnabled = true
+    telSP.deviceTelemetryEnabled = true
+    var mcSP = ModuleConfig()
+    mcSP.payloadVariant = .telemetry(telSP)
+    var adminSP = AdminMessage()
+    adminSP.payloadVariant = .setModuleConfig(mcSP)
+    let adminSPBytes = [UInt8](try adminSP.serializedData())
+
+    let nSetTel = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+        var t = MeshcAdminTelemetry()
+        t.packet_id = 506
+        t.my_node_num = 42
+        t.device_update_interval = 3600
+        t.environment_update_interval = 7200
+        t.environment_measurement_enabled = true
+        t.device_telemetry_enabled = true
+        return Int(meshc_enc_admin_set_telemetry(ptr.baseAddress!, ptr.count, &t))
+    }
+    check(nSetTel > 0, "mc set telemetry: закодирован")
+    let parsedTel = try decodeAdmin(Array(buf.prefix(nSetTel)), expectedID: 506)
+    guard case .some(.setModuleConfig(let gotMc))? = parsedTel.payloadVariant,
+          case .some(.telemetry(let gotTel))? = gotMc.payloadVariant else {
+        failures.append("mc set telemetry: ожидали setModuleConfig{telemetry}")
+        throw URLError(.badServerResponse)
+    }
+    expectEqual(gotTel.deviceUpdateInterval, UInt32(3600), "mc set telemetry: device_update_interval")
+    expectEqual(gotTel.environmentUpdateInterval, UInt32(7200), "mc set telemetry: environment_update_interval")
+    check(gotTel.environmentMeasurementEnabled, "mc set telemetry: environment_measurement_enabled")
+    check(gotTel.deviceTelemetryEnabled, "mc set telemetry: device_telemetry_enabled")
+    let toRadioTel = try ToRadio(serializedBytes: Array(buf.prefix(nSetTel)))
+    guard case .some(.packet(let pktTel))? = toRadioTel.payloadVariant,
+          case .some(.decoded(let dataTel))? = pktTel.payloadVariant else {
+        failures.append("mc set telemetry: ожидали decoded")
+        throw URLError(.badServerResponse)
+    }
+    expectEqual(Array(dataTel.payload), adminSPBytes, "mc set telemetry: wire == SwiftProtobuf")
+
+    // 3. Установка neighbor_info / store_forward / external_notification — структура
+    let nSetNI = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+        var ni = MeshcAdminNeighborInfo()
+        ni.packet_id = 507
+        ni.my_node_num = 42
+        ni.enabled = true
+        ni.update_interval = 21600
+        ni.transmit_over_lora = true
+        return Int(meshc_enc_admin_set_neighbor_info(ptr.baseAddress!, ptr.count, &ni))
+    }
+    check(nSetNI > 0, "mc set neighbor_info: закодирован")
+    let parsedNI = try decodeAdmin(Array(buf.prefix(nSetNI)), expectedID: 507)
+    guard case .some(.setModuleConfig(let gotMcNI))? = parsedNI.payloadVariant,
+          case .some(.neighborInfo(let gotNI))? = gotMcNI.payloadVariant else {
+        failures.append("mc set neighbor_info: ожидали setModuleConfig{neighbor_info}")
+        throw URLError(.badServerResponse)
+    }
+    check(gotNI.enabled, "mc set neighbor_info: enabled")
+    expectEqual(gotNI.updateInterval, UInt32(21600), "mc set neighbor_info: update_interval")
+    check(gotNI.transmitOverLora, "mc set neighbor_info: transmit_over_lora")
+
+    let nSetSF = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+        var sf = MeshcAdminStoreForward()
+        sf.packet_id = 508
+        sf.my_node_num = 42
+        sf.enabled = true
+        sf.heartbeat = true
+        sf.records = 100
+        sf.history_return_max = 25
+        sf.history_return_window = 240
+        sf.is_server = false
+        return Int(meshc_enc_admin_set_store_forward(ptr.baseAddress!, ptr.count, &sf))
+    }
+    check(nSetSF > 0, "mc set store_forward: закодирован")
+    let parsedSF = try decodeAdmin(Array(buf.prefix(nSetSF)), expectedID: 508)
+    guard case .some(.setModuleConfig(let gotMcSF))? = parsedSF.payloadVariant,
+          case .some(.storeForward(let gotSF))? = gotMcSF.payloadVariant else {
+        failures.append("mc set store_forward: ожидали setModuleConfig{store_forward}")
+        throw URLError(.badServerResponse)
+    }
+    check(gotSF.enabled && gotSF.heartbeat, "mc set store_forward: enabled/heartbeat")
+    expectEqual(gotSF.records, UInt32(100), "mc set store_forward: records")
+    expectEqual(gotSF.historyReturnMax, UInt32(25), "mc set store_forward: history_return_max")
+    expectEqual(gotSF.historyReturnWindow, UInt32(240), "mc set store_forward: history_return_window")
+    check(!gotSF.isServer, "mc set store_forward: is_server=false")
+
+    let nSetEN = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+        var en = MeshcAdminExternalNotification()
+        en.packet_id = 509
+        en.my_node_num = 42
+        en.enabled = true
+        en.output_ms = 1000
+        en.output = 13
+        en.active = true
+        en.alert_message = true
+        en.alert_bell = true
+        en.use_pwm = false
+        en.output_vibra = 0
+        en.output_buzzer = 4
+        en.alert_message_vibra = true
+        en.alert_message_buzzer = false
+        en.alert_bell_vibra = false
+        en.alert_bell_buzzer = true
+        en.nag_timeout = 60
+        en.use_i2s_as_buzzer = false
+        return Int(meshc_enc_admin_set_external_notification(ptr.baseAddress!, ptr.count, &en))
+    }
+    check(nSetEN > 0, "mc set external_notification: закодирован")
+    let parsedEN = try decodeAdmin(Array(buf.prefix(nSetEN)), expectedID: 509)
+    guard case .some(.setModuleConfig(let gotMcEN))? = parsedEN.payloadVariant,
+          case .some(.externalNotification(let gotEN))? = gotMcEN.payloadVariant else {
+        failures.append("mc set external_notification: ожидали setModuleConfig{external_notification}")
+        throw URLError(.badServerResponse)
+    }
+    check(gotEN.enabled && gotEN.active && gotEN.alertMessage && gotEN.alertBell,
+          "mc set external_notification: bool-поля")
+    expectEqual(gotEN.outputMs, UInt32(1000), "mc set external_notification: output_ms")
+    expectEqual(gotEN.output, UInt32(13), "mc set external_notification: output")
+    expectEqual(gotEN.outputBuzzer, UInt32(4), "mc set external_notification: output_buzzer")
+    check(gotEN.alertMessageVibra && gotEN.alertBellBuzzer && !gotEN.alertMessageBuzzer,
+          "mc set external_notification: vibra/buzzer-алерты")
+    expectEqual(gotEN.nagTimeout, UInt32(60), "mc set external_notification: nag_timeout")
+    check(!gotEN.usePwm && !gotEN.useI2SAsBuzzer, "mc set external_notification: pwm/i2s=false")
+
+    // 4. Установка position_config: AdminMessage{set_config = Config{position}}
+    let nSetPos = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+        var p = MeshcAdminPositionConfig()
+        p.packet_id = 510
+        p.my_node_num = 42
+        p.position_broadcast_secs = 3600
+        p.position_broadcast_smart_enabled = true
+        p.fixed_position = false
+        p.gps_enabled = true
+        p.gps_update_interval = 120
+        p.gps_attempt_time = 30
+        p.position_flags = 0x0001 // ALTITUDE
+        p.broadcast_smart_minimum_interval_secs = 900
+        p.gps_mode = 1 // enabled
+        return Int(meshc_enc_admin_set_position_config(ptr.baseAddress!, ptr.count, &p))
+    }
+    check(nSetPos > 0, "mc set position_config: закодирован")
+    let parsedPos = try decodeAdmin(Array(buf.prefix(nSetPos)), expectedID: 510)
+    guard case .some(.setConfig(let gotCfg))? = parsedPos.payloadVariant,
+          case .some(.position(let gotPosCfg))? = gotCfg.payloadVariant else {
+        failures.append("mc set position_config: ожидали setConfig{position}")
+        throw URLError(.badServerResponse)
+    }
+    expectEqual(gotPosCfg.positionBroadcastSecs, UInt32(3600), "mc set position: broadcast_secs")
+    check(gotPosCfg.positionBroadcastSmartEnabled, "mc set position: smart_enabled")
+    check(gotPosCfg.gpsEnabled, "mc set position: gps_enabled")
+    expectEqual(gotPosCfg.gpsUpdateInterval, UInt32(120), "mc set position: gps_update_interval")
+    expectEqual(gotPosCfg.gpsAttemptTime, UInt32(30), "mc set position: gps_attempt_time")
+    expectEqual(gotPosCfg.positionFlags, UInt32(0x0001), "mc set position: position_flags")
+    expectEqual(gotPosCfg.broadcastSmartMinimumIntervalSecs, UInt32(900),
+                "mc set position: smart_min_interval")
+    expectEqual(gotPosCfg.gpsMode.rawValue, 1, "mc set position: gps_mode")
+    check(!gotPosCfg.fixedPosition, "mc set position: fixed_position=false")
+
+    // 5. Декод ответов: SwiftProtobuf FromRadio → MeshC
+    func moduleConfigResponse(_ mc: ModuleConfig, id: UInt32) throws -> [UInt8] {
+        var admin = AdminMessage()
+        admin.payloadVariant = .getModuleConfigResponse(mc)
+        var data = DataMessage()
+        data.portnum = .adminApp
+        data.payload = try admin.serializedData()
+        var pkt = MeshPacket()
+        pkt.id = id
+        pkt.from = 42
+        pkt.to = 7
+        pkt.decoded = data
+        var fr = FromRadio()
+        fr.payloadVariant = .packet(pkt)
+        return [UInt8](try fr.serializedData())
+    }
+
+    // 5a. telemetry: device=3600, env=7200, env_measurement=true, air_quality_interval=600
+    var telResp = ModuleConfig.TelemetryConfig()
+    telResp.deviceUpdateInterval = 3600
+    telResp.environmentUpdateInterval = 7200
+    telResp.environmentMeasurementEnabled = true
+    telResp.airQualityEnabled = true
+    telResp.airQualityInterval = 600
+    telResp.healthUpdateInterval = 0 // proto3 default — на проводе опускается
+    var mcResp = ModuleConfig()
+    mcResp.payloadVariant = .telemetry(telResp)
+    let respBytes = try moduleConfigResponse(mcResp, id: 511)
+    var evt = MeshcFromRadioEvent()
+    let okResp = respBytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, $0.count, &evt)
+    }
+    check(okResp, "mc response telemetry: декодирован")
+    check(evt.is_admin_response, "mc response telemetry: admin-ответ")
+    check(evt.mc_present, "mc response telemetry: секция получена")
+    expectEqual(evt.mc_module, Int32(MESHC_MC_TELEMETRY_CONFIG), "mc response telemetry: module")
+    expectEqual(evt.mc_tel_device_update_interval, UInt32(3600), "mc response telemetry: device_update_interval")
+    expectEqual(evt.mc_tel_environment_update_interval, UInt32(7200), "mc response telemetry: environment_update_interval")
+    check(evt.mc_tel_environment_measurement_enabled, "mc response telemetry: environment_measurement_enabled")
+    check(evt.mc_tel_air_quality_enabled, "mc response telemetry: air_quality_enabled")
+    expectEqual(evt.mc_tel_air_quality_interval, UInt32(600), "mc response telemetry: air_quality_interval")
+    // Отсутствующее поле (0 на проводе опущено) → sentinel UINT32_MAX
+    expectEqual(evt.mc_tel_health_update_interval, UInt32.max, "mc response telemetry: сентинел health_update_interval")
+    check(!evt.mc_tel_device_telemetry_enabled, "mc response telemetry: отсутствующий bool = false")
+
+    // 5b. neighbor_info: enabled=true, update_interval=14400
+    var niResp = ModuleConfig.NeighborInfoConfig()
+    niResp.enabled = true
+    niResp.updateInterval = 14400
+    niResp.transmitOverLora = false
+    var mcNI = ModuleConfig()
+    mcNI.payloadVariant = .neighborInfo(niResp)
+    let niBytes = try moduleConfigResponse(mcNI, id: 512)
+    var evtNI = MeshcFromRadioEvent()
+    let okNI = niBytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, $0.count, &evtNI)
+    }
+    check(okNI && evtNI.mc_present, "mc response neighbor_info: декодирован")
+    expectEqual(evtNI.mc_module, Int32(MESHC_MC_NEIGHBORINFO_CONFIG), "mc response neighbor_info: module")
+    check(evtNI.mc_ni_enabled, "mc response neighbor_info: enabled")
+    expectEqual(evtNI.mc_ni_update_interval, UInt32(14400), "mc response neighbor_info: update_interval")
+    check(!evtNI.mc_ni_transmit_over_lora, "mc response neighbor_info: transmit_over_lora=false")
+
+    // 5c. store_forward: enabled=true, records=250, is_server=true
+    var sfResp = ModuleConfig.StoreForwardConfig()
+    sfResp.enabled = true
+    sfResp.records = 250
+    sfResp.isServer = true
+    var mcSF = ModuleConfig()
+    mcSF.payloadVariant = .storeForward(sfResp)
+    let sfBytes = try moduleConfigResponse(mcSF, id: 513)
+    var evtSF = MeshcFromRadioEvent()
+    let okSF = sfBytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, $0.count, &evtSF)
+    }
+    check(okSF && evtSF.mc_present, "mc response store_forward: декодирован")
+    expectEqual(evtSF.mc_module, Int32(MESHC_MC_STOREFORWARD_CONFIG), "mc response store_forward: module")
+    check(evtSF.mc_sf_enabled && evtSF.mc_sf_is_server, "mc response store_forward: bool-поля")
+    expectEqual(evtSF.mc_sf_records, UInt32(250), "mc response store_forward: records")
+
+    // 5d. external_notification: enabled=true, output_ms=500, nag_timeout=60
+    var enResp = ModuleConfig.ExternalNotificationConfig()
+    enResp.enabled = true
+    enResp.outputMs = 500
+    enResp.nagTimeout = 60
+    enResp.alertMessage = true
+    var mcEN = ModuleConfig()
+    mcEN.payloadVariant = .externalNotification(enResp)
+    let enBytes = try moduleConfigResponse(mcEN, id: 514)
+    var evtEN = MeshcFromRadioEvent()
+    let okEN = enBytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, $0.count, &evtEN)
+    }
+    check(okEN && evtEN.mc_present, "mc response external_notification: декодирован")
+    expectEqual(evtEN.mc_module, Int32(MESHC_MC_EXTNOTIF_CONFIG), "mc response external_notification: module")
+    check(evtEN.mc_en_enabled && evtEN.mc_en_alert_message, "mc response external_notification: bool-поля")
+    expectEqual(evtEN.mc_en_output_ms, UInt32(500), "mc response external_notification: output_ms")
+    expectEqual(evtEN.mc_en_nag_timeout, UInt32(60), "mc response external_notification: nag_timeout")
+
+    // 5e. Незнакомая секция (mqtt) → mc_present=false, разбор не падает
+    var mqttResp = ModuleConfig.MQTTConfig()
+    mqttResp.enabled = true
+    mqttResp.address = "broker.example"
+    var mcMqtt = ModuleConfig()
+    mcMqtt.payloadVariant = .mqtt(mqttResp)
+    let mqttBytes = try moduleConfigResponse(mcMqtt, id: 515)
+    var evtMqtt = MeshcFromRadioEvent()
+    let okMqtt = mqttBytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, $0.count, &evtMqtt)
+    }
+    check(okMqtt, "mc response mqtt: не ломает разбор")
+    check(!evtMqtt.mc_present && evtMqtt.mc_module == -1, "mc response mqtt: mc_present=false")
+
+    // 5f. PositionConfig: ответ get_config_response (AdminMessage{6: Config{position}})
+    var posResp = Config.PositionConfig()
+    posResp.positionBroadcastSecs = 7200
+    posResp.positionBroadcastSmartEnabled = true
+    posResp.fixedPosition = true
+    posResp.gpsEnabled = false
+    posResp.gpsUpdateInterval = 0
+    var cfgResp = Config()
+    cfgResp.payloadVariant = .position(posResp)
+    var adminPosResp = AdminMessage()
+    adminPosResp.payloadVariant = .getConfigResponse(cfgResp)
+    var dataPos = DataMessage()
+    dataPos.portnum = .adminApp
+    dataPos.payload = try adminPosResp.serializedData()
+    var pktPos = MeshPacket()
+    pktPos.id = 516
+    pktPos.from = 42
+    pktPos.to = 7
+    pktPos.decoded = dataPos
+    var frPos = FromRadio()
+    frPos.payloadVariant = .packet(pktPos)
+    let posBytes = [UInt8](try frPos.serializedData())
+    var evtPos = MeshcFromRadioEvent()
+    let okPos = posBytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, $0.count, &evtPos)
+    }
+    check(okPos && evtPos.has_pos_config, "mc response position: get_config_response декодирован")
+    expectEqual(evtPos.pos_cfg_broadcast_secs, UInt32(7200), "mc response position: broadcast_secs")
+    check(evtPos.pos_cfg_smart_enabled && evtPos.pos_cfg_fixed_position,
+          "mc response position: smart/fixed bool")
+    expectEqual(evtPos.position_fixed, Int32(1), "mc response position: position_fixed (старая семантика)")
+    expectEqual(evtPos.pos_cfg_gps_update_interval, UInt32.max, "mc response position: сентинел gps_update_interval")
+
+    // 5g. PositionConfig из config-дампа (FromRadio.config → Config{position})
+    var frDump = FromRadio()
+    frDump.payloadVariant = .config(cfgResp)
+    let dumpBytes = [UInt8](try frDump.serializedData())
+    var evtDump = MeshcFromRadioEvent()
+    let okDump = dumpBytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, $0.count, &evtDump)
+    }
+    check(okDump && evtDump.type == MESHC_EVT_CONFIG && evtDump.has_pos_config,
+          "mc response position: config-дамп декодирован")
+    expectEqual(evtDump.pos_cfg_broadcast_secs, UInt32(7200), "mc response position (дамп): broadcast_secs")
+    check(evtDump.pos_cfg_fixed_position, "mc response position (дамп): fixed_position")
+
+    // 6. Round-trip copy-modify-send: SwiftProtobuf-ответ → MeshC decode →
+    //    MeshC encode (правка одного поля) → SwiftProtobuf parse
+    let rtResp = try moduleConfigResponse(mcResp, id: 517)
+    var evtRT = MeshcFromRadioEvent()
+    let okRT = rtResp.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, $0.count, &evtRT)
+    }
+    check(okRT && evtRT.mc_present, "round-trip: исходный ответ декодирован")
+    let nRT = buf.withUnsafeMutableBufferPointer { ptr -> Int in
+        var t = MeshcAdminTelemetry()
+        t.packet_id = 518
+        t.my_node_num = 42
+        // Правка: device_update_interval 3600 → 900; остальное — из ответа
+        t.device_update_interval = 900
+        t.environment_update_interval = evtRT.mc_tel_environment_update_interval == UInt32.max
+            ? 0 : evtRT.mc_tel_environment_update_interval
+        t.environment_measurement_enabled = evtRT.mc_tel_environment_measurement_enabled
+        t.environment_screen_enabled = evtRT.mc_tel_environment_screen_enabled
+        t.environment_display_fahrenheit = evtRT.mc_tel_environment_display_fahrenheit
+        t.air_quality_enabled = evtRT.mc_tel_air_quality_enabled
+        t.air_quality_interval = evtRT.mc_tel_air_quality_interval == UInt32.max
+            ? 0 : evtRT.mc_tel_air_quality_interval
+        t.power_measurement_enabled = evtRT.mc_tel_power_measurement_enabled
+        t.power_update_interval = evtRT.mc_tel_power_update_interval == UInt32.max
+            ? 0 : evtRT.mc_tel_power_update_interval
+        t.power_screen_enabled = evtRT.mc_tel_power_screen_enabled
+        t.health_measurement_enabled = evtRT.mc_tel_health_measurement_enabled
+        t.health_update_interval = evtRT.mc_tel_health_update_interval == UInt32.max
+            ? 0 : evtRT.mc_tel_health_update_interval
+        t.health_screen_enabled = evtRT.mc_tel_health_screen_enabled
+        t.device_telemetry_enabled = evtRT.mc_tel_device_telemetry_enabled
+        t.air_quality_screen_enabled = evtRT.mc_tel_air_quality_screen_enabled
+        return Int(meshc_enc_admin_set_telemetry(ptr.baseAddress!, ptr.count, &t))
+    }
+    check(nRT > 0, "round-trip: правленая секция закодирована")
+    let parsedRT = try decodeAdmin(Array(buf.prefix(nRT)), expectedID: 518)
+    guard case .some(.setModuleConfig(let gotMcRT))? = parsedRT.payloadVariant,
+          case .some(.telemetry(let gotTelRT))? = gotMcRT.payloadVariant else {
+        failures.append("round-trip: ожидали setModuleConfig{telemetry}")
+        throw URLError(.badServerResponse)
+    }
+    expectEqual(gotTelRT.deviceUpdateInterval, UInt32(900), "round-trip: значение изменено")
+    expectEqual(gotTelRT.environmentUpdateInterval, UInt32(7200), "round-trip: environment сохранён")
+    check(gotTelRT.environmentMeasurementEnabled, "round-trip: environment_measurement сохранён")
+    expectEqual(gotTelRT.airQualityInterval, UInt32(600), "round-trip: air_quality_interval сохранён")
+    check(!gotTelRT.deviceTelemetryEnabled, "round-trip: отсутствующее поле = false")
+}
+
 // ---- GeoMath: расстояния/пеленги (фича «расстояние и пеленг до ноды») ----
 
 func testGeoMath() {
@@ -1438,6 +2037,70 @@ func testNodeHasValidPosition() {
     check(node.hasValidPosition, "hasValidPosition: реальные координаты — true")
     node.latitude = nil
     check(!node.hasValidPosition, "hasValidPosition: широта nil — false")
+}
+
+// ---- TraceRoutePath: геометрия маршрута трассировки на карте (фича 2.4) ----
+
+func testTraceRoutePath() {
+    // Цепочка: своя(1) → hop A(2) → hop B(3) → целевая(4); у B нет позиции
+    let positions: [UInt32: (lat: Double, lon: Double)] = [
+        1: (55.0, 37.0),
+        2: (56.0, 37.0),
+        4: (58.0, 37.0),
+    ]
+    let path = TraceRoutePath.build(route: [1, 2, 3, 4], ownNodeNum: 1, positions: positions)
+    check(path != nil, "TraceRoutePath: маршрут строится")
+    expectEqual(path?.points.count, 3, "TraceRoutePath: hop без позиции (3) пропущен в геометрии")
+    expectEqual(path?.points.map { $0.nodeNum }, [1, 2, 4],
+                "TraceRoutePath: порядок цепочки своя → hop-и → целевая")
+    expectEqual(path?.hopCount, 2, "TraceRoutePath: промежуточных hop-ов 2")
+    expectEqual(path?.missingCount, 1, "TraceRoutePath: 1 узел без позиции")
+    expectEqual(path?.points[0].badge, nil, "TraceRoutePath: своя нода — без бейджа")
+    expectEqual(path?.points[1].badge, 1, "TraceRoutePath: hop A — бейдж 1")
+    expectEqual(path?.points[2].badge, nil, "TraceRoutePath: целевая нода — без бейджа")
+
+    // Нумерация бейджей не смещается при пропуске hop-а без позиции:
+    // своя(1) → A(2) → B(3, без позиции) → C(4) → целевая(5)
+    let positions2: [UInt32: (lat: Double, lon: Double)] = [
+        1: (55.0, 37.0), 2: (56.0, 37.0), 4: (57.0, 37.0), 5: (58.0, 37.0),
+    ]
+    let path2 = TraceRoutePath.build(route: [1, 2, 3, 4, 5], ownNodeNum: 1, positions: positions2)
+    expectEqual(path2?.hopCount, 3, "TraceRoutePath: hop-ов 3 (B без позиции тоже считается)")
+    expectEqual(path2?.missingCount, 1, "TraceRoutePath: 1 без позиции")
+    expectEqual(path2?.points.compactMap { $0.badge }, [1, 3],
+                "TraceRoutePath: бейджи сохраняют номер hop-а (пропуск виден)")
+
+    // (0,0) = позиция не задана (паритет с hasValidPosition)
+    let path3 = TraceRoutePath.build(route: [1, 2], ownNodeNum: 1,
+                                     positions: [1: (55.0, 37.0), 2: (0.0, 0.0)])
+    expectEqual(path3?.points.count, 1, "TraceRoutePath: (0,0) цели — пропущен")
+    expectEqual(path3?.hopCount, 0, "TraceRoutePath: прямая связь — hop-ов 0")
+    expectEqual(path3?.missingCount, 1, "TraceRoutePath: цель без позиции — 1")
+
+    // Пустой/отсутствующий маршрут — nil (карта рисует прежнюю прямую)
+    check(TraceRoutePath.build(route: nil, ownNodeNum: 1, positions: positions) == nil,
+          "TraceRoutePath: nil-маршрут — nil")
+    check(TraceRoutePath.build(route: [], ownNodeNum: 1, positions: positions) == nil,
+          "TraceRoutePath: пустой маршрут — nil")
+
+    // pkt_to == 0: цепочка начинается с первого hop-а (он промежуточный)
+    let path4 = TraceRoutePath.build(route: [2, 3, 4], ownNodeNum: 1,
+                                     positions: [2: (55.0, 37.0), 3: (56.0, 37.0), 4: (57.0, 37.0)])
+    expectEqual(path4?.hopCount, 2, "TraceRoutePath: без своей ноды в цепочке hop-ов 2")
+    expectEqual(path4?.points.map { $0.badge }, [1, 2, nil],
+                "TraceRoutePath: первый элемент — hop (бейдж 1), цель — без бейджа")
+
+    // Легенда и склонение (паритет с Android TraceRoutePath)
+    expectEqual(TraceRoutePath.hopsWord(1), "1 хоп", "hopsWord(1)")
+    expectEqual(TraceRoutePath.hopsWord(2), "2 хопа", "hopsWord(2)")
+    expectEqual(TraceRoutePath.hopsWord(5), "5 хопов", "hopsWord(5)")
+    expectEqual(TraceRoutePath.hopsWord(11), "11 хопов", "hopsWord(11)")
+    expectEqual(TraceRoutePath.legend(hopCount: 3, missingCount: 0),
+                "Маршрут: 3 хопа", "legend без пропусков")
+    expectEqual(TraceRoutePath.legend(hopCount: 3, missingCount: 1),
+                "Маршрут: 3 хопа, 1 без позиции", "legend с пропусками")
+    expectEqual(TraceRoutePath.legend(hopCount: 0, missingCount: 0),
+                "Маршрут: прямая связь", "legend без hop-ов")
 }
 
 func testManualPositionCodableRoundTrip() throws {
@@ -1582,6 +2245,173 @@ func testChatStoreDebouncedSave() throws {
     check(fresh.load().unread["node:1"] == 9, "ChatStore: flushNow() записывает на диск")
 }
 
+// ---- Экспорт истории чатов (фича «Экспорт истории чатов»: JSON/CSV/HTML) ----
+
+/// Фиксированная дата для детерминированного вывода (2023-11-14T22:13:20Z)
+let exportTestDate = Date(timeIntervalSince1970: 1_700_000_000)
+/// Номер своей ноды в тестах экспорта
+let exportMyNodeNum: UInt32 = 0x12345678
+/// Нода-собеседник с известным именем
+let exportPeerNum: UInt32 = 0xAABBCCDD
+/// Нода без имени в снапшоте: title/fromName — фолбэк !hex
+let exportUnknownNum: UInt32 = 0x11223344
+
+func exportMessage(from: UInt32, text: String, status: MessageStatus = .delivered,
+                   channelIndex: Int32 = 0, replyID: UInt32? = nil,
+                   lat: Double? = nil, lon: Double? = nil, alt: Int32? = nil) -> ChatMessage {
+    ChatMessage(packetID: 7, fromNode: from, text: text, date: exportTestDate,
+                isIncoming: from != exportMyNodeNum, status: status,
+                channelIndex: channelIndex, replyID: replyID,
+                latitude: lat, longitude: lon, altitude: alt)
+}
+
+/// Снапшот: 2 личных чата (один с именем, один без — фолбэк !hex) и
+/// 2 канала (один именованный, один — «Канал 2»); есть геопозиция и ответ
+func exportTestSnapshot() -> ChatExport.Snapshot {
+    ChatExport.Snapshot(
+        direct: [
+            exportPeerNum: [
+                exportMessage(from: exportPeerNum, text: "Привет, \"mesh\"!"),
+                exportMessage(from: exportMyNodeNum, text: "Ответ, с запятой", replyID: 7),
+                exportMessage(from: exportPeerNum, text: "📍 55.75234, 37.61567 · 120 м",
+                              lat: 55.75234, lon: 37.61567, alt: 120),
+            ],
+            exportUnknownNum: [exportMessage(from: exportUnknownNum, text: "строка")],
+        ],
+        channels: [
+            0: [exportMessage(from: exportMyNodeNum, text: "канальный текст")],
+            2: [exportMessage(from: exportPeerNum, text: "в канал 2", channelIndex: 2)],
+        ],
+        nodeNames: [exportMyNodeNum: "Я", exportPeerNum: "Алиса"],
+        channelNames: [0: "LongFast"],
+        myNodeNum: exportMyNodeNum)
+}
+
+func testChatExportMakeSnapshot() {
+    // Извлечение имён: displayName ноды (фолбэк !hex), пустое имя канала → «Канал N»
+    let node = MeshNode(num: 5, longName: "", shortName: "", userID: "", lastHeard: nil)
+    let chan = ChannelInfo(index: 3, name: "", uplinkEnabled: false, roleRaw: 2)
+    let snap = ChatExport.makeSnapshot(direct: [:], channels: [:],
+                                       nodes: [5: node], channelInfos: [3: chan],
+                                       myNodeNum: 9)
+    expectEqual(snap.nodeNames[5] ?? "", "!00000005", "makeSnapshot: имя ноды — фолбэк !hex")
+    expectEqual(snap.channelNames[3] ?? "", "Канал 3", "makeSnapshot: пустое имя канала → «Канал N»")
+}
+
+func testChatExportJsonStructure() throws {
+    let data = ChatExport.json(snapshot: exportTestSnapshot(), version: "0.10.0",
+                               exportedAt: exportTestDate)
+    guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let chats = root["chats"] as? [[String: Any]] else {
+        failures.append("JSON-экспорт: не распарсился")
+        return
+    }
+    expectEqual(root["app"] as? String ?? "", "MeshClient", "JSON: app")
+    expectEqual(root["version"] as? String ?? "", "0.10.0", "JSON: version")
+    expectEqual(root["exportedAt"] as? String ?? "", "2023-11-14T22:13:20Z",
+                "JSON: exportedAt — ISO8601")
+    // Порядок чатов: личные (по номеру узла) → каналы (по индексу)
+    expectEqual(chats.count, 4, "JSON: 4 чата")
+    // chats[0] — нода без имени: title/fromName → !hex
+    let c0 = chats[0]
+    expectEqual(c0["kind"] as? String ?? "", "direct", "JSON: chats[0].kind")
+    expectEqual(c0["target"] as? Int ?? -1, Int(exportUnknownNum), "JSON: chats[0].target")
+    expectEqual(c0["title"] as? String ?? "", "!11223344", "JSON: chats[0].title — фолбэк !hex")
+    let m0 = (c0["messages"] as? [[String: Any]])?.first
+    expectEqual(m0?["fromName"] as? String ?? "", "!11223344", "JSON: fromName — фолбэк !hex")
+    expectEqual(m0?["own"] as? Bool ?? true, false, "JSON: входящее own=false")
+    expectEqual(m0?["status"] as? String ?? "", "delivered", "JSON: status")
+    expectEqual(m0?["replyTo"] == nil, true, "JSON: у обычного сообщения нет replyTo")
+    // chats[1] — «Алиса»: своё сообщение с ответом + геопозиция
+    let c1 = chats[1]
+    expectEqual(c1["title"] as? String ?? "", "Алиса", "JSON: chats[1].title")
+    let msgs = c1["messages"] as? [[String: Any]] ?? []
+    expectEqual(msgs.count, 3, "JSON: 3 сообщения в чате с Алисой")
+    expectEqual(msgs[0]["own"] as? Bool ?? true, false, "JSON: сообщение Алисы own=false")
+    expectEqual(msgs[1]["own"] as? Bool ?? false, true, "JSON: своё сообщение own=true")
+    expectEqual(msgs[1]["fromName"] as? String ?? "", "Я", "JSON: fromName своего сообщения")
+    expectEqual(msgs[1]["replyTo"] as? Int ?? -1, 7, "JSON: replyTo")
+    // Геопозиция (POSITION_APP): lat/lon/alt присутствуют
+    expectEqual(msgs[2]["lat"] as? Double ?? 0, 55.75234, "JSON: геопозиция lat")
+    expectEqual(msgs[2]["lon"] as? Double ?? 0, 37.61567, "JSON: геопозиция lon")
+    expectEqual(msgs[2]["alt"] as? Int ?? -1, 120, "JSON: геопозиция alt")
+    // Каналы: именованный и «Канал N»
+    expectEqual(chats[2]["kind"] as? String ?? "", "channel", "JSON: chats[2].kind")
+    expectEqual(chats[2]["title"] as? String ?? "", "LongFast", "JSON: имя канала")
+    expectEqual(chats[3]["title"] as? String ?? "", "Канал 2", "JSON: канал без имени → «Канал 2»")
+}
+
+func testChatExportCsvEscaping() {
+    let snap = ChatExport.Snapshot(
+        direct: [exportPeerNum: [
+            exportMessage(from: exportPeerNum, text: "он сказал \"да\", и\nперенос строки"),
+            exportMessage(from: exportMyNodeNum, text: "Простой"),
+        ]],
+        channels: [:], nodeNames: [exportPeerNum: "Алиса", exportMyNodeNum: "Я"],
+        myNodeNum: exportMyNodeNum)
+    let text = String(data: ChatExport.csv(snapshot: snap, version: "t",
+                                           exportedAt: exportTestDate),
+                      encoding: .utf8) ?? ""
+    // Заголовок и CRLF (RFC 4180)
+    check(text.hasPrefix("chat,kind,target,date,from,from_name,own,text\r\n"),
+          "CSV: заголовок + CRLF")
+    // Поле с кавычками/запятыми/переводом строки — в кавычках, кавычки удвоены
+    check(text.contains("\"он сказал \"\"да\"\", и\nперенос строки\""),
+          "CSV: экранирование кавычек/запятых/newline")
+    // Обычные поля — без кавычек; own = true/false
+    check(text.contains(",Алиса,false,"), "CSV: входящая строка (own=false)")
+    check(text.contains(",Я,true,Простой"), "CSV: своя строка (own=true)")
+    // Прямая проверка csvEscape
+    expectEqual(ChatExport.csvEscape("a,b"), "\"a,b\"", "csvEscape: запятая")
+    expectEqual(ChatExport.csvEscape("a\"b"), "\"a\"\"b\"", "csvEscape: кавычка")
+    expectEqual(ChatExport.csvEscape("a\nb"), "\"a\nb\"", "csvEscape: перевод строки")
+    expectEqual(ChatExport.csvEscape("простой"), "простой", "csvEscape: обычное поле")
+}
+
+func testChatExportHtmlEscaping() {
+    let snap = ChatExport.Snapshot(
+        direct: [exportPeerNum: [
+            exportMessage(from: exportPeerNum, text: "<script>alert(\"x\")</script> & 'кавычка'"),
+        ]],
+        channels: [:], nodeNames: [exportPeerNum: "Алиса"], myNodeNum: exportMyNodeNum)
+    let html = String(data: ChatExport.html(snapshot: snap, version: "0.10.0",
+                                            exportedAt: exportTestDate),
+                      encoding: .utf8) ?? ""
+    // HTML-спецсимволы экранированы — сырых <script> в выводе нет
+    check(!html.contains("<script>"), "HTML: нет сырого <script>")
+    check(html.contains("&lt;script&gt;"), "HTML: < > экранированы")
+    check(html.contains("&amp;"), "HTML: & экранирован")
+    check(html.contains("&quot;"), "HTML: двойная кавычка экранирована")
+    check(html.contains("&#39;"), "HTML: одинарная кавычка экранирована")
+    // Заголовок чата и шапка экспорта присутствуют
+    check(html.contains("Алиса"), "HTML: заголовок чата")
+    check(html.contains("Экспортировано:"), "HTML: шапка экспорта")
+    check(html.contains("0.10.0"), "HTML: версия")
+}
+
+func testChatExportEmptyHistory() throws {
+    let empty = ChatExport.Snapshot()
+    // JSON: chats — пустой массив
+    let jsonData = ChatExport.json(snapshot: empty, version: "t", exportedAt: exportTestDate)
+    guard let root = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+          let chats = root["chats"] as? [[String: Any]] else {
+        failures.append("JSON (пусто): не распарсился")
+        return
+    }
+    expectEqual(chats.count, 0, "JSON (пусто): chats пуст")
+    // CSV: только заголовок
+    let csvText = String(data: ChatExport.csv(snapshot: empty, version: "t",
+                                              exportedAt: exportTestDate),
+                         encoding: .utf8) ?? ""
+    expectEqual(csvText, "chat,kind,target,date,from,from_name,own,text\r\n",
+                "CSV (пусто): только заголовок")
+    // HTML: пометка о пустой истории
+    let htmlText = String(data: ChatExport.html(snapshot: empty, version: "t",
+                                                exportedAt: exportTestDate),
+                          encoding: .utf8) ?? ""
+    check(htmlText.contains("История пуста"), "HTML (пусто): пометка о пустой истории")
+}
+
 // ---- main ----
 
 print("MeshCTests: прогон C-ядра протокола")
@@ -1609,11 +2439,14 @@ runTest("decode: метрики приёма пакета (rx_snr/rx_rssi) ↔ S
 runTest("decode: reply_id Swift→MeshC") { try testDecodeReplyId() }
 runTest("codec: tapback reaction round-trip") { try testReactionCodecRoundTrip() }
 runTest("codec: admin encoders ↔ SwiftProtobuf (этап 2)") { try testAdminEncodersCrossValidation() }
+runTest("encode/decode: canned messages ↔ SwiftProtobuf") { try testCannedMessagesCrossValidation() }
+runTest("encode/decode: module config (ModuleConfig/PositionConfig) ↔ SwiftProtobuf") { try testModuleConfigCrossValidation() }
 runTest("decode: captured failing packets (regression)") { try testDecodeCapturedFailingPackets() }
 runTest("decode: unknown LEN fields (pio_env, public_key)") { try testDecodeUnknownLenFields() }
 runTest("GeoMath: расстояния/пеленги/роза ветров") { testGeoMath() }
 runTest("GeoMath: оценка дальности по RSSI (уровень приёма)") { testRxLevelDistanceEstimate() }
 runTest("MeshNode.hasValidPosition: (0,0)/nil/реальные координаты") { testNodeHasValidPosition() }
+runTest("TraceRoutePath: геометрия маршрута трассировки (цепочка/пропуски/легенда)") { testTraceRoutePath() }
 runTest("ManualPosition: Codable round-trip") { try testManualPositionCodableRoundTrip() }
 runTest("ChatStore: персист ручной позиции (рестартоустойчивость)") { try testChatStoreManualPositionPersistence() }
 runTest("ChatStore: персист настройки показа позиционных рассылок каналов") { try testChatStoreShowChannelPositionsPersistence() }
@@ -1621,6 +2454,11 @@ runTest("ChatStore: персист заглушённых каналов") { try
 runTest("ChatStore: персист настроек алертов нод") { try testChatStoreAlertSettingsPersistence() }
 runTest("ChatStore: персист известных нод (алерт «появилась»)") { try testChatStoreKnownNodesPersistence() }
 runTest("ChatStore: debounce save + flushNow") { try testChatStoreDebouncedSave() }
+runTest("Экспорт истории: makeSnapshot (имена нод/каналов, фолбэки)") { testChatExportMakeSnapshot() }
+runTest("Экспорт истории: JSON — структура, own/reply/геопозиция, порядок чатов") { try testChatExportJsonStructure() }
+runTest("Экспорт истории: CSV — заголовок, RFC 4180-экранирование") { testChatExportCsvEscaping() }
+runTest("Экспорт истории: HTML — экранирование спецсимволов") { testChatExportHtmlEscaping() }
+runTest("Экспорт истории: пустая история (все форматы)") { try testChatExportEmptyHistory() }
 
 print("")
 print("Проверок выполнено: \(checksRun)")

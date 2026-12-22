@@ -63,6 +63,9 @@ sealed class MeshEvent {
         val bluetoothFixedPin: UInt?,
         val lora: LoRaSection?,
         val positionFixed: Boolean?,
+        /** PositionConfig из config-дампа (Config{position}) — та же секция,
+            что в ответе AdminMessage{get_config_response}; null — не передана */
+        val positionConfig: PositionConfigData?,
     ) : MeshEvent()
 
     data class Metadata(val firmwareVersion: String) : MeshEvent()
@@ -79,6 +82,10 @@ sealed class MeshEvent {
         val emojiFlag: UInt,
         val routingError: Int?,
         val isAdminResponse: Boolean,
+        /** AdminMessage{get_canned_message_module_messages_response=11}:
+            строка быстрых сообщений через '|' (ADMIN_APP-ответ на get-запрос);
+            null — поле не передано (пустая строка валидна: список рации пуст) */
+        val cannedMessages: String?,
         val hasPosPayload: Boolean,
         val posLatitudeI: Int?,
         val posLongitudeI: Int?,
@@ -115,6 +122,12 @@ sealed class MeshEvent {
         // Data.want_response: для POSITION_APP отличает входящий ping-запрос
         // уровня приёма (true) от обычного сообщения геопозиции (false)
         val wantResponse: Boolean,
+        /** AdminMessage{get_module_config_response=8}: декодированная секция
+            модуля (ADMIN_APP-ответ на get-запрос); null — не передана */
+        val moduleConfig: ModuleConfigData?,
+        /** AdminMessage{get_config_response=6}: секция PositionConfig;
+            null — не передана */
+        val positionConfig: PositionConfigData?,
     ) : MeshEvent() {
         override fun equals(other: Any?) =
             this === other || (other is MeshPacketEvent && id == other.id &&
@@ -150,6 +163,37 @@ data class LoRaSection(
     val femLnaMode: UInt,
     val serialHalOnly: Boolean,
     val transparentMode: Boolean,
+)
+
+/** Секция модуля из ADMIN_APP-ответа (AdminMessage{8: ModuleConfig}).
+    Поля секции заполнены только для module из ModuleConfigType; отсутствующие
+    в JSON поля — proto3-default (0/false), что эквивалентно при
+    copy-modify-send. Порт полей MeshcFromRadioEvent.mc_* (mesh_codec.h). */
+data class ModuleConfigData(
+    val module: Int, /* ModuleConfigType (MeshCBridge.ModuleConfigType) */
+    val telemetry: ModuleTelemetryConfig?,
+    val neighborInfo: ModuleNeighborInfoConfig?,
+    val storeForward: ModuleStoreForwardConfig?,
+    val externalNotification: ModuleExternalNotificationConfig?,
+)
+
+/** PositionConfig-секция (config.proto): из config-дампа (FromRadio.config)
+    или ответа AdminMessage{get_config_response} — одни и те же JSON-ключи
+    pos_cfg_*. Порт полей MeshcFromRadioEvent.pos_cfg_* (mesh_codec.h). */
+data class PositionConfigData(
+    val positionBroadcastSecs: UInt,
+    val smartEnabled: Boolean,
+    val fixedPosition: Boolean,
+    val gpsEnabled: Boolean,
+    val gpsUpdateInterval: UInt,
+    val gpsAttemptTime: UInt,
+    val positionFlags: UInt,
+    val rxGpio: UInt,
+    val txGpio: UInt,
+    val smartMinDistance: UInt,
+    val smartMinIntervalSecs: UInt,
+    val gpsEnGpio: UInt,
+    val gpsMode: UInt,
 )
 
 /** Парсер JSON-событий MeshC → MeshEvent (org.json: встроен в Android, есть в JVM-тестах) */
@@ -238,6 +282,7 @@ object MeshEventParser {
                     bluetoothFixedPin = if (o.has("bluetooth_fixed_pin")) o.getUInt("bluetooth_fixed_pin") else null,
                     lora = parseLora(o),
                     positionFixed = if (o.has("position_fixed")) o.getInt("position_fixed") != 0 else null,
+                    positionConfig = parsePositionConfig(o),
                 )
 
                 T_METADATA -> MeshEvent.Metadata(o.optString("firmware_version", ""))
@@ -254,6 +299,7 @@ object MeshEventParser {
                     emojiFlag = if (o.has("pkt_emoji_flag")) o.getUInt("pkt_emoji_flag") else 0u,
                     routingError = if (o.has("routing_error")) o.getInt("routing_error") else null,
                     isAdminResponse = o.optBoolean("is_admin_response", false),
+                    cannedMessages = if (o.has("canned_messages")) o.getString("canned_messages") else null,
                     hasPosPayload = o.has("pos_latitude_i") || o.has("pos_longitude_i"),
                     posLatitudeI = if (o.has("pos_latitude_i")) o.getInt("pos_latitude_i") else null,
                     posLongitudeI = if (o.has("pos_longitude_i")) o.getInt("pos_longitude_i") else null,
@@ -285,6 +331,8 @@ object MeshEventParser {
                     rxSnr = if (o.has("pkt_rx_snr")) o.getDouble("pkt_rx_snr").toFloat() else null,
                     rxRssi = if (o.has("pkt_rx_rssi")) o.getInt("pkt_rx_rssi") else null,
                     wantResponse = o.optBoolean("pkt_want_response", false),
+                    moduleConfig = parseModuleConfig(o),
+                    positionConfig = parsePositionConfig(o),
                 )
 
                 else -> MeshEvent.Unknown
@@ -334,6 +382,102 @@ object MeshEventParser {
             serialHalOnly = o.optBoolean("lora_serial_hal_only", false),
             transparentMode = o.optBoolean("lora_transparent_mode", false),
         )
+    }
+
+    /** PositionConfig → PositionConfigData (ключи pos_cfg_*; отсутствует
+        pos_cfg_present — секция не передана). Отсутствующие поля —
+        proto3-default (0/false). */
+    private fun parsePositionConfig(o: JSONObject): PositionConfigData? {
+        if (!o.has("pos_cfg_present")) return null
+        return PositionConfigData(
+            positionBroadcastSecs = if (o.has("pos_cfg_broadcast_secs")) o.getUInt("pos_cfg_broadcast_secs") else 0u,
+            smartEnabled = o.optBoolean("pos_cfg_smart_enabled", false),
+            fixedPosition = o.optBoolean("pos_cfg_fixed_position", false),
+            gpsEnabled = o.optBoolean("pos_cfg_gps_enabled", false),
+            gpsUpdateInterval = if (o.has("pos_cfg_gps_update_interval")) o.getUInt("pos_cfg_gps_update_interval") else 0u,
+            gpsAttemptTime = if (o.has("pos_cfg_gps_attempt_time")) o.getUInt("pos_cfg_gps_attempt_time") else 0u,
+            positionFlags = if (o.has("pos_cfg_position_flags")) o.getUInt("pos_cfg_position_flags") else 0u,
+            rxGpio = if (o.has("pos_cfg_rx_gpio")) o.getUInt("pos_cfg_rx_gpio") else 0u,
+            txGpio = if (o.has("pos_cfg_tx_gpio")) o.getUInt("pos_cfg_tx_gpio") else 0u,
+            smartMinDistance = if (o.has("pos_cfg_smart_min_distance")) o.getUInt("pos_cfg_smart_min_distance") else 0u,
+            smartMinIntervalSecs = if (o.has("pos_cfg_smart_min_interval_secs")) o.getUInt("pos_cfg_smart_min_interval_secs") else 0u,
+            gpsEnGpio = if (o.has("pos_cfg_gps_en_gpio")) o.getUInt("pos_cfg_gps_en_gpio") else 0u,
+            gpsMode = if (o.has("pos_cfg_gps_mode")) o.getUInt("pos_cfg_gps_mode") else 0u,
+        )
+    }
+
+    /** ADMIN_APP-ответ → ModuleConfigData (ключи mc_*; отсутствует mc_module
+        — секция не передана). Секция определяется module (ModuleConfigType,
+        admin.proto — константы MeshCBridge.ModuleConfigType); поля других
+        секций — null. */
+    private fun parseModuleConfig(o: JSONObject): ModuleConfigData? {
+        if (!o.has("mc_module")) return null
+        val module = o.getInt("mc_module")
+        // ModuleConfigType (admin.proto): EXTNOTIF=2, STOREFORWARD=3,
+        // TELEMETRY=5, NEIGHBORINFO=9 (литералы — без зависимости от
+        // MeshCBridge в JVM-тестах парсера)
+        val MC_EXTNOTIF = 2
+        val MC_STOREFORWARD = 3
+        val MC_TELEMETRY = 5
+        val MC_NEIGHBORINFO = 9
+        fun u(key: String): UInt =
+            if (o.has(key)) o.getUInt(key) else 0u
+        val telemetry = if (module == MC_TELEMETRY) {
+            ModuleTelemetryConfig(
+                deviceUpdateInterval = u("mc_tel_device_update_interval"),
+                environmentUpdateInterval = u("mc_tel_environment_update_interval"),
+                environmentMeasurementEnabled = o.optBoolean("mc_tel_environment_measurement_enabled", false),
+                environmentScreenEnabled = o.optBoolean("mc_tel_environment_screen_enabled", false),
+                environmentDisplayFahrenheit = o.optBoolean("mc_tel_environment_display_fahrenheit", false),
+                airQualityEnabled = o.optBoolean("mc_tel_air_quality_enabled", false),
+                airQualityInterval = u("mc_tel_air_quality_interval"),
+                powerMeasurementEnabled = o.optBoolean("mc_tel_power_measurement_enabled", false),
+                powerUpdateInterval = u("mc_tel_power_update_interval"),
+                powerScreenEnabled = o.optBoolean("mc_tel_power_screen_enabled", false),
+                healthMeasurementEnabled = o.optBoolean("mc_tel_health_measurement_enabled", false),
+                healthUpdateInterval = u("mc_tel_health_update_interval"),
+                healthScreenEnabled = o.optBoolean("mc_tel_health_screen_enabled", false),
+                deviceTelemetryEnabled = o.optBoolean("mc_tel_device_telemetry_enabled", false),
+                airQualityScreenEnabled = o.optBoolean("mc_tel_air_quality_screen_enabled", false),
+            )
+        } else null
+        val neighborInfo = if (module == MC_NEIGHBORINFO) {
+            ModuleNeighborInfoConfig(
+                enabled = o.optBoolean("mc_ni_enabled", false),
+                updateInterval = u("mc_ni_update_interval"),
+                transmitOverLora = o.optBoolean("mc_ni_transmit_over_lora", false),
+            )
+        } else null
+        val storeForward = if (module == MC_STOREFORWARD) {
+            ModuleStoreForwardConfig(
+                enabled = o.optBoolean("mc_sf_enabled", false),
+                heartbeat = o.optBoolean("mc_sf_heartbeat", false),
+                records = u("mc_sf_records"),
+                historyReturnMax = u("mc_sf_history_return_max"),
+                historyReturnWindow = u("mc_sf_history_return_window"),
+                isServer = o.optBoolean("mc_sf_is_server", false),
+            )
+        } else null
+        val externalNotification = if (module == MC_EXTNOTIF) {
+            ModuleExternalNotificationConfig(
+                enabled = o.optBoolean("mc_en_enabled", false),
+                outputMs = u("mc_en_output_ms"),
+                output = u("mc_en_output"),
+                active = o.optBoolean("mc_en_active", false),
+                alertMessage = o.optBoolean("mc_en_alert_message", false),
+                alertBell = o.optBoolean("mc_en_alert_bell", false),
+                usePwm = o.optBoolean("mc_en_use_pwm", false),
+                outputVibra = u("mc_en_output_vibra"),
+                outputBuzzer = u("mc_en_output_buzzer"),
+                alertMessageVibra = o.optBoolean("mc_en_alert_message_vibra", false),
+                alertMessageBuzzer = o.optBoolean("mc_en_alert_message_buzzer", false),
+                alertBellVibra = o.optBoolean("mc_en_alert_bell_vibra", false),
+                alertBellBuzzer = o.optBoolean("mc_en_alert_bell_buzzer", false),
+                nagTimeout = u("mc_en_nag_timeout"),
+                useI2SAsBuzzer = o.optBoolean("mc_en_use_i2s_as_buzzer", false),
+            )
+        } else null
+        return ModuleConfigData(module, telemetry, neighborInfo, storeForward, externalNotification)
     }
 
     // ---- Хелперы ----

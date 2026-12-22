@@ -37,6 +37,9 @@ struct SettingsView: View {
     @AppStorage("appTheme") private var appTheme: AppTheme = .system
     @State private var showDiagnostics = false
     @State private var showHelp = false
+    /// Ошибка экспорта истории (alert; текст — в exportErrorMessage)
+    @State private var showExportError = false
+    @State private var exportErrorMessage = ""
 
     var body: some View {
         Form {
@@ -66,6 +69,25 @@ struct SettingsView: View {
                    + "координаты на карте, но не создают сообщения в чатах "
                    + "каналов — как в официальном клиенте Meshtastic. Личные "
                    + "позиции (отправленные в личный чат) показываются всегда.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Section("Экспорт истории") {
+                // Экспорт всей истории одним файлом (фича 0.10.0; паритет
+                // с Android SettingsScreen → «Экспорт всей истории…»)
+                ChatExportUI.ExportMenu(label: "Экспорт всей истории…",
+                                  help: "Сохранить все личные чаты и каналы в один файл (JSON, CSV или HTML)",
+                                  session: session, target: .all,
+                                  chatTitle: "Все чаты",
+                                  onError: {
+                                      exportErrorMessage = $0
+                                      showExportError = true
+                                  })
+                    .disabled(!ChatExportUI.hasAnyHistory(session: session))
+                Text("Все личные чаты и каналы одним файлом в формате JSON, "
+                   + "CSV или HTML. Tapback-реакции не экспортируются.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -142,6 +164,11 @@ struct SettingsView: View {
         }
         .sheet(isPresented: $showHelp) {
             HelpView()
+        }
+        .alert("Ошибка экспорта", isPresented: $showExportError) {
+            Button("ОК", role: .cancel) {}
+        } message: {
+            Text(exportErrorMessage)
         }
     }
 }

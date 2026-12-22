@@ -25,7 +25,7 @@ public enum Diagnostics {
     /// строки лога перемешивались и рвались (наблюдено в diagnostics.log)
     private static let writeQueue = DispatchQueue(label: "meshclient.diagnostics.write")
 
-    static func log(_ message: String) {
+    public static func log(_ message: String) {
         NSLog("MeshClient: %@", message)
         // Форматирование и запись — на одной последовательной очереди
         // (ISO8601DateFormatter тоже не thread-safe)

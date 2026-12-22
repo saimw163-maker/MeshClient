@@ -11,6 +11,8 @@ struct GroupChatView: View {
     @State private var showEditor = false
     @State private var replyTarget: ChatMessage?
     @State private var showEmojiPicker = false
+    /// Меню быстрых заготовок сообщений рации («быстрый ответ» в строке ввода)
+    @State private var showCannedPicker = false
     /// Сообщение, ожидающее выбора эмодзи своей реакции (режим пикера)
     @State private var reactionTarget: ChatMessage?
     /// Поиск по сообщениям канала (фильтр списка)
@@ -23,6 +25,9 @@ struct GroupChatView: View {
     @State private var showDeleteConfirm = false
     /// Очистка всей истории канала (локально; подтверждение alert)
     @State private var showClearConfirm = false
+    /// Ошибка экспорта истории (alert; текст — в exportErrorMessage)
+    @State private var showExportError = false
+    @State private var exportErrorMessage = ""
     /// Подтверждение отправки геопозиции (📍 в строке ввода)
     @State private var showSendPositionConfirm = false
 
@@ -129,6 +134,14 @@ struct GroupChatView: View {
                 Label("Поиск в чате", systemImage: "magnifyingglass")
             }
             .help("Поиск по сообщениям канала")
+            // Экспорт истории канала (JSON/CSV/HTML; фича 0.10.0)
+            ChatExportUI.ExportMenu(session: session, target: .channel(channelIndex),
+                              chatTitle: channelName,
+                              onError: {
+                                  exportErrorMessage = $0
+                                  showExportError = true
+                              })
+            .disabled(messages.isEmpty)
             Button {
                 showClearConfirm = true
             } label: {
@@ -180,6 +193,11 @@ struct GroupChatView: View {
             }
         } message: {
             Text("Вся история канала на этом устройстве будет удалена. На других устройствах сообщения останутся.")
+        }
+        .alert("Ошибка экспорта", isPresented: $showExportError) {
+            Button("ОК", role: .cancel) {}
+        } message: {
+            Text(exportErrorMessage)
         }
         .alert("Отправить геопозицию?", isPresented: $showSendPositionConfirm) {
             Button("Отмена", role: .cancel) {}
@@ -259,6 +277,26 @@ struct GroupChatView: View {
             .buttonStyle(.borderless)
             .help("Отправить геопозицию в канал (POSITION_APP)")
             .disabled(session.state != .connected)
+            // Быстрый ответ: заготовки сообщений рации (CannedMessageModule).
+            // Тап по заготовке отправляет её текст в канал как обычное сообщение
+            Button {
+                showCannedPicker.toggle()
+                if session.cannedMessages.isEmpty {
+                    // Заготовки ещё не загружены — грузим по требованию
+                    session.refreshCannedMessages()
+                }
+            } label: {
+                Image(systemName: "bolt.fill")
+            }
+            .buttonStyle(.borderless)
+            .help("Быстрый ответ (заготовки рации)")
+            .disabled(session.state != .connected)
+            .popover(isPresented: $showCannedPicker, arrowEdge: .top) {
+                CannedMessagesPicker { msg in
+                    session.sendText(toChannel: channelIndex, text: msg)
+                    showCannedPicker = false
+                }
+            }
             Button {
                 showEmojiPicker.toggle()
             } label: {

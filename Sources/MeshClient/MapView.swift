@@ -22,20 +22,74 @@ struct MapView: View {
         let coordinate: CLLocationCoordinate2D
         let isMine: Bool
         let isSelected: Bool
+        /// Номер бейджа hop-а маршрута трассировки («1», «2», …);
+        /// nil — нода не является hop-ом с позицией на текущем маршруте
+        let hopBadge: Int?
     }
 
     private var positionedNodes: [PositionedNode] {
-        session.nodes.values.compactMap { node in
+        let badges = hopBadges
+        return session.nodes.values.compactMap { node in
             guard let lat = node.latitude, let lon = node.longitude else { return nil }
             if lat == 0 && lon == 0 { return nil } // нулевая позиция = не задана
-            return PositionedNode(id: "\(node.num)-\(Int((lat * 1e5).rounded()))-\(Int((lon * 1e5).rounded()))-\(node.num == session.highlightedNodeNum ? 1 : 0)",
+            let badge = badges[node.num]
+            return PositionedNode(id: "\(node.num)-\(Int((lat * 1e5).rounded()))-\(Int((lon * 1e5).rounded()))-\(node.num == session.highlightedNodeNum ? 1 : 0)-\(badge ?? 0)",
                                   nodeNum: node.num,
                                   name: node.displayName,
                                   coordinate: CLLocationCoordinate2D(latitude: lat,
                                                                      longitude: lon),
                                   isMine: node.num == session.myNodeNum,
-                                  isSelected: node.num == session.highlightedNodeNum)
+                                  isSelected: node.num == session.highlightedNodeNum,
+                                  hopBadge: badge)
         }
+    }
+
+    /// Позиции всех нод с координатами («(0,0) = не задана» — для
+    /// TraceRoutePath; паритет с Android MapScreen).
+    private var nodePositions: [UInt32: (lat: Double, lon: Double)] {
+        var result: [UInt32: (Double, Double)] = [:]
+        for (num, node) in session.nodes where node.hasValidPosition {
+            result[num] = (node.latitude!, node.longitude!)
+        }
+        return result
+    }
+
+    /// Маршрут трассировки фокусной (выбранной) ноды (фича 2.4): полилайн
+    /// по hop-нодам с бейджами. nil — нет данных (маршрут пуст / нет
+    /// позиций у hop-ов / нет позиции своей ноды) — карта рисует прежнюю
+    /// прямую «своя—целевая» (routeLineCoordinates).
+    private var traceRoute: TraceRoutePath.Path? {
+        guard let focus = session.mapFocusNodeNum,
+              focus != session.myNodeNum,
+              let own = session.nodes[session.myNodeNum],
+              own.hasValidPosition,
+              let route = session.nodes[focus]?.tracerouteRoute,
+              !route.isEmpty else { return nil }
+        let path = TraceRoutePath.build(
+            route: route,
+            ownNodeNum: session.myNodeNum == 0 ? nil : session.myNodeNum,
+            positions: nodePositions)
+        // Геометрия осмысленна, если хотя бы один hop с позицией нашёлся
+        // (иначе — прежняя прямая; бейдж есть только у промежуточных hop-ов).
+        // Полилиния <2 точек не рисует ничего (ревью P1.6: при одном hop-е
+        // с позицией бейджи/легенда появлялись бы без линии — лучше
+        // фолбэк на оранжевую прямую; паритет с Android points.size >= 2)
+        guard let path, path.points.count >= 2,
+              path.points.contains(where: { $0.badge != nil }) else { return nil }
+        return path
+    }
+
+    /// Бейджи hop-ов маршрута (номер ноды → номер «1», «2», …); при
+    /// повторе ноды в цепочке берётся первый бейдж.
+    private var hopBadges: [UInt32: Int] {
+        guard let path = traceRoute else { return [:] }
+        var result: [UInt32: Int] = [:]
+        for point in path.points {
+            if let badge = point.badge, result[point.nodeNum] == nil {
+                result[point.nodeNum] = badge
+            }
+        }
+        return result
     }
 
     /// Координаты линии-трассы: своя нода → выбранная (фокусная) нода.
@@ -57,9 +111,18 @@ struct MapView: View {
 
     var body: some View {
         Map(position: $cameraPosition) {
-            // Трасса между своей нодой и выбранной (фокусной) — паритет
-            // с Polyline на Android
-            if let route = routeLineCoordinates {
+            // Маршрут трассировки фокусной ноды: полилайн по hop-нодам с
+            // позициями (hop-ы без позиции пропущены — TraceRoutePath).
+            // Фиолетовый пунктир — отличается от прежней прямой
+            // «своя—целевая» (оранжевый); паритет с Android COLOR_TRACE_ROUTE
+            if let path = traceRoute {
+                MapPolyline(coordinates: path.points.map {
+                    CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
+                })
+                    .stroke(.purple, style: StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
+            } else if let route = routeLineCoordinates {
+                // Трасса между своей нодой и выбранной (фокусной) — паритет
+                // с Polyline на Android
                 MapPolyline(coordinates: route)
                     .stroke(.orange, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
             }
@@ -117,6 +180,19 @@ struct MapView: View {
                     .padding(12)
             }
         }
+        .overlay(alignment: .bottomLeading) {
+            // Легенда маршрута трассировки: число hop-ов и сколько из них
+            // пропущено в геометрии (нет позиции); паритет с Android
+            if let path = traceRoute {
+                Text(TraceRoutePath.legend(hopCount: path.hopCount,
+                                           missingCount: path.missingCount))
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(.thinMaterial))
+                    .padding(12)
+            }
+        }
         .onAppear {
             if !hasCentered {
                 hasCentered = true
@@ -147,6 +223,21 @@ struct MapView: View {
                        height: node.isSelected ? 16 : 12)
                 .overlay(Circle().strokeBorder(Color.white, lineWidth: node.isSelected ? 2 : 1.5))
                 .shadow(radius: 1)
+                // Бейдж hop-а маршрута трассировки («1», «2», …) — маленький
+                // номерной кружок сверху справа точки (фича 2.4; совмещён с
+                // существующим маркером ноды, тап по точке не ломает)
+                .overlay(alignment: .topTrailing) {
+                    if let badge = node.hopBadge {
+                        Text("\(badge)")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 14, height: 14)
+                            .background(Circle().fill(.purple))
+                            .overlay(Circle().strokeBorder(Color.white, lineWidth: 1))
+                            .offset(x: 7, y: -5)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .onTapGesture {
                     // Фокус на ноде снимает фокус точки геопозиции;
                     // клик по точке переключает балун (чат — кнопка в балуне)

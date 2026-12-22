@@ -33,7 +33,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.Modifier
@@ -47,9 +49,12 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import org.meshtastic.meshclient.ChatExport
 import org.meshtastic.meshclient.Diagnostics
 import org.meshtastic.meshclient.MeshtasticService
+import org.meshtastic.meshclient.ModuleConfigKind
 import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 /** Регионы LoRa (порт DeviceSettingsView.regionOptions) */
@@ -69,6 +74,11 @@ internal val presetOptions: List<Pair<Int, String>> = listOf(
     8 to "ShortTurbo", 9 to "LongTurbo", 10 to "LiteFast", 11 to "LiteSlow",
     12 to "NarrowFast", 13 to "NarrowSlow",
 )
+
+/** Лимит admin-поля рации для строки быстрых сообщений: прошивка хранит
+    char[201] — 200 БАЙТ + NUL; лимит считается в БАЙТАХ (ревью P1.2;
+    порт DeviceSettingsView.cannedLimit macOS) */
+internal const val CANNED_LIMIT = 200
 
 @Composable
 fun SettingsScreen(version: Int) {
@@ -107,11 +117,18 @@ fun SettingsScreen(version: Int) {
         AppearanceSection(version)
         DeviceInfoSection(session, version)
         OwnerSection(session, version)
+        CannedMessagesSection(session, version)
+        TelemetryModuleSection(session, version)
+        NeighborInfoModuleSection(session, version)
+        StoreForwardModuleSection(session, version)
+        ExternalNotificationModuleSection(session, version)
+        PositionBroadcastModuleSection(session, version)
         BluetoothSection(session, version)
         LoraSection(session, version)
         PositionSection(session, version)
         PhoneGpsSection(session, version)
         ChatPositionsSection(session, version)
+        HistoryExportSection(session, version)
         AlertsSection(session, version)
         DiagnosticsSection()
         HelpSection()
@@ -429,6 +446,543 @@ private fun OwnerSection(
             modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
         ) {
             Text("Сохранить имена")
+        }
+    }
+}
+
+// ---- Секция: быстрые сообщения (CannedMessageModule) ----
+
+/** Быстрые заготовки сообщений рации: список строк хранится на рации одной
+    строкой через '|' (admin-поле, лимит ~200 символов). Сохранение —
+    AdminMessage{set_canned_...} + ACK/NAK; загрузка — get-запрос.
+    Порт секции «Быстрые сообщения» DeviceSettingsView macOS. */
+@Composable
+private fun CannedMessagesSection(
+    session: org.meshtastic.meshclient.MeshSession,
+    version: Int,
+) {
+    MeshtasticService.uiTick.value // подписка секции на тик (см. NodesScreen)
+    // Черновик списка: правки пользователя копятся до «Сохранить на рации»;
+    // синхронизация с сессией после загрузки (get) или подтверждения (ACK)
+    var draft by remember { mutableStateOf(session.cannedMessages) }
+    LaunchedEffect(session.cannedMessages) {
+        draft = session.cannedMessages
+    }
+    // Запрос списка при открытии экрана, если кэш пуст
+    // (порт prefill DeviceSettingsView macOS)
+    LaunchedEffect(Unit) {
+        if (session.cannedMessages.isEmpty() && !session.cannedMessagesBusy) {
+            session.refreshCannedMessages()
+        }
+    }
+    // Суммарная длина в БАЙТАХ (объединённая строка с '|' — ровно то, что
+    // уходит на рацию; ревью P1.2: символьный лимит не защищает от обрезки
+    // UTF-8 посередине)
+    val joinedLength = draft.joinToString("|").toByteArray().size
+    // Черновик пуст после тримма (сохранять нечего; прошивка пустую строку
+    // игнорирует — ревью P1.1)
+    val cannedEmpty = draft.none { it.trim().isNotEmpty() }
+    SectionCard("Быстрые сообщения") {
+        if (session.cannedMessagesBusy) {
+            Text("Обновление с рации…", fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.secondary)
+            Spacer(Modifier.height(4.dp))
+        }
+        draft.forEachIndexed { idx, msg ->
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = msg,
+                    onValueChange = { v ->
+                        draft = draft.toMutableList().also { it[idx] = v }
+                    },
+                    label = { Text("Сообщение ${idx + 1}") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(
+                    onClick = { draft = draft.toMutableList().also { it.removeAt(idx) } },
+                ) {
+                    Text("Удалить", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+        if (draft.isEmpty() && !session.cannedMessagesBusy) {
+            Text(
+                if (session.cannedMessages.isEmpty())
+                    "Заготовки не заданы — рация отвечает на кнопку быстрого ответа без сообщений"
+                else
+                    "Пустой список сохранить нельзя: рация оставит текущий (прошивка игнорирует пустую строку)",
+                fontSize = 12.sp, color = MaterialTheme.colorScheme.outline,
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { draft = draft + "" },
+                modifier = Modifier.weight(1f),
+            ) { Text("Добавить") }
+            OutlinedButton(
+                onClick = { session.refreshCannedMessages() },
+                enabled = !session.cannedMessagesBusy,
+                modifier = Modifier.weight(1f),
+            ) { Text("Обновить") }
+            Button(
+                onClick = {
+                    session.setCannedMessages(
+                        draft.map { it.trim() }.filter { it.isNotEmpty() }
+                    )
+                },
+                // Пустой черновик сохранять бессмысленно (прошивка no-op на
+                // пустую строку — P1.1), слишком длинный — сессия отклонит (P1.2)
+                enabled = !session.cannedMessagesBusy && !cannedEmpty &&
+                    joinedLength <= CANNED_LIMIT,
+                modifier = Modifier.weight(1f),
+            ) { Text("Сохранить") }
+        }
+        if (joinedLength > CANNED_LIMIT) {
+            Text(
+                "Суммарная длина $joinedLength байт — больше лимита рации ($CANNED_LIMIT байт). " +
+                    "Сократите список.",
+                fontSize = 11.sp, color = MaterialTheme.colorScheme.error,
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "Заготовки видны по кнопке «быстрый ответ» (⚡) в чатах и на экране рации " +
+                "(модуль CannedMessageModule).",
+            fontSize = 11.sp, color = MaterialTheme.colorScheme.outline,
+        )
+    }
+}
+
+// ---- Секции: конфигурации модулей (ModuleConfig / PositionConfig) ----
+
+/** Общий скелет секции конфига модуля: индикатор загрузки, контент, кнопки
+    «Обновить с рации» / «Сохранить на рации» (паритет с moduleSectionBody
+    DeviceSettingsView macOS). loaded=false и не busy — плейсхолдер-подсказка */
+@Composable
+private fun ModuleSectionBody(
+    emptyPlaceholder: String,
+    busy: Boolean,
+    loaded: Boolean,
+    onRefresh: () -> Unit,
+    onSave: () -> Unit,
+    content: @Composable () -> Unit,
+) {
+    if (busy) {
+        Text("Обновление с рации…", fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.secondary)
+        Spacer(Modifier.height(4.dp))
+    } else if (loaded) {
+        content()
+    } else {
+        Text(emptyPlaceholder, fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.outline)
+    }
+    Spacer(Modifier.height(8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(
+            onClick = onRefresh,
+            enabled = !busy,
+            modifier = Modifier.weight(1f),
+        ) { Text("Обновить с рации") }
+        Button(
+            onClick = onSave,
+            enabled = !busy && loaded,
+            modifier = Modifier.weight(1f),
+        ) { Text("Сохранить на рации") }
+    }
+}
+
+/** Строка тумблера: подпись + Switch (паритет с переключателем
+    ChatPositionsSection) */
+@Composable
+private fun ModuleSwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+    ) {
+        Text(label, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+/** Числовое поле конфига модуля (только цифры; пусто → 0 при сохранении,
+    как parseModuleUInt macOS) */
+@Composable
+private fun ModuleNumberField(label: String, value: String, onValueChange: (String) -> Unit) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = { onValueChange(it.filter { c -> c.isDigit() }.take(10)) },
+        label = { Text(label) },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+    )
+}
+
+/** Числовое поле конфига модуля (ревью P1.8, паритет parseModuleUInt macOS):
+    пустая строка → 0 (proto3 default); непустая — должна быть UInt32, иначе
+    null (сохранение секции блокируется, ошибка — в ModuleSaveError).
+    Раньше `toUIntOrNull() ?: 0u` молча подставляло 0 при переполнении
+    (10 цифр > 4294967295) — тихая неверная конфигурация. */
+private fun parseModuleUInt(text: String): UInt? {
+    val trimmed = text.trim()
+    if (trimmed.isEmpty()) return 0u
+    return trimmed.toUIntOrNull()
+}
+
+/** Ошибка сохранения секции модуля (паритет moduleError macOS) */
+@Composable
+private fun ModuleSaveError(error: String?) {
+    error?.let {
+        Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
+        Spacer(Modifier.height(4.dp))
+    }
+}
+
+/** Подпись-пояснение секции */
+@Composable
+private fun ModuleCaption(text: String) {
+    Spacer(Modifier.height(4.dp))
+    Text(text, fontSize = 11.sp, color = MaterialTheme.colorScheme.outline)
+}
+
+/** Конфигурация модуля телеметрии (TelemetryConfig): интервалы рассылки
+    метрик + тумблеры сбора. Чтение — get_module_config, установка —
+    set_module_config (полная секция) + ACK/NAK; после сохранения рация
+    перезагружается (~7 c). Порт секции «Телеметрия» DeviceSettingsView. */
+@Composable
+private fun TelemetryModuleSection(
+    session: org.meshtastic.meshclient.MeshSession,
+    version: Int,
+) {
+    MeshtasticService.uiTick.value // подписка секции на тик (см. NodesScreen)
+    val cfg = session.telemetryConfig
+    // Черновики: remember(cfg) — переинициализация при загрузке/ACK-обновлении
+    var deviceInterval by remember(cfg) {
+        mutableStateOf(cfg?.deviceUpdateInterval?.toString() ?: "")
+    }
+    var envInterval by remember(cfg) {
+        mutableStateOf(cfg?.environmentUpdateInterval?.toString() ?: "")
+    }
+    var airInterval by remember(cfg) {
+        mutableStateOf(cfg?.airQualityInterval?.toString() ?: "")
+    }
+    var powerInterval by remember(cfg) {
+        mutableStateOf(cfg?.powerUpdateInterval?.toString() ?: "")
+    }
+    var healthInterval by remember(cfg) {
+        mutableStateOf(cfg?.healthUpdateInterval?.toString() ?: "")
+    }
+    var envMeasurement by remember(cfg) {
+        mutableStateOf(cfg?.environmentMeasurementEnabled ?: false)
+    }
+    var deviceTel by remember(cfg) {
+        mutableStateOf(cfg?.deviceTelemetryEnabled ?: false)
+    }
+    var airQuality by remember(cfg) {
+        mutableStateOf(cfg?.airQualityEnabled ?: false)
+    }
+    var saveError by remember { mutableStateOf<String?>(null) }
+    SectionCard("Телеметрия") {
+        ModuleSectionBody(
+            emptyPlaceholder = "Конфигурация телеметрии ещё не загружена — нажмите «Обновить с рации»",
+            busy = session.moduleConfigBusy,
+            loaded = cfg != null,
+            onRefresh = { session.refreshModuleConfig(ModuleConfigKind.TELEMETRY) },
+            onSave = {
+                val current = cfg ?: return@ModuleSectionBody
+                // Валидация (ревью P1.8, паритет parseModuleUInt macOS):
+                // переполнение/невалидное значение — блок сохранения с ошибкой,
+                // а не молчаливая подмена 0.
+                val dev = parseModuleUInt(deviceInterval)
+                val env = parseModuleUInt(envInterval)
+                val air = parseModuleUInt(airInterval)
+                val pow = parseModuleUInt(powerInterval)
+                val health = parseModuleUInt(healthInterval)
+                if (dev == null || env == null || air == null || pow == null || health == null) {
+                    saveError = "Интервалы телеметрии: целое число секунд (не более 4294967295)"
+                    return@ModuleSectionBody
+                }
+                saveError = null
+                session.setTelemetryConfig(
+                    current.copy(
+                        deviceUpdateInterval = dev,
+                        environmentUpdateInterval = env,
+                        airQualityInterval = air,
+                        powerUpdateInterval = pow,
+                        healthUpdateInterval = health,
+                        environmentMeasurementEnabled = envMeasurement,
+                        deviceTelemetryEnabled = deviceTel,
+                        airQualityEnabled = airQuality,
+                    )
+                )
+            },
+        ) {
+            ModuleSaveError(saveError)
+            ModuleSwitchRow("Сбор метрик среды", envMeasurement) { envMeasurement = it }
+            ModuleSwitchRow("Вещание метрик устройства в mesh", deviceTel) { deviceTel = it }
+            ModuleSwitchRow("Сбор метрик качества воздуха", airQuality) { airQuality = it }
+            ModuleNumberField("Интервал метрик устройства, c (0 — не рассылать)", deviceInterval) { deviceInterval = it }
+            ModuleNumberField("Интервал метрик среды, c (0 — не рассылать)", envInterval) { envInterval = it }
+            ModuleNumberField("Интервал качества воздуха, c (0 — не рассылать)", airInterval) { airInterval = it }
+            ModuleNumberField("Интервал метрик питания, c (0 — не рассылать)", powerInterval) { powerInterval = it }
+            ModuleNumberField("Интервал метрик здоровья, c (0 — не рассылать)", healthInterval) { healthInterval = it }
+            ModuleCaption(
+                "Интервалы — периодичность рассылки метрик в mesh-сеть; 0 — не рассылать " +
+                    "(метрики всё равно доступны подключённому клиенту). После сохранения " +
+                    "рация перезагрузится.",
+            )
+        }
+    }
+}
+
+/** Конфигурация модуля «соседи» (NeighborInfoConfig). Прошивка клампит
+    интервал < 14400 c (4 ч) → 21600 c (6 ч) — предупреждение в UI.
+    Порт секции «Соседи (Neighbor Info)» DeviceSettingsView. */
+@Composable
+private fun NeighborInfoModuleSection(
+    session: org.meshtastic.meshclient.MeshSession,
+    version: Int,
+) {
+    MeshtasticService.uiTick.value
+    val cfg = session.neighborInfoConfig
+    var enabled by remember(cfg) { mutableStateOf(cfg?.enabled ?: false) }
+    var transmitOverLora by remember(cfg) { mutableStateOf(cfg?.transmitOverLora ?: false) }
+    var interval by remember(cfg) {
+        mutableStateOf(cfg?.updateInterval?.toString() ?: "")
+    }
+    val intervalValue = interval.toUIntOrNull()
+    var saveError by remember { mutableStateOf<String?>(null) }
+    SectionCard("Соседи (Neighbor Info)") {
+        ModuleSectionBody(
+            emptyPlaceholder = "Конфигурация Neighbor Info ещё не загружена — нажмите «Обновить с рации»",
+            busy = session.moduleConfigBusy,
+            loaded = cfg != null,
+            onRefresh = { session.refreshModuleConfig(ModuleConfigKind.NEIGHBOR_INFO) },
+            onSave = {
+                val current = cfg ?: return@ModuleSectionBody
+                // Валидация (ревью P1.8): переполнение/невалидное значение —
+                // блок сохранения с ошибкой (паритет macOS), а не молчаливый 0.
+                val iv = parseModuleUInt(interval)
+                if (iv == null) {
+                    saveError = "Интервал обновления: целое число секунд (не более 4294967295)"
+                    return@ModuleSectionBody
+                }
+                saveError = null
+                session.setNeighborInfoConfig(
+                    current.copy(
+                        enabled = enabled,
+                        transmitOverLora = transmitOverLora,
+                        updateInterval = iv,
+                    )
+                )
+            },
+        ) {
+            ModuleSaveError(saveError)
+            ModuleSwitchRow("Вещать информацию о соседях", enabled) { enabled = it }
+            ModuleSwitchRow("Передать также по LoRa", transmitOverLora) { transmitOverLora = it }
+            ModuleNumberField("Интервал обновления, c (минимум 14400 = 4 часа)", interval) { interval = it }
+            if (intervalValue != null && intervalValue > 0u && intervalValue < 14400u) {
+                Text(
+                    "Меньше минимума (4 часа) — рация заменит значение на значение по умолчанию (6 часов)",
+                    fontSize = 11.sp, color = MaterialTheme.colorScheme.error,
+                )
+            }
+            ModuleCaption(
+                "Модуль периодически рассылает информацию о напрямую слышимых соседях " +
+                    "(топология mesh). «По LoRa» — также в эфир (недоступно на каналах " +
+                    "с ключом и именем по умолчанию).",
+            )
+        }
+    }
+}
+
+/** Конфигурация store-and-forward (StoreForwardConfig).
+    Порт секции «Хранение и пересылка» DeviceSettingsView. */
+@Composable
+private fun StoreForwardModuleSection(
+    session: org.meshtastic.meshclient.MeshSession,
+    version: Int,
+) {
+    MeshtasticService.uiTick.value
+    val cfg = session.storeForwardConfig
+    var enabled by remember(cfg) { mutableStateOf(cfg?.enabled ?: false) }
+    var heartbeat by remember(cfg) { mutableStateOf(cfg?.heartbeat ?: false) }
+    var isServer by remember(cfg) { mutableStateOf(cfg?.isServer ?: false) }
+    var records by remember(cfg) { mutableStateOf(cfg?.records?.toString() ?: "") }
+    var historyMax by remember(cfg) { mutableStateOf(cfg?.historyReturnMax?.toString() ?: "") }
+    var historyWindow by remember(cfg) {
+        mutableStateOf(cfg?.historyReturnWindow?.toString() ?: "")
+    }
+    var saveError by remember { mutableStateOf<String?>(null) }
+    SectionCard("Хранение и пересылка") {
+        ModuleSectionBody(
+            emptyPlaceholder = "Конфигурация Store & Forward ещё не загружена — нажмите «Обновить с рации»",
+            busy = session.moduleConfigBusy,
+            loaded = cfg != null,
+            onRefresh = { session.refreshModuleConfig(ModuleConfigKind.STORE_FORWARD) },
+            onSave = {
+                val current = cfg ?: return@ModuleSectionBody
+                // Валидация (ревью P1.8): переполнение/невалидное значение —
+                // блок сохранения с ошибкой (паритет macOS), а не молчаливый 0.
+                val rec = parseModuleUInt(records)
+                val hMax = parseModuleUInt(historyMax)
+                val hWin = parseModuleUInt(historyWindow)
+                if (rec == null || hMax == null || hWin == null) {
+                    saveError = "Хранение и пересылка: целые числа (не более 4294967295)"
+                    return@ModuleSectionBody
+                }
+                saveError = null
+                session.setStoreForwardConfig(
+                    current.copy(
+                        enabled = enabled,
+                        heartbeat = heartbeat,
+                        isServer = isServer,
+                        records = rec,
+                        historyReturnMax = hMax,
+                        historyReturnWindow = hWin,
+                    )
+                )
+            },
+        ) {
+            ModuleSaveError(saveError)
+            ModuleSwitchRow("Включить модуль", enabled) { enabled = it }
+            ModuleSwitchRow("Отправлять heartbeat (сервер доступен)", heartbeat) { heartbeat = it }
+            ModuleSwitchRow("Режим сервера (хранить и пересылать по запросу)", isServer) { isServer = it }
+            ModuleNumberField("Число записей (0 — 3/4 свободной памяти)", records) { records = it }
+            ModuleNumberField("Записей на выдачу (0 — 25)", historyMax) { historyMax = it }
+            ModuleNumberField("Окно выдачи, минут (0 — 240)", historyWindow) { historyWindow = it }
+            ModuleCaption(
+                "Рация-сервер хранит входящие сообщения и пересылает их по запросу. " +
+                    "Режим сервера требует устройства с PSRAM.",
+            )
+        }
+    }
+}
+
+/** Конфигурация внешнего уведомления (ExternalNotificationConfig):
+    buzzer/вибро/звонок через GPIO или PWM.
+    Порт секции «Внешнее уведомление» DeviceSettingsView. */
+@Composable
+private fun ExternalNotificationModuleSection(
+    session: org.meshtastic.meshclient.MeshSession,
+    version: Int,
+) {
+    MeshtasticService.uiTick.value
+    val cfg = session.externalNotificationConfig
+    var enabled by remember(cfg) { mutableStateOf(cfg?.enabled ?: false) }
+    var usePwm by remember(cfg) { mutableStateOf(cfg?.usePwm ?: false) }
+    var alertMessage by remember(cfg) { mutableStateOf(cfg?.alertMessage ?: false) }
+    var alertBell by remember(cfg) { mutableStateOf(cfg?.alertBell ?: false) }
+    var outputMs by remember(cfg) { mutableStateOf(cfg?.outputMs?.toString() ?: "") }
+    var nagTimeout by remember(cfg) { mutableStateOf(cfg?.nagTimeout?.toString() ?: "") }
+    var saveError by remember { mutableStateOf<String?>(null) }
+    SectionCard("Внешнее уведомление") {
+        ModuleSectionBody(
+            emptyPlaceholder = "Конфигурация внешнего уведомления ещё не загружена — нажмите «Обновить с рации»",
+            busy = session.moduleConfigBusy,
+            loaded = cfg != null,
+            onRefresh = { session.refreshModuleConfig(ModuleConfigKind.EXTERNAL_NOTIFICATION) },
+            onSave = {
+                val current = cfg ?: return@ModuleSectionBody
+                // Валидация (ревью P1.8): переполнение/невалидное значение —
+                // блок сохранения с ошибкой (паритет macOS), а не молчаливый 0.
+                val outMs = parseModuleUInt(outputMs)
+                val nag = parseModuleUInt(nagTimeout)
+                if (outMs == null || nag == null) {
+                    saveError = "Внешнее уведомление: целые числа (не более 4294967295)"
+                    return@ModuleSectionBody
+                }
+                saveError = null
+                session.setExternalNotificationConfig(
+                    current.copy(
+                        enabled = enabled,
+                        usePwm = usePwm,
+                        alertMessage = alertMessage,
+                        alertBell = alertBell,
+                        outputMs = outMs,
+                        nagTimeout = nag,
+                    )
+                )
+            },
+        ) {
+            ModuleSaveError(saveError)
+            ModuleSwitchRow("Включить внешнее уведомление", enabled) { enabled = it }
+            ModuleSwitchRow("Использовать PWM-зуммер", usePwm) { usePwm = it }
+            ModuleSwitchRow("Оповещать о входящих сообщениях", alertMessage) { alertMessage = it }
+            ModuleSwitchRow("Оповещать о символе bell", alertBell) { alertBell = it }
+            ModuleNumberField("Длительность импульса, мс (по умолчанию 1000)", outputMs) { outputMs = it }
+            ModuleNumberField("Длительность оповещения, c (0 — без повтора)", nagTimeout) { nagTimeout = it }
+            ModuleCaption(
+                "Управление выводами buzzer/вибро/звонка на плате рации (GPIO или " +
+                    "PWM-зуммер). «Символ bell» — ASCII-символ в начале сообщения " +
+                    "(например, от кнопок быстрых сообщений).",
+            )
+        }
+    }
+}
+
+/** Позиционные биены (PositionConfig, config.proto — НЕ ModuleConfig):
+    интервал авто-рассылок позиции + умное вещание. Установка —
+    set_config{position} (полная секция) + ACK/NAK; рация перезагружается.
+    Порт секции «Позиционные биены» DeviceSettingsView. */
+@Composable
+private fun PositionBroadcastModuleSection(
+    session: org.meshtastic.meshclient.MeshSession,
+    version: Int,
+) {
+    MeshtasticService.uiTick.value
+    val cfg = session.positionConfig
+    var smartEnabled by remember(cfg) {
+        mutableStateOf(cfg?.positionBroadcastSmartEnabled ?: false)
+    }
+    var broadcastSecs by remember(cfg) {
+        mutableStateOf(cfg?.positionBroadcastSecs?.toString() ?: "")
+    }
+    var smartMinInterval by remember(cfg) {
+        mutableStateOf(cfg?.broadcastSmartMinimumIntervalSecs?.toString() ?: "")
+    }
+    var saveError by remember { mutableStateOf<String?>(null) }
+    SectionCard("Позиционные биены") {
+        ModuleSectionBody(
+            emptyPlaceholder = "Позиционные настройки ещё не загружены — нажмите «Обновить с рации»",
+            busy = session.moduleConfigBusy,
+            loaded = cfg != null,
+            onRefresh = { session.refreshModuleConfig(ModuleConfigKind.POSITION) },
+            onSave = {
+                val current = cfg ?: return@ModuleSectionBody
+                // Валидация (ревью P1.8): переполнение/невалидное значение —
+                // блок сохранения с ошибкой (паритет macOS), а не молчаливый 0.
+                val bSecs = parseModuleUInt(broadcastSecs)
+                val sMin = parseModuleUInt(smartMinInterval)
+                if (bSecs == null || sMin == null) {
+                    saveError = "Позиционные биены: целые числа (не более 4294967295)"
+                    return@ModuleSectionBody
+                }
+                saveError = null
+                session.setPositionConfig(
+                    current.copy(
+                        positionBroadcastSecs = bSecs,
+                        positionBroadcastSmartEnabled = smartEnabled,
+                        broadcastSmartMinimumIntervalSecs = sMin,
+                    )
+                )
+            },
+        ) {
+            ModuleSaveError(saveError)
+            ModuleNumberField("Интервал позиционных биенов, c", broadcastSecs) { broadcastSecs = it }
+            ModuleSwitchRow("Умное вещание (по движению/дистанции)", smartEnabled) { smartEnabled = it }
+            ModuleNumberField("Минимальный интервал умного вещания, c", smartMinInterval) { smartMinInterval = it }
+            ModuleCaption(
+                "Интервал, с которым рация автоматически рассылает свою позицию в mesh. " +
+                    "«Умное вещание» пропускает биены при отсутствии движения/изменения " +
+                    "позиции. После сохранения рация перезагрузится.",
+            )
         }
     }
 }
@@ -761,6 +1315,125 @@ private fun ChatPositionsSection(
             )
         }
     }
+}
+
+// ---- Секция: экспорт истории ----
+
+/** «Экспорт всей истории…» (фича 0.10.0; паритет с macOS SettingsView):
+    все личные чаты + все каналы одним файлом (JSON/CSV/HTML) */
+@Composable
+private fun HistoryExportSection(
+    session: org.meshtastic.meshclient.MeshSession,
+    version: Int,
+) {
+    MeshtasticService.uiTick.value // подписка секции на тик (см. NodesScreen)
+    var showFormatDialog by remember { mutableStateOf(false) }
+    var pendingSnapshot by remember { mutableStateOf<ChatExport.Snapshot?>(null) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    // SAF-ланчеры экспорта: по одному на формат (CreateDocument фиксирует
+    // MIME при создании ланчера). Запись — через scope.launch: writeExportBytes
+    // suspend и пишет на IO (ревью P1.7: main-thread ANR на большой истории)
+    val exportJsonLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        pendingSnapshot?.let { snapshot ->
+            scope.launch { writeExportBytes(context, uri, snapshot, ChatExport.Format.JSON, "Все чаты") }
+        }
+    }
+    val exportCsvLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        pendingSnapshot?.let { snapshot ->
+            scope.launch { writeExportBytes(context, uri, snapshot, ChatExport.Format.CSV, "Все чаты") }
+        }
+    }
+    val exportHtmlLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("text/html")) { uri ->
+        pendingSnapshot?.let { snapshot ->
+            scope.launch { writeExportBytes(context, uri, snapshot, ChatExport.Format.HTML, "Все чаты") }
+        }
+    }
+
+    // Есть ли история хотя бы где-то (иначе кнопка недоступна — паритет
+    // с macOS: пустую историю не экспортируем)
+    val hasHistory = session.directConversationsSnapshot().values.any { it.isNotEmpty() } ||
+        session.channelsWithHistory().any { session.channelConversation(it).isNotEmpty() }
+
+    SectionCard("Экспорт истории") {
+        Text(
+            "Все личные чаты и каналы одним файлом в формате JSON, CSV или HTML. " +
+                "Tapback-реакции не экспортируются.",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.secondary,
+        )
+        Spacer(Modifier.height(8.dp))
+        Button(onClick = { showFormatDialog = true }, enabled = hasHistory) {
+            Text("Экспорт всей истории…")
+        }
+    }
+
+    // Выбор формата экспорта (порт ChatExportUI ExportMenu macOS): снапшот
+    // строится в момент выбора формата (актуальная история)
+    if (showFormatDialog) {
+        AlertDialog(
+            onDismissRequest = { showFormatDialog = false },
+            title = { Text("Экспорт всей истории") },
+            text = {
+                Column {
+                    Text("Все чаты — выберите формат выгрузки:", fontSize = 13.sp)
+                    Spacer(Modifier.height(8.dp))
+                    TextButton(onClick = {
+                        showFormatDialog = false
+                        pendingSnapshot = allHistoryExportSnapshot(session)
+                        exportJsonLauncher.launch(
+                            ChatExport.suggestedFilename("Все чаты", ChatExport.Format.JSON))
+                    }) { Text("JSON") }
+                    TextButton(onClick = {
+                        showFormatDialog = false
+                        pendingSnapshot = allHistoryExportSnapshot(session)
+                        exportCsvLauncher.launch(
+                            ChatExport.suggestedFilename("Все чаты", ChatExport.Format.CSV))
+                    }) { Text("CSV") }
+                    TextButton(onClick = {
+                        showFormatDialog = false
+                        pendingSnapshot = allHistoryExportSnapshot(session)
+                        exportHtmlLauncher.launch(
+                            ChatExport.suggestedFilename("Все чаты", ChatExport.Format.HTML))
+                    }) { Text("HTML") }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showFormatDialog = false }) { Text("Отмена") }
+            },
+        )
+    }
+}
+
+/** Снапшот всей истории для экспорта: все непустые личные чаты + все
+    непустые каналы одним файлом (паритет с macOS allHistorySnapshot) */
+private fun allHistoryExportSnapshot(
+    session: org.meshtastic.meshclient.MeshSession,
+): ChatExport.Snapshot {
+    val direct = session.directConversationsSnapshot().filterValues { it.isNotEmpty() }
+    val channels = session.channelsWithHistory()
+        .mapNotNull { idx ->
+            val msgs = session.channelConversation(idx)
+            msgs.takeIf { it.isNotEmpty() }?.let { idx to it }
+        }
+        .toMap()
+    val senders = buildSet {
+        add(session.myNodeNum)
+        direct.values.flatten().forEach { add(it.fromNode) }
+        channels.values.flatten().forEach { add(it.fromNode) }
+    }
+    return ChatExport.Snapshot(
+        direct = direct,
+        channels = channels,
+        nodeNames = exportNodeNames(session, senders),
+        channelNames = session.channelsSnapshot()
+            .associate { it.index to it.name.ifEmpty { "Канал ${it.index}" } },
+        myNodeNum = session.myNodeNum,
+    )
 }
 
 @Composable

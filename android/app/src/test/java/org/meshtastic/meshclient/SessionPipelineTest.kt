@@ -1112,6 +1112,149 @@ class SessionPipelineTest {
         assertEquals("Сохраняю настройки на рации…", session.statusText)
     }
 
+    // ---- Быстрые сообщения (CannedMessageModule; порт Epic 2.2 macOS) ----
+
+    @Test
+    fun testCannedMessagesGetRequest() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        sent.clear()
+        session.refreshCannedMessages()
+        assertEquals(1, sent.size)
+
+        val pkt = decodeSentPacket()
+        assertEquals(6u, pkt.portnum) // ADMIN_APP
+        assertTrue(pkt.isAdminResponse)
+        // Golden: AdminMessage{get_canned_message_module_messages_request=10: true}
+        // tag (10<<3)|0 = 80 → варинт 0x50 (80 < 128 — один байт); значение 1
+        assertArrayEquals(byteArrayOf(0x50, 0x01), pkt.payload)
+        assertTrue(session.cannedMessagesBusy)
+    }
+
+    @Test
+    fun testCannedMessagesResponseUpdatesList() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        sent.clear()
+        session.refreshCannedMessages()
+        val req = decodeSentPacket()
+
+        // Ответ рации: ADMIN_APP{AdminMessage{11: "Помогите|Ок|Извините"}}
+        session.handleFromRadioBytes(cannedResponsePacket("Помогите|Ок|Извините", req.id))
+        assertEquals(listOf("Помогите", "Ок", "Извините"), session.cannedMessages)
+        assertFalse(session.cannedMessagesBusy)
+
+        // Строка без разделителя — одно сообщение
+        session.handleFromRadioBytes(cannedResponsePacket("Одно сообщение", req.id))
+        assertEquals(listOf("Одно сообщение"), session.cannedMessages)
+
+        // Пустая строка (поле 11 передано, len=0) — список пуст
+        session.handleFromRadioBytes(cannedResponsePacket("", req.id))
+        assertEquals(emptyList<String>(), session.cannedMessages)
+        assertFalse(session.cannedMessagesBusy)
+    }
+
+    @Test
+    fun testCannedMessagesSetAck() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        sent.clear()
+        session.setCannedMessages(listOf("X", "Y"))
+        assertEquals(1, sent.size)
+
+        val pkt = decodeSentPacket()
+        assertEquals(6u, pkt.portnum) // ADMIN_APP
+        assertTrue(pkt.isAdminResponse)
+        // Golden: AdminMessage{set_canned_message_module_messages=36: "X|Y"}
+        // tag (36<<3)|2 = 290 → варинт A2 02; len 03; "X|Y"
+        assertArrayEquals(
+            byteArrayOf(0xA2.toByte(), 0x02, 0x03, 'X'.code.toByte(), '|'.code.toByte(), 'Y'.code.toByte()),
+            pkt.payload,
+        )
+        assertTrue(session.cannedMessagesBusy)
+
+        // ACK по request_id — свой статус (не «Канал сохранён»)
+        session.handleFromRadioBytes(routingPacket(requestID = pkt.id, errorReason = null))
+        assertFalse(session.cannedMessagesBusy)
+        assertEquals("Быстрые сообщения сохранены", session.statusText)
+    }
+
+    @Test
+    fun testCannedMessagesSetRejectsOverlong() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        sent.clear()
+
+        // 201 байт: прошивка хранит char[201] (200 байт + NUL) — переполнение
+        // обрезается strncpy без NUL (UB прошивки) и рвёт UTF-8 посередине.
+        // Сессия отклоняет переполнение, не отправляя пакет (ревью P1.2).
+        session.setCannedMessages(listOf("x".repeat(201)))
+        assertEquals(0, sent.size)
+        assertTrue(session.lastError?.contains("200 байт") == true)
+        assertFalse(session.cannedMessagesBusy)
+
+        // Ровно 200 байт — граница проходит (пакет уходит на рацию)
+        session.setCannedMessages(listOf("x".repeat(200)))
+        assertEquals(1, sent.size)
+        assertTrue(session.cannedMessagesBusy)
+    }
+
+    @Test
+    fun testAdminResponseFromOtherNodeIgnored() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        sent.clear()
+        session.refreshCannedMessages()
+        val req = decodeSentPacket()
+
+        // Легитимный ответ нашей рации (from == myNodeNum) — кэш обновлён
+        session.handleFromRadioBytes(cannedResponsePacket("Своя", req.id))
+        assertEquals(listOf("Своя"), session.cannedMessages)
+
+        // Admin-пакет «другой ноды» mesh (from != myNodeNum) игнорируется:
+        // admin-payload-ответы применяются только от своей рации — защита
+        // от отравления кэша, который потом уехал бы copy-modify-send
+        // на рацию (ревью P1.3)
+        session.handleFromRadioBytes(cannedResponsePacket("Отравленный", req.id, from = 999u))
+        assertEquals(listOf("Своя"), session.cannedMessages)
+    }
+
+    @Test
+    fun testCannedMessagesSetNak() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        sent.clear()
+        session.setCannedMessages(listOf("X"))
+        val pkt = decodeSentPacket()
+
+        // NAK (NO_CHANNEL) — ошибка в lastError, busy снят
+        session.handleFromRadioBytes(routingPacket(requestID = pkt.id, errorReason = 6))
+        assertFalse(session.cannedMessagesBusy)
+        assertTrue(session.lastError?.contains("отклонила быстрые сообщения") == true)
+    }
+
+    @Test
+    fun testCannedMessagesSetEmptyEncodesExplicitField() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        sent.clear()
+        session.setCannedMessages(emptyList())
+        assertEquals(1, sent.size)
+
+        val pkt = decodeSentPacket()
+        // Пустая строка кодируется явно: tag(36,LEN) + len=0 — протокольно
+        // корректная передача «пустого списка». ВНИМАНИЕ (ревью P1.1):
+        // прошивка v2.8.x на пустую строку — no-op (список НЕ очищается,
+        // но ACK возвращается); UI очистку не обещает, кнопка при пустом
+        // черновике неактивна.
+        assertArrayEquals(
+            byteArrayOf(0xA2.toByte(), 0x02, 0x00),
+            pkt.payload,
+        )
+        session.handleFromRadioBytes(routingPacket(requestID = pkt.id, errorReason = null))
+        assertFalse(session.cannedMessagesBusy)
+    }
+
 
     @Test
     fun testIncomingMessageHook() {
@@ -1443,6 +1586,21 @@ class SessionPipelineTest {
         pkt.fixed32Field(2, to)
         pkt.fixed32Field(6, 997u)
         pkt.bytes(4, data)
+        return WireWriter().apply { bytes(2, pkt.toByteArray()) }.toByteArray()
+    }
+
+    /** FromRadio{packet{decoded{portnum=6, payload=AdminMessage{11: messages}}}}
+        — ответ рации на get_canned-запрос (быстрые сообщения через '|') */
+    private fun cannedResponsePacket(messages: String, id: UInt, from: UInt = 7u): ByteArray {
+        val admin = WireWriter().apply { bytes(11, messages.toByteArray()) }.toByteArray()
+        val data = WireWriter().apply {
+            u32(1, 6) // Data.portnum = ADMIN_APP
+            bytes(2, admin) // Data.payload
+        }.toByteArray()
+        val pkt = WireWriter()
+        pkt.fixed32Field(1, from) // from (по умолчанию — наша нода)
+        pkt.fixed32Field(6, id) // id
+        pkt.bytes(4, data)      // decoded
         return WireWriter().apply { bytes(2, pkt.toByteArray()) }.toByteArray()
     }
 
