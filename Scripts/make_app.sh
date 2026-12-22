@@ -1,6 +1,8 @@
 #!/bin/bash
-# Сборка MeshClient.app: swift build + упаковка в бандл с Info.plist + ad-hoc подпись.
+# Сборка MeshClient.app: swift build + упаковка в бандл с Info.plist + подпись.
 # Бандл нужен, чтобы macOS показала запрос разрешения на Bluetooth (TCC).
+# Подпись — стабильная self-signed идентичностью (Scripts/sign_app.sh);
+# ad-hoc подпись блокирует уведомления macOS (план 0.10.0, п. 3.1).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VERSION="$(cat VERSION 2>/dev/null || echo 0.0.0)"
@@ -77,8 +79,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "==> ad-hoc подпись"
-codesign --force --sign - --timestamp=none "$APP" 2>/dev/null || codesign --force --sign - "$APP"
+echo "==> подпись"
+Scripts/sign_app.sh "$APP"
 
 echo "==> Готово: $APP"
 echo "    Запуск: open $APP"

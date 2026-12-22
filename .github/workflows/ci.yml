@@ -42,6 +42,11 @@ jobs:
       - name: "Кросс-сборка MeshC на x86_64 (регресс P-S3)"
         run: swift build --target MeshC --triple x86_64-apple-macosx14.0
       - name: Сборка .app-бандла (make_app.sh)
+        # CI-артефакты подписываем ad-hoc: самоподписанная идентичность
+        # создаётся на машине разработчика (Scripts/sign_app.sh); на раннере
+        # доверие сертификату не требуется и только замедляет джобу.
+        env:
+          MESHC_SIGN_IDENTITY: ""
         run: ./Scripts/make_app.sh
       - name: Упаковка .app в zip
         run: cd build && zip -qry MeshClient-macOS.zip MeshClient.app

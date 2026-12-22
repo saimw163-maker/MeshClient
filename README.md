@@ -146,9 +146,14 @@ mute / игнор / удаление), статусы доставки, tapback-
 ## Сборка
 
 ```bash
-./Scripts/make_app.sh   # swift build + упаковка в build/MeshClient.app + ad-hoc подпись
+./Scripts/make_app.sh   # swift build + упаковка в build/MeshClient.app + подпись
 open build/MeshClient.app
 ```
+
+Подпись — стабильная self-signed идентичностью «MeshClient Dev»
+(`Scripts/sign_app.sh`): ad-hoc подпись блокирует уведомления macOS и сбрасывает
+разрешение Bluetooth при каждой пересборке. Подробности — в CONTRIBUTING.md
+(раздел «Подпись macOS и уведомления»).
 
 Требования: Swift 6.x toolchain, macOS 14+. Ядро (`MeshC`/`MeshClientCore`)
 и тесты собираются одними Command Line Tools; UI-таргет (SwiftUI) требует
