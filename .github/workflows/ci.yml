@@ -22,16 +22,43 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
           cmake --build build-meshc
           ctest --test-dir build-meshc --output-on-failure
+      - name: "x86_64 arch-guard (регресс P-S3; находки P2.4/P2.5)"
+        run: |
+          # Блокирующая гарантия на надёжном Linux-раннере (ubuntu-latest =
+          # x86_64): asm-остров исключается препроцессором — varint-символов
+          # в объекте быть НЕ должно; C-фолбэк в mesh_proto.c
+          # (#if !__aarch64__ && !__arm64__) их предоставляет. До этого
+          # гарантия жила только внутри continue-on-error swift-джобы —
+          # которая отменяется платформой через ~15 мин в очереди, не
+          # выполнив ни одного шага (наблюдение 22–23.12), т.е. не проверяла
+          # ничего. Тот же шаг — локально в Scripts/run_ctests.sh (раздел 4).
+          clang -c Sources/MeshC/src/mesh_varint_asm.S -o build-meshc/mesh_varint_asm.x86_64.o
+          if nm build-meshc/mesh_varint_asm.x86_64.o | grep -q varint; then
+            echo "::error::varint-символы в x86_64-объекте — arch-guard не сработал"
+            exit 1
+          fi
+          clang -c Sources/MeshC/src/mesh_proto.c -ISources/MeshC/include -o build-meshc/mesh_proto.x86_64.o
+          nm build-meshc/mesh_proto.x86_64.o | grep varint
+          echo "OK: asm-guard сработал (varint-символов в x86_64-объекте: 0), C-фолбэк на месте"
     # (macOS-ветка cmake/ctest намеренно убрана: C-ядро на macOS проверяется
     #  сборкой MeshClientCore/MeshC в swift-джобе ниже — через SPM, с asm-островом)
 
   swift:
     name: Swift-сборка + тесты ядра (macOS)
     runs-on: macos-latest
-    # Пул macOS-раннеров для аккаунта ограниченно доступен: джобу могут
-    # отменить платформой через ~15 минут в очереди (это не провал кода).
-    # continue-on-error держит прогон зелёным; когда джоб исполняется —
-    # он полноценно проверяет сборку и MeshCTests.
+    # Reality-check (диагностика 23.12, GitHub API): пул macOS-раннеров
+    # аккаунта фактически недоступен — джоба висит в очереди и отменяется
+    # платформой ровно через ~15 минут, НЕ выполнив ни одного шага
+    # (conclusion=cancelled, steps=[]; наблюдение на 22–23.12, включая
+    # тег v0.10.1). continue-on-error НЕ спасает от отмены самой джобы —
+    # прогон всё равно красный; он гасит только провалы шагов внутри
+    # исполняющейся джобы. Следствия: MeshCTests/x86_64/.app в CI не
+    # исполнялись вовсе, а в Releases нет macOS.zip с v0.8.0 (APK есть —
+    # Android-джоба зелёная). Поэтому блокирующая гарантия P-S3 (x86_64
+    # arch-guard) вынесена в core-c (Linux-раннер исполняется всегда),
+    # а эта джоб — best-effort: когда пул macOS станет доступен (минуты/
+    # лимиты плана или self-hosted раннер — вопрос инфраструктуры),
+    # полноценно проверит сборку, MeshCTests и .app.
     continue-on-error: true
     steps:
       - uses: actions/checkout@v5

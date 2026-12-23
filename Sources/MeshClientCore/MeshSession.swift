@@ -1962,12 +1962,18 @@ public final class MeshSession: ObservableObject {
             pendingModuleSet = nil
             moduleSetRefreshTask?.cancel()
             moduleSetRefreshTask = nil
+            // Кэш быстрых сообщений — сброс (как модульные: состояние другой
+            // рации не наследуем; UI перезапросит список по требованию, P2.7)
+            cannedMessages = []
             ownHwLogged = false
             requestConfig()
             statusText = "Подключено. Запрашиваю базу узлов…"
             beginDumpWatchdog()
             startAlertTimer()
         } else {
+            // Явный лог разрыва на уровне сессии: BLE-слой логирует свою
+            // половину, но переходы вроде poweredOff Bluetooth были тихими
+            Diagnostics.log("MeshSession: соединение разорвано (handleConnectionChanged=false)")
             endDumpWatchdog()
             alertTimerTask?.cancel()
             // Сбросить отложенную запись чатов (debounce ChatStore), чтобы

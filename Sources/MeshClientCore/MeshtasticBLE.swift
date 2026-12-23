@@ -300,11 +300,17 @@ final class MeshtasticBLE: NSObject {
 
 extension MeshtasticBLE: CBCentralManagerDelegate {
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        Diagnostics.log("BLE: central state = \(central.state.rawValue) (0=off, 1=on, 2=unsupported, 3=unauthorized)")
+        // Сырые значения CBManagerState: 0=unknown, 1=resetting,
+        // 2=unsupported, 3=unauthorized, 4=poweredOn, 5=poweredOff
+        // (ранняя расшифровка «0=off, 1=on» была неверна — находка Фазы 0)
+        Diagnostics.log("BLE: central state = \(central.state.rawValue) (0=unknown, 1=resetting, 2=unsupported, 3=unauthorized, 4=poweredOn, 5=poweredOff)")
         switch central.state {
         case .poweredOn:
             state = .poweredOn
         case .poweredOff, .unsupported, .unauthorized, .resetting:
+            // Явный лог: ранние пути перехода в off не логировались —
+            // тихий переход (дыра диагностики инцидента poweredOff 23.12)
+            Diagnostics.log("BLE: Bluetooth недоступен (rawState=\(central.state.rawValue)) — соединение разорвано")
             state = .off
             onConnectionChanged?(false)
         default:

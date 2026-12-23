@@ -113,6 +113,27 @@ object MeshCBridge {
     ): ByteArray?
 
     /**
+     * AdminMessage{get_canned_message_module_messages_request=10: bool} —
+     * запрос быстрых заготовок сообщений рации (CannedMessageModule).
+     * Ответ — ADMIN_APP-пакет с AdminMessage{11: string} (строка сообщений
+     * через '|'); в JSON-событии — ключ "canned_messages". ACK/NAK —
+     * ROUTING по request_id (want_response несут все admin-запросы).
+     */
+    @JvmStatic external fun nativeEncodeAdminGetCannedMessages(
+        myNodeNum: Int, packetId: Int
+    ): ByteArray?
+
+    /**
+     * AdminMessage{set_canned_message_module_messages=36: string} — полная
+     * новая строка сообщений через '|' (лимит admin-поля рации ~200
+     * символов). Пустая строка — явная команда «очистить список». Прошивка
+     * отвечает HANDLED (ACK/NAK по request_id), payload-ответа нет.
+     */
+    @JvmStatic external fun nativeEncodeAdminSetCannedMessages(
+        myNodeNum: Int, packetId: Int, messages: String
+    ): ByteArray?
+
+    /**
      * AdminMessage{get_module_config_request=7: ModuleConfigType} — запрос
      * конфигурации модуля рации (Telemetry/NeighborInfo/StoreForward/
      * ExternalNotification). Ответ — ADMIN_APP-пакет с

@@ -417,10 +417,16 @@ class MeshSession(
                 pendingModuleSet = null
                 moduleSetRefresh?.invoke()
                 moduleSetRefresh = null
+                // Кэш быстрых сообщений — сброс (как модульные: состояние
+                // другой рации не наследуем; UI перезапросит список по
+                // требованию, P2.7 — паритет с macOS-сессией)
+                cannedMessages = emptyList()
                 ownHwLogged = false
                 requestConfig()
                 scheduleConfigRetry()
             } else {
+                // Явный лог разрыва (паритет с macOS-сессией)
+                Diagnostics.log("MeshSession: соединение разорвано (handleConnectionChanged=false)")
                 configRetryCancel?.invoke()
                 configRetryCancel = null
                 configRefreshCancel?.invoke()

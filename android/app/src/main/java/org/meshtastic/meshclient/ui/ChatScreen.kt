@@ -761,7 +761,14 @@ private fun ChatScreenScaffold(
                                 "Заготовки не заданы — добавьте их в настройках " +
                                     "(секция «Быстрые сообщения»)"
                             )
-                            else -> Column {
+                            else -> Column(
+                                // Прокрутка как у macOS CannedMessagesPicker
+                                // (ScrollView maxHeight 220): длинные списки
+                                // не обрезаются на маленьких экранах (P2.6)
+                                modifier = Modifier
+                                    .heightIn(max = 320.dp)
+                                    .verticalScroll(rememberScrollState())
+                            ) {
                                 canned.forEach { msg ->
                                     TextButton(
                                         onClick = {

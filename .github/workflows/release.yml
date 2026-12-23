@@ -70,6 +70,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Сборка .app-бандла
+        # Ad-hoc подпись на CI (как в ci.yml, ревью P2.3): создание
+        # self-signed идентичности на headless-раннере — шумные ВНИМАНИЯ
+        # и риск зависания на trust-промпте; доверие сертификату раннеру
+        # не требуется. Workflow держать синхронно с ci.yml.
+        env:
+          MESHC_SIGN_IDENTITY: ""
         run: ./Scripts/make_app.sh
       - name: Упаковка в zip
         run: cd build && zip -qry MeshClient-macOS.zip MeshClient.app

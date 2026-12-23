@@ -4,6 +4,8 @@
 #   2. Host-тест JNI-моста (JDK + dylib, если найден JDK с jni.h)
 #   3. Кросс-сборка под Android (NDN toolchain + cmake: libmeshc.a + libmeshc_jni.so)
 #      или compile-only проверка asm, если NDK не установлен.
+#   4. x86_64 compile-only (регресс P-S3): asm-guard + C-фолбэк (находка P2.5 —
+#      локальный аналог CI-шага, который раньше ловился только на macOS-раннере).
 set -e
 cd "$(dirname "$0")/.."
 OUT=.build/ctests
@@ -71,6 +73,28 @@ else
     echo "  OK: mesh_varint_asm.S (ELF-символы: $SYMS)"
     echo "  Установка NDK: ~/Library/Android/sdk/ndk/27.2.12479018 (или ANDROID_NDK_HOME)"
 fi
+
+echo
+echo "=== 4. x86_64 compile-only (регресс P-S3, находка P2.5) ==="
+# На x86_64 asm-остров исключается препроцессором (пустой объект — varint-
+# символов быть НЕ должно), а символы предоставляет C-фолбэк в mesh_proto.c
+# (#if !defined(__aarch64__) && !defined(__arm64__)).
+xcrun clang -target x86_64-apple-macosx14.0 -c Sources/MeshC/src/mesh_varint_asm.S \
+    -o "$OUT/mesh_varint_asm.x86_64.o"
+X86_SYMS=$(xcrun nm "$OUT/mesh_varint_asm.x86_64.o" | grep varint | awk '{print $3}' | tr '\n' ' ')
+if [ -n "$X86_SYMS" ]; then
+    echo "!! ПРОВАЛ: varint-символы в x86_64-объекте — arch-guard не сработал: $X86_SYMS" >&2
+    exit 1
+fi
+echo "  OK: mesh_varint_asm.S пуст на x86_64 (guard сработал)"
+xcrun clang -target x86_64-apple-macosx14.0 -c Sources/MeshC/src/mesh_proto.c \
+    -ISources/MeshC/include -o "$OUT/mesh_proto.x86_64.o"
+FB_SYMS=$(xcrun nm "$OUT/mesh_proto.x86_64.o" | grep varint | awk '{print $3}' | tr '\n' ' ')
+if [ -z "$FB_SYMS" ]; then
+    echo "!! ПРОВАЛ: C-фолбэк не предоставил varint-символы на x86_64" >&2
+    exit 1
+fi
+echo "  OK: C-фолбэк предоставляет: $FB_SYMS"
 
 echo
 echo "Все проверки пройдены."

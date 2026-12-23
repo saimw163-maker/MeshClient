@@ -59,9 +59,17 @@ keyUsage = critical, digitalSignature
 extendedKeyUsage = codeSigning
 CNF
 
-    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+    # Ошибки openssl видимы (ревью P2.2): раньше stderr заглушался, и set -e
+    # ронял make_app.sh без сообщения. Логи шагов — build/sign-identity/*.log.
+    local OSSL_LOG="$IDENTITY_DIR/openssl.log"
+    if ! openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
         -config "$IDENTITY_DIR/openssl.cnf" \
-        -keyout "$IDENTITY_DIR/key.pem" -out "$IDENTITY_DIR/cert.pem" >/dev/null 2>&1
+        -keyout "$IDENTITY_DIR/key.pem" -out "$IDENTITY_DIR/cert.pem" \
+        >"$OSSL_LOG" 2>&1; then
+        echo "Ошибка: openssl req не удался (лог: $OSSL_LOG):" >&2
+        tail -n 5 "$OSSL_LOG" >&2
+        return 1
+    fi
 
     # macOS `security import` принимает p12, созданный OpenSSL 3, только
     # с флагом -legacy (старые алгоритмы упаковки); LibreSSL флаг не знает —
@@ -70,21 +78,34 @@ CNF
     # рядом с ключом (600; ревью P1.10: фиксированный публичный пароль в
     # репозитории позволил бы извлечь ключ из утёкшего p12).
     local P12PASS
-    P12PASS="$(openssl rand -hex 16)"
+    if ! P12PASS="$(openssl rand -hex 16 2>>"$OSSL_LOG")"; then
+        echo "Ошибка: openssl rand не удался (лог: $OSSL_LOG)" >&2
+        return 1
+    fi
     printf '%s' "$P12PASS" > "$IDENTITY_DIR/p12-password.txt"
     chmod 600 "$IDENTITY_DIR/p12-password.txt"
-    openssl pkcs12 -export -legacy \
+    if ! openssl pkcs12 -export -legacy \
         -inkey "$IDENTITY_DIR/key.pem" -in "$IDENTITY_DIR/cert.pem" \
-        -out "$IDENTITY_DIR/identity.p12" -passout "pass:$P12PASS" >/dev/null 2>&1 \
-    || openssl pkcs12 -export \
-        -inkey "$IDENTITY_DIR/key.pem" -in "$IDENTITY_DIR/cert.pem" \
-        -out "$IDENTITY_DIR/identity.p12" -passout "pass:$P12PASS" >/dev/null 2>&1
+        -out "$IDENTITY_DIR/identity.p12" -passout "pass:$P12PASS" \
+        >>"$OSSL_LOG" 2>&1; then
+        # LibreSSL не знает -legacy — пробуем без флага
+        if ! openssl pkcs12 -export \
+            -inkey "$IDENTITY_DIR/key.pem" -in "$IDENTITY_DIR/cert.pem" \
+            -out "$IDENTITY_DIR/identity.p12" -passout "pass:$P12PASS" \
+            >>"$OSSL_LOG" 2>&1; then
+            echo "Ошибка: openssl pkcs12 -export не удался (оба варианта; лог: $OSSL_LOG):" >&2
+            tail -n 5 "$OSSL_LOG" >&2
+            return 1
+        fi
+    fi
 
     # -A: доступ к ключу без диалога-разрешения; -T: доступ только codesign.
-    security import "$IDENTITY_DIR/identity.p12" \
+    if ! security import "$IDENTITY_DIR/identity.p12" \
         -k "$HOME/Library/Keychains/login.keychain-db" \
-        -P "$P12PASS" -A -T /usr/bin/codesign >/dev/null 2>&1 \
-    || echo "    ВНИМАНИЕ: не удалось импортировать идентичность в keychain."
+        -P "$P12PASS" -A -T /usr/bin/codesign \
+        >>"$OSSL_LOG" 2>&1; then
+        echo "    ВНИМАНИЕ: не удалось импортировать идентичность в keychain (лог: $OSSL_LOG)."
+    fi
 
     # Доверие политике code signing (best-effort: может потребовать
     # административных прав — тогда доверьте сертификат вручную).
@@ -105,7 +126,9 @@ elif [ -n "$(find_sign_identity)" ]; then
     echo "==> подпись идентичностью: $SIGN_IDENTITY"
     codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$APP"
 else
-    create_sign_identity
+    # Ошибка создания не роняет скрипт (set -e): конкретная причина уже
+    # показана внутри, а откат на ad-hoc обрабатывает ветка ниже.
+    create_sign_identity || true
     if [ -n "$(find_sign_identity)" ]; then
         echo "==> подпись идентичностью: $SIGN_IDENTITY (создана)"
         codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$APP"

@@ -3,6 +3,50 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 проект следует [семантическому версионированию](https://semver.org/lang/ru/).
 
+## [Unreleased]
+
+### Исправлено
+- **Хвост P2 ревью кода — зеркала, CI-гарантии, кэши, диагностика
+  (macOS + Android + CI)** (ROADMAP 0.10.1, п. «Р»):
+  - **Синхронизация зеркал MeshCBridge.kt (P2.1)**: эталон
+    `Sources/MeshC/JNI/MeshCBridge.kt` не содержал canned-функций, которые
+    есть в Android-копии и mesh_jni.c
+    (`nativeEncodeAdminGetCannedMessages`/`nativeEncodeAdminSetCannedMessages`)
+    — при первой же регенерации JNI-моста из эталона быстрые сообщения Android
+    молча потерялись бы. Эталон дополнен; комментарий traceroute выровнен по
+    коду энкодера (want_ack=true — надёжная доставка RouteDiscovery); копии
+    теперь побайтово идентичны.
+  - **Блокирующая гарантия x86_64 в CI (P2.4/P2.5)**: диагностика через GitHub
+    API показала, что macOS-джобы CI/Release отменяются платформой через ~15
+    минут в очереди, не выполнив ни одного шага (пул macOS-раннеров
+    недоступен) — `continue-on-error` не спасает от отмены самой джобы,
+    MeshCTests/x86_64/.app в CI не исполнялись вовсе, а в Releases нет
+    macOS.zip начиная с v0.8.0. Гарантия архитектурного guard'а (asm пуст на
+    x86_64 + C-фолбэк предоставляет varint-символы) перенесена в core-c
+    (Linux-раннер исполняется всегда и блокирует merge) + тот же
+    compile-only шаг локально в run_ctests.sh (раздел 4); комментарий
+    swift-джобы приведён к наблюдаемой реальности.
+  - **sign_app.sh: видимые ошибки openssl/security (P2.2)**: `>/dev/null
+    2>&1` глушил диагностику, а `set -e` ронял make_app.sh без сообщения;
+    теперь логи в build/sign-identity/openssl.log, внятная ошибка и откат на
+    ad-hoc вместо молчаливого падения.
+  - **release.yml: `MESHC_SIGN_IDENTITY: ""` (P2.3)** — синхронно с ci.yml:
+    на headless-раннере нет лишнего пути создания идентичности и риска
+    зависания на trust-промпте.
+  - **Кэш быстрых сообщений сбрасывается при подключении (P2.7, macOS +
+    Android)**: при переподключении к другой рации показывался список
+    заготовок старой рации (модульные кэши сбрасывались, canned — нет); UI
+    перезапросит список по требованию.
+  - **Диалог быстрых сообщений прокручивается (P2.6, Android)**: длинные
+    списки обрезались на маленьких экранах — heightIn(320.dp) +
+    verticalScroll, паритет с macOS ScrollView (maxHeight 220).
+  - **Диагностика обрывов (Фаза 0, E4)**: сессия (обе платформы) явно
+    логирует `handleConnectionChanged=false` (ранние пути poweredOff
+    Bluetooth были тихими — инцидент 23.12 16:49); в BLE-логе macOS
+    исправлена расшифровка состояний CBManagerState (было «0=off, 1=on» —
+    неверно: 0=unknown, 1=resetting, 2=unsupported, 3=unauthorized,
+    4=poweredOn, 5=poweredOff) + добавлен лог перехода в off.
+
 ## [0.10.1] — 2026-12-23
 
 ### Добавлено
