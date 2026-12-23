@@ -2232,6 +2232,15 @@ public final class MeshSession: ObservableObject {
     }
 
     private func handlePacketEvent(_ evt: MeshcFromRadioEvent) {
+        // S3: любой входящий пакет обновляет lastHeard известной ноды —
+        // индикаторы «в эфире»/«слышу за час» и алерт «не слышна N часов»
+        // перестают врать для нод, которые только пишут текст (раньше
+        // lastHeard фиксировался лишь на дампе конфигурации). Ноды вне базы
+        // не создаём: источник сущности нод — node_info (дамп/NODEINFO_APP).
+        if evt.pkt_from != myNodeNum, var node = nodes[evt.pkt_from] {
+            node.lastHeard = Date()
+            nodes[evt.pkt_from] = node
+        }
         switch evt.pkt_portnum {
         case UInt32(MESHC_PORT_TEXT_MESSAGE):
             guard evt.pkt_from != myNodeNum else { return }
@@ -2511,6 +2520,9 @@ public final class MeshSession: ObservableObject {
         case UInt32(MESHC_PORT_TRACEROUTE):
             applyTracerouteResponse(evt)
 
+        case UInt32(MESHC_PORT_NODEINFO):
+            applyNodeInfoPacket(evt)
+
         case UInt32(MESHC_PORT_ADMIN):
             Diagnostics.log("admin response: \(evt.pkt_payload_len) bytes [MeshC]")
             // Защитный гейт (ревью P1.3): admin-payload-ответы (поля 11/8/6)
@@ -2538,10 +2550,73 @@ public final class MeshSession: ObservableObject {
             }
 
         default:
-            if evt.pkt_portnum != 0, evt.pkt_portnum != UInt32(MESHC_PORT_NODEINFO) {
+            if evt.pkt_portnum != 0 {
                 Diagnostics.log("MeshSession: необработанный portnum \(evt.pkt_portnum) (\(evt.pkt_payload_len) bytes) [MeshC]")
             }
-            break // position, nodeinfo и т.п. — позже
+            break // прочие portnum (waypoint/audio/...) — пока не обрабатываются
+        }
+    }
+
+    /// Входящий NODEINFO_APP mesh-пакет (portnum 4): payload — User владельца
+    /// ноды-отправителя. Прошивка (NodeInfoModule) рассылает его периодически
+    /// (node_info_broadcast_secs), в ответ на запрос и при push изменения
+    /// профиля; вне дампа конфигурации FromRadio.node_info не отправляется
+    /// (PhoneAPI), поэтому этот пакет — единственный источник рантайм-данных
+    /// нод (находка S3). Обновление имени/ID/железа/роли ноды pkt_from +
+    /// lastHeard; новая нода — создание записи и та же логика knownNodes,
+    /// что и в пути дампа (алерт «Новая нода в сети»). Доверие pkt_from —
+    /// то же, что у TEXT_MESSAGE: поле заполняет прошивка по ключу отправителя.
+    private func applyNodeInfoPacket(_ event: MeshcFromRadioEvent) {
+        var evt = event // изменяемая копия для C-аксессоров
+        guard evt.has_nodeinfo_user else {
+            // Битый User-payload: прошивка такие в телефон не доставляет
+            // (phonePayloadIsDecodable), но защита на месте — не применяем
+            Diagnostics.log("nodeinfo-packet: User не декодирован от \(evt.pkt_from) — пропускаю [MeshC]")
+            return
+        }
+        guard evt.pkt_from != 0 else { return } // прошивка без номера узла — не привязать
+        let nodeNum = evt.pkt_from
+        let existed = nodes[nodeNum] != nil
+        var node = nodes[nodeNum] ?? MeshNode(num: nodeNum, longName: "", shortName: "",
+                                              userID: String(format: "!%08x", nodeNum),
+                                              lastHeard: nil)
+        let longName = cString(64) { meshc_evt_long_name(&evt, $0, 64) }
+        let shortName = cString(16) { meshc_evt_short_name(&evt, $0, 16) }
+        let userID = cString(40) { meshc_evt_user_id(&evt, $0, 40) }
+        var changed = false
+        if !longName.isEmpty, node.longName != longName {
+            node.longName = longName
+            changed = true
+        }
+        if !shortName.isEmpty, node.shortName != shortName {
+            node.shortName = shortName
+            changed = true
+        }
+        if !userID.isEmpty, node.userID != userID {
+            node.userID = userID
+            changed = true
+        }
+        if evt.hw_model >= 0 { node.hwModelText = HardwareModelLabels.label(evt.hw_model) }
+        if evt.role >= 0 { node.roleText = Self.roleLabel(evt.role) }
+        node.lastHeard = Date()
+        nodes[nodeNum] = node
+        if !existed {
+            Diagnostics.log(String(format: "nodeinfo-packet: новая нода %@ (!%08x) — %@ [MeshC]",
+                                   node.displayName, nodeNum, node.userID))
+        } else if changed {
+            Diagnostics.log(String(format: "nodeinfo-packet: %@ (!%08x) — %@/%@ [MeshC]",
+                                   node.displayName, nodeNum, node.longName, node.shortName))
+        }
+        // «Появилась»: первая встреча ноды за все сессии — та же логика, что
+        // в пути дампа node_info (knownNodes персистится; уведомление — после
+        // config_ready, если включено; во время дампа — молча)
+        if knownNodes.insert(nodeNum).inserted {
+            if configReady, alertsEnabled, notifyAboutNewNodes, nodeNum != myNodeNum {
+                fireAlert(node: node, body: "Новая нода в сети")
+                persist()
+            } else {
+                knownNodesDirty = true
+            }
         }
     }
 

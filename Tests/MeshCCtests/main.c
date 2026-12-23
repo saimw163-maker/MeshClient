@@ -336,6 +336,124 @@ static void test_routing_and_nodeinfo(void) {
 
 
 /* ------------------------------------------------------------------ */
+/* NODEINFO_APP mesh-пакет: User из payload (находка S3)               */
+/* ------------------------------------------------------------------ */
+/* Хелпер: обёртка Data{portnum, payload} → MeshPacket{from, to, id} →
+   FromRadio{packet}; возвращает FromRadio-байты в bufer. */
+static size_t wrap_nodeinfo_packet(uint8_t *data, size_t data_len,
+                                   uint32_t from, uint32_t to, uint32_t id,
+                                   uint8_t *out, size_t out_cap) {
+    uint8_t pkt[256];
+    MeshcWriter pw;
+    meshc_writer_init(&pw, pkt, sizeof(pkt));
+    meshc_writer_put_tag(&pw, 1, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, from);
+    meshc_writer_put_tag(&pw, 2, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, to);
+    meshc_writer_put_tag(&pw, 6, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&pw, id);
+    meshc_writer_put_message(&pw, 4, data, data_len);
+    if (out_cap < pw.len + 2) return 0;
+    out[0] = 0x12; /* FromRadio.packet = field 2, wire LEN */
+    out[1] = (uint8_t)pw.len; /* длина < 128 — однобайтовый varint */
+    memcpy(out + 2, pkt, pw.len);
+    return pw.len + 2;
+}
+
+static void test_nodeinfo_packet(void) {
+    /* Полный User: id/long/short/hw_model/role + неизвестное LEN-поле 12 */
+    uint8_t user[96];
+    MeshcWriter uw;
+    meshc_writer_init(&uw, user, sizeof(user));
+    meshc_writer_put_message(&uw, 1, (const uint8_t *)"!a1b2c3d4", 9);
+    meshc_writer_put_message(&uw, 2, (const uint8_t *)"hbb_5f84", 8);
+    meshc_writer_put_message(&uw, 3, (const uint8_t *)"HB", 2);
+    meshc_writer_put_message(&uw, 12, (const uint8_t *)"xx", 2); /* пропустить */
+    meshc_writer_put_tag(&uw, 5, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&uw, 5); /* hw_model */
+    meshc_writer_put_tag(&uw, 7, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&uw, 2); /* role */
+
+    uint8_t data[160];
+    MeshcWriter dw;
+    meshc_writer_init(&dw, data, sizeof(data));
+    meshc_writer_put_tag(&dw, 1, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&dw, 4); /* Data.portnum = NODEINFO_APP */
+    meshc_writer_put_message(&dw, 2, user, uw.len);
+
+    uint8_t fr[320];
+    size_t fr_len = wrap_nodeinfo_packet(data, dw.len, 555, 0xFFFFFFFFu, 22,
+                                         fr, sizeof(fr));
+    CHECK(fr_len > 0, "nodeinfo-packet: обёртка собрана");
+
+    MeshcFromRadioEvent evt;
+    bool ok = meshc_dec_from_radio(fr, fr_len, &evt);
+    CHECK(ok, "nodeinfo-packet: декодирован");
+    CHECK(evt.type == MESHC_EVT_MESH_PACKET, "nodeinfo-packet: type=MESH_PACKET");
+    EXPECT_U64(evt.pkt_portnum, 4, "nodeinfo-packet: portnum");
+    EXPECT_U64(evt.pkt_from, 555, "nodeinfo-packet: from");
+    CHECK(evt.has_nodeinfo_user, "nodeinfo-packet: has_nodeinfo_user");
+    EXPECT_STR(evt.user_id, "!a1b2c3d4", "nodeinfo-packet: user id");
+    EXPECT_STR(evt.long_name, "hbb_5f84", "nodeinfo-packet: long_name");
+    EXPECT_STR(evt.short_name, "HB", "nodeinfo-packet: short_name");
+    EXPECT_U64(evt.hw_model, 5, "nodeinfo-packet: hw_model");
+    EXPECT_U64(evt.role, 2, "nodeinfo-packet: role");
+
+    /* JSON: nodeinfo_* ключи (мост JNI/Android) */
+    char buf[2048];
+    size_t n = meshc_event_to_json(&evt, buf, sizeof(buf));
+    CHECK(n > 0, "nodeinfo-packet: сериализован");
+    CHECK(strstr(buf, "\"nodeinfo_present\":true") != NULL, "json: nodeinfo_present");
+    CHECK(strstr(buf, "\"nodeinfo_user_id\":\"!a1b2c3d4\"") != NULL, "json: nodeinfo_user_id");
+    CHECK(strstr(buf, "\"nodeinfo_long_name\":\"hbb_5f84\"") != NULL, "json: nodeinfo_long_name");
+    CHECK(strstr(buf, "\"nodeinfo_short_name\":\"HB\"") != NULL, "json: nodeinfo_short_name");
+    CHECK(strstr(buf, "\"nodeinfo_hw_model\":5") != NULL, "json: nodeinfo_hw_model");
+    CHECK(strstr(buf, "\"nodeinfo_role\":2") != NULL, "json: nodeinfo_role");
+
+    /* Пустой User (payload длины 0 — валиден): флаг выставлен, поля пустые */
+    uint8_t data2[16];
+    MeshcWriter dw2;
+    meshc_writer_init(&dw2, data2, sizeof(data2));
+    meshc_writer_put_tag(&dw2, 1, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&dw2, 4);
+    meshc_writer_put_tag(&dw2, 2, MESHC_WIRE_LEN); /* payload, len=0 */
+    meshc_writer_put_varint(&dw2, 0);
+    uint8_t fr2[320];
+    size_t fr2_len = wrap_nodeinfo_packet(data2, dw2.len, 777, 0xFFFFFFFFu, 23,
+                                          fr2, sizeof(fr2));
+    ok = meshc_dec_from_radio(fr2, fr2_len, &evt);
+    CHECK(ok, "nodeinfo-packet: пустой User декодирован");
+    CHECK(evt.has_nodeinfo_user, "nodeinfo-packet: пустой User — флаг");
+    EXPECT_STR(evt.long_name, "", "nodeinfo-packet: пустой User — long_name");
+    EXPECT_U64(evt.hw_model, -1, "nodeinfo-packet: пустой User — hw_model=-1");
+    n = meshc_event_to_json(&evt, buf, sizeof(buf));
+    CHECK(n > 0 && strstr(buf, "\"nodeinfo_present\":true") != NULL,
+          "json: пустой User — nodeinfo_present");
+    CHECK(strstr(buf, "\"nodeinfo_hw_model\"") == NULL,
+          "json: пустой User — без hw_model ключа");
+
+    /* Битый User (обрезанное LEN-поле): пакет валиден, флаг не выставлен,
+       JSON без nodeinfo_* ключей (сессия данные проигнорирует) */
+    uint8_t badUser[] = {0x0A, 0xFF}; /* field 1, LEN=255 — за пределами буфера */
+    uint8_t data3[16];
+    MeshcWriter dw3;
+    meshc_writer_init(&dw3, data3, sizeof(data3));
+    meshc_writer_put_tag(&dw3, 1, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&dw3, 4);
+    meshc_writer_put_message(&dw3, 2, badUser, sizeof(badUser));
+    uint8_t fr3[320];
+    size_t fr3_len = wrap_nodeinfo_packet(data3, dw3.len, 888, 0xFFFFFFFFu, 24,
+                                          fr3, sizeof(fr3));
+    ok = meshc_dec_from_radio(fr3, fr3_len, &evt);
+    CHECK(ok, "nodeinfo-packet: битый User — пакет валиден");
+    CHECK(!evt.has_nodeinfo_user, "nodeinfo-packet: битый User — без флага");
+    n = meshc_event_to_json(&evt, buf, sizeof(buf));
+    CHECK(n > 0 && strstr(buf, "nodeinfo_present") == NULL,
+          "json: битый User — без nodeinfo ключей");
+}
+
+
+/* ------------------------------------------------------------------ */
 /* JSON-сериализация событий (JNI-мост, этап 3)                        */
 /* ------------------------------------------------------------------ */
 static void test_event_to_json(void) {
@@ -1850,6 +1968,7 @@ int main(void) {
     test_node_admin_encoders();
     test_reaction_decode();
     test_routing_and_nodeinfo();
+    test_nodeinfo_packet();
     test_event_to_json();
     test_cap_zero_accessors();
     test_canned_messages();

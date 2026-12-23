@@ -630,6 +630,71 @@ func testDecodePositionApp() throws {
     expectEqual(evt.pos_altitude, Int32(120), "pos altitude")
 }
 
+// ---- NODEINFO_APP mesh-пакет: кросс-валидация User (находка S3) ----
+// Вне дампа конфигурации FromRadio.node_info не отправляется (PhoneAPI),
+// а прошивка доставляет NODEINFO_APP broadcast-пакеты как FromRadio.packet
+// с decoded User-payload (периодическая рассылка/ответ на запрос/push
+// профиля) — MeshC обязан разобрать его в те же поля, что и дамп node_info.
+
+func testDecodeNodeInfoPacketCrossValidation() throws {
+    func wrapNodeInfoPacket(_ payload: Data, from: UInt32 = 463725936,
+                            id: UInt32 = 4242) throws -> [UInt8] {
+        var data = DataMessage()
+        data.portnum = .nodeinfoApp
+        data.payload = payload
+        var pkt = MeshPacket()
+        pkt.id = id
+        pkt.from = from
+        pkt.to = MESHC_BROADCAST_ADDR
+        pkt.decoded = data
+        var fr = FromRadio()
+        fr.payloadVariant = .packet(pkt)
+        return [UInt8](try fr.serializedData())
+    }
+    func decode(_ bytes: [UInt8], _ label: String) -> MeshcFromRadioEvent {
+        var evt = MeshcFromRadioEvent()
+        let ok = bytes.withUnsafeBufferPointer {
+            meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+        }
+        check(ok, "nodeinfo-packet \(label): decode ok")
+        return evt
+    }
+
+    // Полный User: поля сверяются со SwiftProtobuf
+    var user = User()
+    user.id = "!a1b2c3d4"
+    user.longName = "hbb_5f84"
+    user.shortName = "HB"
+    user.hwModel = .heltecV20
+    user.role = .router
+    var evt = decode(try wrapNodeInfoPacket(try user.serializedData()), "полный User")
+    check(evt.has_nodeinfo_user, "nodeinfo-packet: has_nodeinfo_user")
+    expectEqual(evt.type, Int32(MESHC_EVT_MESH_PACKET), "nodeinfo-packet: type")
+    expectEqual(evt.pkt_portnum, UInt32(MESHC_PORT_NODEINFO), "nodeinfo-packet: portnum")
+    expectEqual(evt.pkt_from, UInt32(463725936), "nodeinfo-packet: from")
+    let userId = evtString(40) { meshc_evt_user_id(&evt, $0, 40) }
+    let longName = evtString(64) { meshc_evt_long_name(&evt, $0, 64) }
+    let shortName = evtString(16) { meshc_evt_short_name(&evt, $0, 16) }
+    expectEqual(userId, user.id, "nodeinfo-packet: user.id")
+    expectEqual(longName, user.longName, "nodeinfo-packet: user.long_name")
+    expectEqual(shortName, user.shortName, "nodeinfo-packet: user.short_name")
+    expectEqual(evt.hw_model, Int32(user.hwModel.rawValue), "nodeinfo-packet: hw_model")
+    expectEqual(evt.role, Int32(user.role.rawValue), "nodeinfo-packet: role")
+
+    // Пустой User (proto3 default omission — payload пуст): валиден, поля пустые
+    var emptyUser = User()
+    evt = decode(try wrapNodeInfoPacket(try emptyUser.serializedData()), "пустой User")
+    check(evt.has_nodeinfo_user, "nodeinfo-packet: пустой User — флаг")
+    expectEqual(evt.hw_model, Int32(-1), "nodeinfo-packet: пустой User — hw_model=-1")
+    expectEqual(evt.role, Int32(-1), "nodeinfo-packet: пустой User — role=-1")
+    let emptyLong = evtString(64) { meshc_evt_long_name(&evt, $0, 64) }
+    expectEqual(emptyLong, "", "nodeinfo-packet: пустой User — long_name")
+
+    // Битый User (обрезанное LEN-поле): пакет валиден, флаг не выставляется
+    evt = decode(try wrapNodeInfoPacket(Data([0x0A, 0xFF])), "битый User")
+    check(!evt.has_nodeinfo_user, "nodeinfo-packet: битый User — без флага")
+}
+
 // ---- TELEMETRY_APP: кросс-валидация MeshC ↔ SwiftProtobuf ----
 
 func testTelemetryCrossValidation() throws {
@@ -2430,6 +2495,7 @@ runTest("decode: extended node_info (pos/metrics/hops/role/hw)") { try testDecod
 runTest("decode: extended my_info (device_id/edition)") { try testDecodeMyInfoExtended() }
 runTest("decode: config sections (lora/position/bluetooth)") { try testDecodeConfigSections() }
 runTest("decode: POSITION_APP payload") { try testDecodePositionApp() }
+runTest("decode: NODEINFO_APP mesh-пакет ↔ SwiftProtobuf (S3)") { try testDecodeNodeInfoPacketCrossValidation() }
 runTest("decode: TELEMETRY_APP ↔ SwiftProtobuf (device/env/power)") { try testTelemetryCrossValidation() }
 runTest("decode: TRACEROUTE_APP ↔ SwiftProtobuf (запрос/маршрут)") { try testTracerouteCrossValidation() }
 runTest("encode/decode: POSITION_APP геопозиция ↔ SwiftProtobuf") { try testPositionMessageCrossValidation() }

@@ -949,6 +949,36 @@ class SessionPipelineTest {
         return WireWriter().apply { bytes(4, ni.toByteArray()) }.toByteArray()
     }
 
+    /** User{...} для payload NODEINFO_APP mesh-пакета (S3): только переданные
+        поля (proto3 default omission — нули/пустые строки не кодируются) */
+    private fun userInfo(id: String? = null, longName: String? = null,
+                         shortName: String? = null, hwModel: Int? = null,
+                         role: Int? = null): ByteArray {
+        val w = WireWriter()
+        id?.let { w.bytes(1, it.toByteArray()) }        // User.id = 1
+        longName?.let { w.bytes(2, it.toByteArray()) }  // User.long_name = 2
+        shortName?.let { w.bytes(3, it.toByteArray()) } // User.short_name = 3
+        hwModel?.let { w.u32(5, it.toLong()) }          // User.hw_model = 5
+        role?.let { w.u32(7, it.toLong()) }             // User.role = 7
+        return w.toByteArray()
+    }
+
+    /** NODEINFO_APP mesh-пакет: FromRadio{packet{from, to=broadcast, id,
+        decoded{portnum=4, payload=User}}} — рантайм-данные нод (S3) */
+    private fun nodeInfoMeshPacket(from: UInt, id: UInt, user: ByteArray): ByteArray {
+        val data = WireWriter().apply {
+            u32(1, 4L)       // Data.portnum = NODEINFO_APP
+            bytes(2, user)   // Data.payload = User
+        }.toByteArray()
+        val pkt = WireWriter().apply {
+            fixed32Field(1, from)                          // MeshPacket.from
+            fixed32Field(2, MeshEventParser.BROADCAST_ADDR) // MeshPacket.to
+            fixed32Field(6, id)                            // MeshPacket.id
+            bytes(4, data)                                 // MeshPacket.decoded
+        }.toByteArray()
+        return WireWriter().apply { bytes(2, pkt) }.toByteArray() // FromRadio.packet
+    }
+
     @Test
     fun testChannelAndConfigComplete() {
         // Channel: index=2, role=1 (primary), name="Main", psk=0x01
@@ -976,6 +1006,104 @@ class SessionPipelineTest {
         val cfgComplete = WireWriter().apply { u32(7, 777) }.toByteArray() // field 7 varint
         session.handleFromRadioBytes(cfgComplete)
         assertTrue(session.configReady)
+    }
+
+    // ---- NODEINFO_APP mesh-пакет: рантайм-данные нод (находка S3) ----
+    // Вне дампа конфигурации FromRadio.node_info не отправляется (PhoneAPI),
+    // а прошивка доставляет NODEINFO_APP broadcast-пакеты как FromRadio.packet
+    // с decoded User-payload (периодическая рассылка/ответ на запрос/push
+    // профиля) — байты → JNI → C → JSON → сессия.
+
+    @Test
+    fun testNodeInfoMeshPacketUpdatesKnownNode() {
+        // Подключение + my_info + дамп ноды 999 («old-name») + config_complete
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(42u))
+        feedNodeInfo(num = 999u, latI = 0, lonI = 0, alt = null, hopsAway = null,
+            battery = null, hwModel = null, role = null, longName = "old-name")
+        session.handleFromRadioBytes(WireWriter().apply { u32(7, 777) }.toByteArray())
+        assertEquals("old-name", session.nodesSnapshot().first { it.num == 999u }.longName)
+
+        // NODEINFO_APP-пакет от 999 с новым именем — база обновляется без дампа
+        session.handleFromRadioBytes(nodeInfoMeshPacket(from = 999u, id = 101u,
+            user = userInfo(longName = "new-name", shortName = "NN")))
+        val node = session.nodesSnapshot().first { it.num == 999u }
+        assertEquals("new-name", node.longName)
+        assertEquals("NN", node.shortName)
+        // lastHeard свежий (нода «услышана» — индикатор «в эфире»)
+        assertNotNull(node.lastHeard)
+        assertTrue(System.currentTimeMillis() - node.lastHeard!!.time < 10_000)
+    }
+
+    @Test
+    fun testNodeInfoMeshPacketNewNodeAlert() {
+        var alerts = 0
+        var lastBody: String? = null
+        session.onAlert = { _, body, _ -> alerts++; lastBody = body }
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(42u))
+        session.handleFromRadioBytes(WireWriter().apply { u32(7, 777) }.toByteArray())
+        assertTrue(session.configReady)
+
+        // Незнакомая нода прислала NODEINFO_APP-пакет — «Новая нода в сети»
+        session.handleFromRadioBytes(nodeInfoMeshPacket(from = 555u, id = 102u,
+            user = userInfo(id = "!0000022b", longName = "fresh-node", shortName = "FN",
+                hwModel = 5, role = 2)))
+        assertEquals(1, alerts)
+        assertEquals("Новая нода в сети", lastBody)
+        val node = session.nodesSnapshot().first { it.num == 555u }
+        assertEquals("fresh-node", node.longName)
+        assertEquals("FN", node.shortName)
+        assertEquals("heltecV20", node.hwModelText)
+        assertEquals("Router", node.roleText)
+        assertNotNull(node.lastHeard)
+
+        // Повторный пакет той же ноды — без дубля алерта; имя не меняется
+        session.handleFromRadioBytes(nodeInfoMeshPacket(from = 555u, id = 103u,
+            user = userInfo(id = "!0000022b", longName = "fresh-node", shortName = "FN")))
+        assertEquals(1, alerts)
+        assertEquals("fresh-node", session.nodesSnapshot().first { it.num == 555u }.longName)
+    }
+
+    @Test
+    fun testLastHeardUpdatedByTextPacket() {
+        // S3(a): текстовые сообщения обновляют lastHeard (раньше фиксировался
+        // лишь на дампе). Дамп без last_heard → lastHeard = null → текст → свежий
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(42u))
+        val ni = WireWriter().apply {
+            u32(1, 999L)                                // NodeInfo.num
+            bytes(2, userInfo(longName = "txt-node"))   // NodeInfo.user
+        }.toByteArray()
+        session.handleFromRadioBytes(WireWriter().apply { bytes(4, ni) }.toByteArray())
+        session.handleFromRadioBytes(WireWriter().apply { u32(7, 777) }.toByteArray())
+        val before = session.nodesSnapshot().first { it.num == 999u }.lastHeard
+        assertNull(before) // в дампе нет last_heard — lastHeard не задан
+
+        // Текст от ноды 999 → lastHeard обновлён
+        session.handleFromRadioBytes(textPacket(from = 999u, to = 42u, id = 55u,
+            channel = 0u, text = "hello"))
+        val after = session.nodesSnapshot().first { it.num == 999u }.lastHeard
+        assertNotNull(after)
+        assertTrue(System.currentTimeMillis() - after!!.time < 10_000)
+    }
+
+    @Test
+    fun testNodeInfoMeshPacketBrokenUserIgnored() {
+        // Битый User-payload (обрезанное LEN-поле): C-декодер пакет валиден,
+        // но флаг User не выставлен — сессия данные не применяет (порт macOS)
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(42u))
+        feedNodeInfo(num = 999u, latI = 0, lonI = 0, alt = null, hopsAway = null,
+            battery = null, hwModel = null, role = null, longName = "known")
+        session.handleFromRadioBytes(WireWriter().apply { u32(7, 777) }.toByteArray())
+
+        session.handleFromRadioBytes(nodeInfoMeshPacket(from = 999u, id = 104u,
+            user = byteArrayOf(0x0A, 0xFF.toByte())))
+        val node = session.nodesSnapshot().first { it.num == 999u }
+        assertEquals("known", node.longName) // имя не изменилось
+        assertEquals("known", node.longName) // имя не изменилось
+        assertEquals(1, session.nodesSnapshot().size) // новая нода не создана
     }
 
     @Test

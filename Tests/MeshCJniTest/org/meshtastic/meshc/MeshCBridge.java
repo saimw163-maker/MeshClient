@@ -276,6 +276,43 @@ public class MeshCBridge {
                         && jsonMc.contains("\"mc_tel_device_update_interval\":3600"),
                 "module_config response JSON: mc_module + mc_tel_device_update_interval");
 
+        // 18. NODEINFO_APP-пакет (S3): User{id="!a1b2c3d4", long_name="hbb",
+        //     hw_model=5} в payload → JSON с ключами nodeinfo_*
+        //     FromRadio{packet{from=555, to=broadcast,
+        //     decoded{portnum=4, payload=User}, id=22}}
+        byte[] userMsg = {
+                0x0A, 0x09, '!', 'a', '1', 'b', '2', 'c', '3', 'd', '4', // id (field 1)
+                0x12, 0x03, 'h', 'b', 'b',                                // long_name (field 2)
+                0x28, 0x05                                                 // hw_model=5 (field 5)
+        };
+        byte[] dataMsg2 = new byte[4 + userMsg.length];
+        dataMsg2[0] = 0x08; dataMsg2[1] = 0x04;              // Data.portnum = NODEINFO_APP
+        dataMsg2[2] = 0x12; dataMsg2[3] = (byte) userMsg.length;
+        System.arraycopy(userMsg, 0, dataMsg2, 4, userMsg.length);
+        byte[] pktMsg2 = new byte[17 + dataMsg2.length];     // from(5)+to(5)+decoded(2+..)+id(5)
+        pktMsg2[0] = 0x0D;                                   // MeshPacket.from (fixed32)
+        pktMsg2[1] = 0x2B; pktMsg2[2] = 0x02; pktMsg2[3] = 0; pktMsg2[4] = 0; // from=555
+        pktMsg2[5] = 0x15;                                   // MeshPacket.to (fixed32)
+        pktMsg2[6] = (byte) 0xFF; pktMsg2[7] = (byte) 0xFF;
+        pktMsg2[8] = (byte) 0xFF; pktMsg2[9] = (byte) 0xFF;  // to=broadcast
+        pktMsg2[10] = 0x22; pktMsg2[11] = (byte) dataMsg2.length;
+        System.arraycopy(dataMsg2, 0, pktMsg2, 12, dataMsg2.length);
+        pktMsg2[12 + dataMsg2.length] = 0x35;                // MeshPacket.id (fixed32)
+        pktMsg2[13 + dataMsg2.length] = 22;
+        pktMsg2[14 + dataMsg2.length] = 0; pktMsg2[15 + dataMsg2.length] = 0;
+        byte[] frResp2 = new byte[2 + pktMsg2.length];
+        frResp2[0] = 0x12; frResp2[1] = (byte) pktMsg2.length; // FromRadio.packet
+        System.arraycopy(pktMsg2, 0, frResp2, 2, pktMsg2.length);
+        String jsonNi = nativeDecodeFromRadio(frResp2);
+        check(jsonNi != null && jsonNi.contains("\"pkt_portnum\":4")
+                        && jsonNi.contains("\"nodeinfo_present\":true")
+                        && jsonNi.contains("\"nodeinfo_user_id\":\"!a1b2c3d4\"")
+                        && jsonNi.contains("\"nodeinfo_long_name\":\"hbb\"")
+                        && jsonNi.contains("\"nodeinfo_hw_model\":5")
+                        && jsonNi.contains("\"nodeinfo_short_name\":\"\"")
+                        && !jsonNi.contains("\"nodeinfo_role\""),
+                "nodeinfo packet JSON: ключи nodeinfo_* (S3)");
+
         System.out.println();
         System.out.println("Проверок выполнено: " + checks);
         if (failures == 0) {

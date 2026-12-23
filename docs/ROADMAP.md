@@ -139,7 +139,7 @@ lockdown, PKC); история — открытый JSON без пагинаци
 | # | Пункт | Объём |
 |---|---|---|
 | 0 | **Фаза 0** — живой чек-лист на устройстве (`docs/analysis/05-live-checklist-0.10.0.md`); ответ Q1 (packed `ignore_incoming`) открывает 1.3 | — |
-| 1.1 | **S3 — NODEINFO_APP в рантайме**: MeshC декодирует NodeInfo из payload mesh-пакета; алерты «новая/не слышна нода» работают вне дампов | M |
+| 1.1 | **S3 — NODEINFO_APP в рантайме**: MeshC декодирует NodeInfo из payload mesh-пакета; алерты «новая/не слышна нода» работают вне дампов ✅ выполнено 2026-12-23 (User из NODEINFO_APP-payload в MeshC + логика сессий macOS/Android 1:1 + lastHeard от всех входящих пакетов; тесты: C 800k+, MeshCTests 1 200 630, host-JNI 35, Android pipeline) | M |
 | 1.2 | **S9 — клиентский учёт rate-limit прошивки** per portnum (text 2 с / position 10 с / traceroute 30 с) | S–M |
 | 1.3 | **P-S2 — packed `ignore_incoming`** (после ответа Q1) | S |
 | 1.5 | **Пакет незначительных фиксов** (hop_limit из настройки рации, пикеры региона/preset, .bak для chats.json, сброс бейджа, маскирование PSK…) | S–M |

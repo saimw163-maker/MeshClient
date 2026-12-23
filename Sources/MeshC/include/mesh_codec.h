@@ -477,6 +477,17 @@ typedef struct {
     uint32_t pkt_emoji_flag;     /* Data.emoji (0 = обычный текст, !=0 — реакция) */
     int32_t routing_error;      /* -1 если не routing-пакет */
     bool is_admin_response;     /* portnum == ADMIN_APP */
+    /* NODEINFO_APP (portnum 4): payload — User владельца ноды-отправителя
+       (прошивка NodeInfoModule рассылает его периодически —
+       node_info_broadcast_secs, в ответ на запрос и при push изменения
+       профиля; вне дампа конфигурации FromRadio.node_info не отправляется —
+       PhoneAPI, поэтому этот пакет единственный источник рантайм-данных
+       нод, находка S3). User декодируется в те же поля события, что и
+       дамп node_info (user_id/long_name/short_name/hw_model/role);
+       has_nodeinfo_user — User декодирован (пустой payload валиден:
+       пустой User). При ошибке разбора флаг не выставляется, пакет не
+       отбрасывается — остальные поля события валидны. */
+    bool has_nodeinfo_user;
     /* AdminMessage{get_canned_message_module_messages_response = 11}:
        строка быстрых сообщений через '|' (ADMIN_APP-ответ на get-запрос).
        has_* — поле действительно передано (пустая строка валидна: список

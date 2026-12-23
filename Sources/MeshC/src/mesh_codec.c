@@ -1317,6 +1317,44 @@ static void parse_admin_message(const uint8_t *payload, size_t len,
     }
 }
 
+/* User (mesh.proto): id=1, long_name=2, short_name=3, hw_model=5, role=7.
+   Используется для дампа node_info (NodeInfo.user) и для payload
+   NODEINFO_APP mesh-пакета (владелец ноды-отправителя; находка S3 —
+   единственный источник рантайм-данных нод вне дампов конфигурации).
+   Незнакомые поля (macaddr=4, is_licensed=6, public_key=8,
+   is_unmessagable=9) пропускаются. */
+static bool parse_user(const uint8_t *msg, size_t len,
+                       MeshcFromRadioEvent *evt) {
+    MeshcReader r;
+    meshc_reader_init(&r, msg, len);
+    while (meshc_reader_has_more(&r)) {
+        uint32_t field, wire;
+        if (!meshc_reader_read_tag(&r, &field, &wire)) return false;
+        if (wire == MESHC_WIRE_LEN) {
+            size_t n = 0;
+            const uint8_t *p = meshc_reader_read_bytes(&r, &n);
+            if (p == NULL) return false;
+            switch (field) {
+            case 1: copy_str(evt->user_id, sizeof(evt->user_id), p, n); break;
+            case 2: copy_str(evt->long_name, sizeof(evt->long_name), p, n); break;
+            case 3: copy_str(evt->short_name, sizeof(evt->short_name), p, n); break;
+            default: break;
+            }
+        } else if (wire == MESHC_WIRE_VARINT && (field == 5 || field == 7)) {
+            int64_t v = (int64_t)meshc_reader_read_varint(&r);
+            if (field == 5) {
+                evt->hw_model = (int32_t)v;
+            } else {
+                evt->role = (int32_t)v;
+            }
+        } else {
+            if (!meshc_reader_skip_field(&r, wire)) return false;
+        }
+        if (r.error) return false;
+    }
+    return true;
+}
+
 /* MeshPacket.decoded (Data) */
 static bool parse_data_msg(const uint8_t *msg, size_t len,
                            MeshcFromRadioEvent *evt) {
@@ -1390,6 +1428,16 @@ static bool parse_data_msg(const uint8_t *msg, size_t len,
            валиден и значит «прямое соединение» (семантика
            meshtastic-python), поэтому не отбрасываем его */
         evt->has_route_discovery = true;
+    }
+    if (evt->pkt_portnum == MESHC_PORT_NODEINFO) {
+        /* NODEINFO_APP: payload = User владельца ноды-отправителя (периодическая
+           рассылка node_info_broadcast_secs, ответ на запрос или push изменения
+           профиля — firmware NodeInfoModule). Ошибка разбора не фатальна:
+           флаг не выставляется, сессия данные проигнорирует (пакет не
+           отбрасываем — остальные поля события валидны) */
+        if (parse_user(evt->pkt_payload, evt->pkt_payload_len, evt)) {
+            evt->has_nodeinfo_user = true;
+        }
     }
     return true;
 }
@@ -1481,39 +1529,6 @@ static bool parse_my_info(const uint8_t *msg, size_t len,
         case 15: evt->nodedb_count = (uint32_t)v; break;
         case 14: evt->firmware_edition = (int32_t)(int64_t)v; break;
         default: break;
-        }
-        if (r.error) return false;
-    }
-    return true;
-}
-
-/* User { id=1, long_name=2, short_name=3 } */
-static bool parse_user(const uint8_t *msg, size_t len,
-                       MeshcFromRadioEvent *evt) {
-    MeshcReader r;
-    meshc_reader_init(&r, msg, len);
-    while (meshc_reader_has_more(&r)) {
-        uint32_t field, wire;
-        if (!meshc_reader_read_tag(&r, &field, &wire)) return false;
-        if (wire == MESHC_WIRE_LEN) {
-            size_t n = 0;
-            const uint8_t *p = meshc_reader_read_bytes(&r, &n);
-            if (p == NULL) return false;
-            switch (field) {
-            case 1: copy_str(evt->user_id, sizeof(evt->user_id), p, n); break;
-            case 2: copy_str(evt->long_name, sizeof(evt->long_name), p, n); break;
-            case 3: copy_str(evt->short_name, sizeof(evt->short_name), p, n); break;
-            default: break;
-            }
-        } else if (wire == MESHC_WIRE_VARINT && (field == 5 || field == 7)) {
-            int64_t v = (int64_t)meshc_reader_read_varint(&r);
-            if (field == 5) {
-                evt->hw_model = (int32_t)v;
-            } else {
-                evt->role = (int32_t)v;
-            }
-        } else {
-            if (!meshc_reader_skip_field(&r, wire)) return false;
         }
         if (r.error) return false;
     }
@@ -2259,6 +2274,17 @@ size_t meshc_event_to_json(const MeshcFromRadioEvent *evt, char *out, size_t cap
         if (evt->has_pkt_rx_snr) json_append(&j, ",\"pkt_rx_snr\":%.2f", evt->pkt_rx_snr);
         if (evt->has_pkt_rx_rssi) json_append(&j, ",\"pkt_rx_rssi\":%d", evt->pkt_rx_rssi);
         if (evt->is_admin_response) json_append(&j, ",\"is_admin_response\":true");
+        /* NODEINFO_APP: User ноды-отправителя (S3). Ключи nodeinfo_* —
+           только при успешном разборе User; hw_model/role — если переданы
+           (сентинел -1 = proto3 default omission) */
+        if (evt->has_nodeinfo_user) {
+            json_append(&j, ",\"nodeinfo_present\":true");
+            json_key_str(&j, "nodeinfo_user_id", evt->user_id);
+            json_key_str(&j, "nodeinfo_long_name", evt->long_name);
+            json_key_str(&j, "nodeinfo_short_name", evt->short_name);
+            if (evt->hw_model >= 0) json_append(&j, ",\"nodeinfo_hw_model\":%d", evt->hw_model);
+            if (evt->role >= 0) json_append(&j, ",\"nodeinfo_role\":%d", evt->role);
+        }
         /* AdminMessage{get_canned_message_module_messages_response=11}:
            строка быстрых сообщений через '|' (JSON экранирует " \ и управляющие) */
         if (evt->has_canned_messages) json_key_str(&j, "canned_messages", evt->canned_messages);

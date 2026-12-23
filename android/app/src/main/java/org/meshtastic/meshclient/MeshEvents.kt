@@ -128,6 +128,17 @@ sealed class MeshEvent {
         /** AdminMessage{get_config_response=6}: секция PositionConfig;
             null — не передана */
         val positionConfig: PositionConfigData?,
+        /** NODEINFO_APP (pkt_portnum == 4): payload = User владельца ноды-
+            отправителя (периодическая рассылка/ответ на запрос/push профиля —
+            единственный источник рантайм-данных нод вне дампов, находка S3).
+            nodeinfoPresent — User декодирован (пустой payload валиден:
+            пустой User); null-поля — не переданы (proto3 default omission) */
+        val nodeinfoPresent: Boolean,
+        val nodeinfoUserID: String?,
+        val nodeinfoLongName: String?,
+        val nodeinfoShortName: String?,
+        val nodeinfoHwModel: Int?,
+        val nodeinfoRole: Int?,
     ) : MeshEvent() {
         override fun equals(other: Any?) =
             this === other || (other is MeshPacketEvent && id == other.id &&
@@ -333,6 +344,13 @@ object MeshEventParser {
                     wantResponse = o.optBoolean("pkt_want_response", false),
                     moduleConfig = parseModuleConfig(o),
                     positionConfig = parsePositionConfig(o),
+                    // NODEINFO_APP: User ноды-отправителя (S3)
+                    nodeinfoPresent = o.optBoolean("nodeinfo_present", false),
+                    nodeinfoUserID = if (o.has("nodeinfo_user_id")) o.getString("nodeinfo_user_id") else null,
+                    nodeinfoLongName = if (o.has("nodeinfo_long_name")) o.getString("nodeinfo_long_name") else null,
+                    nodeinfoShortName = if (o.has("nodeinfo_short_name")) o.getString("nodeinfo_short_name") else null,
+                    nodeinfoHwModel = if (o.has("nodeinfo_hw_model")) o.getInt("nodeinfo_hw_model") else null,
+                    nodeinfoRole = if (o.has("nodeinfo_role")) o.getInt("nodeinfo_role") else null,
                 )
 
                 else -> MeshEvent.Unknown

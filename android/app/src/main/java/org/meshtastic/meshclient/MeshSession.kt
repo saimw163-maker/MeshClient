@@ -753,6 +753,18 @@ class MeshSession(
     }
 
     private fun handlePacketEvent(pkt: MeshEvent.MeshPacketEvent) {
+        // S3: любой входящий пакет обновляет lastHeard известной ноды —
+        // индикаторы «в эфире»/«слышу за час» и алерт «не слышна N часов»
+        // перестают врать для нод, которые только пишут текст (раньше
+        // lastHeard фиксировался лишь на дампе конфигурации). Ноды вне базы
+        // не создаём: источник сущности нод — node_info (дамп/NODEINFO_APP).
+        if (pkt.from != myNodeNum) {
+            synchronized(this) {
+                nodes[pkt.from]?.let { node ->
+                    nodes[pkt.from] = node.copy(lastHeard = Date())
+                }
+            }
+        }
         when (pkt.portnum) {
             MeshEventParser.PORT_TEXT_MESSAGE -> {
                 if (pkt.from == myNodeNum) return
@@ -1056,11 +1068,71 @@ class MeshSession(
                 }
             }
 
-            MeshEventParser.PORT_NODEINFO -> {} // nodeinfo-пакеты — база грузится через node_info-события
+            MeshEventParser.PORT_NODEINFO -> applyNodeInfoPacket(pkt)
             else -> {
                 if (pkt.portnum != 0u) {
                     Diagnostics.log("MeshSession: необработанный portnum ${pkt.portnum} (${pkt.payload.size} bytes) [MeshC]")
                 }
+            }
+        }
+    }
+
+    /** Входящий NODEINFO_APP mesh-пакет (portnum 4): payload = User владельца
+     * ноды-отправителя. Прошивка (NodeInfoModule) рассылает его периодически
+     * (node_info_broadcast_secs), в ответ на запрос и при push изменения
+     * профиля; вне дампа конфигурации FromRadio.node_info не отправляется
+     * (PhoneAPI), поэтому этот пакет — единственный источник рантайм-данных
+     * нод (находка S3). Обновление имени/ID/железа/роли ноды pkt.from +
+     * lastHeard; новая нода — создание записи и та же логика knownNodes, что
+     * и в пути дампа (алерт «Новая нода в сети»). Порт macOS
+     * applyNodeInfoPacket. Доверие pkt.from — то же, что у TEXT_MESSAGE:
+     * поле заполняет прошивка по ключу отправителя. */
+    private fun applyNodeInfoPacket(pkt: MeshEvent.MeshPacketEvent) {
+        if (!pkt.nodeinfoPresent) {
+            // Битый User-payload: прошивка такие в телефон не доставляет
+            // (phonePayloadIsDecodable), но защита на месте — не применяем
+            Diagnostics.log("nodeinfo-packet: User не декодирован от ${pkt.from} — пропускаю [MeshC]")
+            return
+        }
+        if (pkt.from == 0u) return // прошивка без номера узла — не привязать
+        val nodeNum = pkt.from
+        val existed = nodes.containsKey(nodeNum)
+        // Новый экземпляр (copy) — мутация того же не перерисует открытую
+        // карточку (Compose strong skipping; тот же паттерн, что в applyNodeInfo)
+        val node = (nodes[nodeNum] ?: MeshNode(
+            num = nodeNum,
+            userID = "!%08x".format(nodeNum.toLong()),
+        )).copy()
+        var changed = false
+        pkt.nodeinfoLongName?.let {
+            if (it.isNotEmpty() && node.longName != it) { node.longName = it; changed = true }
+        }
+        pkt.nodeinfoShortName?.let {
+            if (it.isNotEmpty() && node.shortName != it) { node.shortName = it; changed = true }
+        }
+        pkt.nodeinfoUserID?.let {
+            if (it.isNotEmpty() && node.userID != it) { node.userID = it; changed = true }
+        }
+        pkt.nodeinfoHwModel?.let { if (it >= 0) node.hwModelText = HardwareModelLabels.label(it) }
+        pkt.nodeinfoRole?.let { if (it >= 0) node.roleText = roleLabel(it) }
+        node.lastHeard = Date()
+        nodes[nodeNum] = node
+        if (!existed) {
+            Diagnostics.log("nodeinfo-packet: новая нода ${node.displayName} (!%08x) — ${node.userID} [MeshC]"
+                .format(nodeNum.toLong()))
+        } else if (changed) {
+            Diagnostics.log("nodeinfo-packet: ${node.displayName} (!%08x) — ${node.longName}/${node.shortName} [MeshC]"
+                .format(nodeNum.toLong()))
+        }
+        // «Появилась»: первая встреча ноды за все сессии — та же логика, что
+        // в пути дампа node_info (knownNodes персистится; уведомление — после
+        // config_ready, если включено; во время дампа — молча)
+        if (knownNodes.add(nodeNum)) {
+            if (configReady && alertsEnabled && notifyAboutNewNodes && nodeNum != myNodeNum) {
+                fireAlert(node, "Новая нода в сети")
+                persist()
+            } else {
+                knownNodesDirty = true
             }
         }
     }
