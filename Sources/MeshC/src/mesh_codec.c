@@ -1741,6 +1741,30 @@ static bool parse_config(const uint8_t *msg, size_t len,
                     } else {
                         evt->lora_override_frequency = fixed32_to_float(bits);
                     }
+                } else if (lw == MESHC_WIRE_LEN && lf == 103) {
+                    /* ignore_incoming — PACKED-форма (находка P-S2): прошивка
+                       (nanopb) упаковывает repeated-скаляры по дефолту
+                       (pb_encode.c «always pack arrays»;
+                       PB_ENCODE_ARRAYS_UNPACKED не определён), поэтому field
+                       103 приходит одним LEN-блоком с varint'ами внутри.
+                       UNPACKED-форма (field 103 VARINT — каждый элемент
+                       отдельно) обрабатывается выше: декодер принимает обе
+                       формы, как nanopb. Иначе packed-список терялся →
+                       copy-modify-send стирал ignore_incoming на рации. */
+                    size_t pn = 0;
+                    const uint8_t *pp = meshc_reader_read_bytes(&l, &pn);
+                    if (pp == NULL) return false;
+                    size_t poff = 0;
+                    while (poff < pn) {
+                        uint64_t pv = 0;
+                        size_t used = meshc_varint_decode(pp + poff, pn - poff, &pv);
+                        if (used == 0) return false; /* битый varint — строгий стиль кодека */
+                        if (evt->lora_ignore_incoming_count < 4) {
+                            evt->lora_ignore_incoming[evt->lora_ignore_incoming_count] = (uint32_t)pv;
+                            evt->lora_ignore_incoming_count += 1;
+                        }
+                        poff += used;
+                    }
                 } else if (!meshc_reader_skip_field(&l, lw)) {
                     return false;
                 }

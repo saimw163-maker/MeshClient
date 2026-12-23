@@ -64,6 +64,27 @@
   35 PKI_UNKNOWN_PUBKEY, 36 ADMIN_BAD_SESSION_KEY) и коду 38
   RATE_LIMIT_EXCEEDED («частая отправка — рация ограничивает») на обеих
   платформах. Тесты: MeshCTests (+1) и Android SendRateLimitTest (+1).
+- **LoRa `ignore_incoming` — packed-декод (находка P-S2) — ядро MeshC
+  (macOS + Android)**: прошивка (nanopb) кодирует repeated-скаляры как
+  PACKED по дефолту (`pb_encode.c` «We always pack arrays»;
+  `PB_ENCODE_ARRAYS_UNPACKED` в прошивке не определён) — `ignore_incoming`
+  (LoRaConfig field 103) приходит телефону одним LEN-блоком с varint'ами
+  внутри, а MeshC декодировал только unpacked-форму (VARINT на элемент) и
+  packed-список молча терял (`lora_ignore_incoming_count=0`). следствие:
+  если у рации список был непустой — приложение теряло его при декоде →
+  черновик пуст → сохранение настроек LoRa (copy-modify-send, полная замена
+  секции) отправляло раздел без `ignore_incoming` → **рация стирала список**
+  (тихая потеря конфигурации). Фикс: MeshC декодирует обе формы (packed:
+  wire type LEN → распаковка varint'ов внутри, строгий стиль при битом
+  варинте, cap≤4 как и для unpacked), как nanopb. Энкодер по-прежнему
+  шлёт unpacked — для рации это корректно (декодер nanopb принимает обе
+  формы). JSON-мост уже эмитит `lora_ignore_incoming` — Android получает
+  фикс автоматически (мост/сессии не менялись). Основание — Q1 (п.2 чек-листа
+  Фазы 0): прошивка = packed (кодовый уровень, исходники nanopb). Тесты:
+  C (+5 сценариев: packed/mixed/empty/битый/cap — 800 409 проверок),
+  MeshCTests (кросс-валидация SwiftProtobuf PACKED → MeshC — 1 200 654),
+  JNI host (packed → JSON-массив — 36), Android pipeline (байты → JNI → C →
+  JSON → сессия → loraInfo.ignoreIncoming — 104/104).
 
 ## [0.10.0] — 2026-12-22
 

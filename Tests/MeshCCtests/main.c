@@ -1957,6 +1957,85 @@ static void test_module_config(void) {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* LoRa ignore_incoming: packed-декод (находка P-S2)                   */
+/* ------------------------------------------------------------------ */
+/* Прошивка (nanopb) упаковывает repeated-скаляры по дефолту — field 103
+   приходит одним LEN-блоком с varint'ами внутри; MeshC раньше декодировал
+   только unpacked и терял packed-список (→ copy-modify-send стирал
+   ignore_incoming на рации). Хелпер: тело LoRaConfig → FromRadio{config:
+   Config{lora: ...}} → декод. */
+static bool decode_lora_body(const uint8_t *loraBody, size_t len,
+                             MeshcFromRadioEvent *evt) {
+    uint8_t cfg[96];
+    MeshcWriter cw;
+    meshc_writer_init(&cw, cfg, sizeof(cfg));
+    meshc_writer_put_message(&cw, 6, loraBody, len); /* Config.lora = 6 */
+    uint8_t fr[192];
+    MeshcWriter fw;
+    meshc_writer_init(&fw, fr, sizeof(fr));
+    meshc_writer_put_message(&fw, 5, cfg, cw.len); /* FromRadio.config = 5 */
+    return meshc_dec_from_radio(fr, fw.len, evt);
+}
+
+static void test_lora_ignore_incoming_packed(void) {
+    MeshcFromRadioEvent evt;
+    uint8_t packed[24], lora[48];
+    MeshcWriter pw, lw;
+
+    /* 1. packed [111, 222, 333] — один LEN-блок с varint'ами */
+    meshc_writer_init(&pw, packed, sizeof(packed));
+    meshc_writer_put_varint(&pw, 111);
+    meshc_writer_put_varint(&pw, 222);
+    meshc_writer_put_varint(&pw, 333);
+    meshc_writer_init(&lw, lora, sizeof(lora));
+    meshc_writer_put_message(&lw, 103, packed, pw.len);
+    CHECK(decode_lora_body(lora, lw.len, &evt), "ignore_incoming packed: декодирован");
+    CHECK(evt.lora_ignore_incoming_count == 3, "ignore_incoming packed: count=3");
+    CHECK(evt.lora_ignore_incoming[0] == 111, "ignore_incoming packed: [0]=111");
+    CHECK(evt.lora_ignore_incoming[1] == 222, "ignore_incoming packed: [1]=222");
+    CHECK(evt.lora_ignore_incoming[2] == 333, "ignore_incoming packed: [2]=333");
+
+    /* 2. смешанная форма: packed [444, 555] + unpacked 666 — декодер
+       принимает обе формы (как nanopb) */
+    meshc_writer_init(&pw, packed, sizeof(packed));
+    meshc_writer_put_varint(&pw, 444);
+    meshc_writer_put_varint(&pw, 555);
+    meshc_writer_init(&lw, lora, sizeof(lora));
+    meshc_writer_put_message(&lw, 103, packed, pw.len);
+    meshc_writer_put_tag(&lw, 103, MESHC_WIRE_VARINT);
+    meshc_writer_put_varint(&lw, 666);
+    CHECK(decode_lora_body(lora, lw.len, &evt), "ignore_incoming mixed: декодирован");
+    CHECK(evt.lora_ignore_incoming_count == 3, "ignore_incoming mixed: count=3");
+    CHECK(evt.lora_ignore_incoming[0] == 444, "ignore_incoming mixed: [0]=444");
+    CHECK(evt.lora_ignore_incoming[1] == 555, "ignore_incoming mixed: [1]=555");
+    CHECK(evt.lora_ignore_incoming[2] == 666, "ignore_incoming mixed: [2]=666");
+
+    /* 3. пустой packed (LEN=0) — валидный пустой список, без падений */
+    meshc_writer_init(&lw, lora, sizeof(lora));
+    meshc_writer_put_tag(&lw, 103, MESHC_WIRE_LEN);
+    meshc_writer_put_varint(&lw, 0);
+    CHECK(decode_lora_body(lora, lw.len, &evt), "ignore_incoming empty packed: декодирован");
+    CHECK(evt.lora_ignore_incoming_count == 0, "ignore_incoming empty packed: count=0");
+
+    /* 4. битый packed: обрыв варинта (бит продолжения, блок кончился) —
+       строгий стиль кодека: отказ декода всего события */
+    uint8_t badPacked[1] = {0x80};
+    meshc_writer_init(&lw, lora, sizeof(lora));
+    meshc_writer_put_message(&lw, 103, badPacked, 1);
+    CHECK(!decode_lora_body(lora, lw.len, &evt), "ignore_incoming битый packed: отказ (строго)");
+
+    /* 5. cap: packed с 6 значениями — сохраняются первые 4 (массив [4]) */
+    meshc_writer_init(&pw, packed, sizeof(packed));
+    for (uint32_t v = 1; v <= 6; v++) meshc_writer_put_varint(&pw, v * 100);
+    meshc_writer_init(&lw, lora, sizeof(lora));
+    meshc_writer_put_message(&lw, 103, packed, pw.len);
+    CHECK(decode_lora_body(lora, lw.len, &evt), "ignore_incoming cap: декодирован");
+    CHECK(evt.lora_ignore_incoming_count == 4, "ignore_incoming cap: count=4");
+    CHECK(evt.lora_ignore_incoming[0] == 100, "ignore_incoming cap: [0]=100");
+    CHECK(evt.lora_ignore_incoming[3] == 400, "ignore_incoming cap: [3]=400");
+}
+
 int main(void) {
     printf("MeshCCtests: pure-C прогон ядра MeshC (host/Android)\n");
     test_varint_golden();
@@ -1973,6 +2052,7 @@ int main(void) {
     test_cap_zero_accessors();
     test_canned_messages();
     test_module_config();
+    test_lora_ignore_incoming_packed();
     test_telemetry_decode();
     test_traceroute_decode();
     test_position_message();

@@ -313,6 +313,22 @@ public class MeshCBridge {
                         && !jsonNi.contains("\"nodeinfo_role\""),
                 "nodeinfo packet JSON: ключи nodeinfo_* (S3)");
 
+        // 19. LoRa ignore_incoming — PACKED-форма (находка P-S2): field 103,
+        //     wire LEN, varint'ы [10,20,30] внутри LEN-блока → JSON-массив
+        //     lora_ignore_incoming (декодер MeshC принимает packed — фикс P-S2).
+        //     FromRadio{config=5: Config{lora=6: LoRaConfig{103 packed}}}
+        //     tag(103,LEN)=(103<<3)|2=826 → varint [0xBA,0x06]; блок len=3.
+        byte[] loraPacked = {
+                (byte) 0x2A, 0x08,                          // FromRadio.config (field 5, LEN) len=8
+                0x32, 0x06,                                 // Config.lora (field 6, LEN) len=6
+                (byte) 0xBA, 0x06,                          // LoRaConfig.ignore_incoming (field 103, LEN)
+                0x03,                                       // packed-блок len=3
+                0x0A, 0x14, 0x1E                            // varint 10, 20, 30
+        };
+        String jsonLora = nativeDecodeFromRadio(loraPacked);
+        check(jsonLora != null && jsonLora.contains("\"lora_ignore_incoming\":[10,20,30]"),
+                "lora ignore_incoming packed JSON: массив [10,20,30] (P-S2)");
+
         System.out.println();
         System.out.println("Проверок выполнено: " + checks);
         if (failures == 0) {

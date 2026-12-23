@@ -1318,6 +1318,27 @@ class SessionPipelineTest {
     }
 
     @Test
+    fun testLoraIgnoreIncomingPacked() {
+        // LoRaConfig{ignore_incoming=103 PACKED [10,20,30]} — форма, в которой
+        // прошивка (nanopb «always pack arrays») шлёт repeated-скаляры (P-S2).
+        // Полная цепь: байты → JNI → C-декодер (packed-декод) → JSON →
+        // MeshEventParser → сессия → loraInfo.ignoreIncoming.
+        val packedBlock = byteArrayOf(0x0A, 0x14, 0x1E) // варинты 10, 20, 30
+        val lora = WireWriter().apply {
+            u32(7, 9)                       // region = 9 (RU)
+            bytes(103, packedBlock)         // ignore_incoming packed (field 103, LEN)
+        }.toByteArray()
+        val config = WireWriter().apply { bytes(6, lora) }.toByteArray() // Config.lora = 6
+        val fromRadio = WireWriter().apply { bytes(5, config) }.toByteArray() // FromRadio.config = 5
+        session.handleFromRadioBytes(fromRadio)
+
+        val loraInfo = session.loraInfo
+        assertNotNull(loraInfo)
+        assertEquals(listOf(10u, 20u, 30u), loraInfo!!.ignoreIncoming)
+        assertEquals(9, loraInfo.regionRaw)
+    }
+
+    @Test
     fun testIncomingDmAndBroadcast() {
         session.handleFromRadioBytes(myInfoPacket(7u))
 

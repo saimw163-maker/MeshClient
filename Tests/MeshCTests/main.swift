@@ -602,6 +602,50 @@ func testDecodeConfigSections() throws {
     expectEqual(evt.bluetooth_fixed_pin, UInt32(123456), "bluetooth fixed_pin")
 }
 
+// ---- LoRa ignore_incoming: PACKED-декод (находка P-S2) ----
+// SwiftProtobuf сериализует repeated uint32 как PACKED (proto3-дефолт) —
+// ровно та форма, в которой ignore_incoming приходит от прошивки (nanopb
+// «always pack arrays»). До фикса MeshC декодировал только unpacked и
+// терял packed-список → copy-modify-send стирал ignore_incoming на рации.
+// Направление SwiftProtobuf(packed) → MeshC — ключевое для P-S2.
+
+func testDecodeLoRaIgnoreIncomingPacked() throws {
+    var lora = Config.LoRaConfig()
+    lora.region = Config.LoRaConfig.RegionCode(rawValue: 9)!
+    lora.hopLimit = 7
+    lora.ignoreIncoming = [111, 222, 333]
+    var cfg = Config()
+    cfg.payloadVariant = .lora(lora)
+    var fr = FromRadio()
+    fr.payloadVariant = .config(cfg)
+    let bytes = [UInt8](try fr.serializedData())
+
+    // Валидность теста: SwiftProtobuf действительно сериализовал PACKED —
+    // tag(103, LEN=2) = (103<<3)|2 = 826 → varint [0xBA, 0x06]
+    let hasPackedTag = (0..<bytes.count).contains { i in
+        bytes[i] == 0xBA && i + 1 < bytes.count && bytes[i + 1] == 0x06
+    }
+    check(hasPackedTag, "SwiftProtobuf сериализовал packed (tag 103 LEN)")
+
+    var evt = MeshcFromRadioEvent()
+    let ok = bytes.withUnsafeBufferPointer {
+        meshc_dec_from_radio($0.baseAddress!, bytes.count, &evt)
+    }
+    check(ok, "decode lora ignore_incoming packed")
+
+    var e = evt // изменяемая копия для C-аксессора
+    var buf = [UInt32](repeating: 0, count: 4)
+    let n = buf.withUnsafeMutableBufferPointer {
+        meshc_evt_lora_ignore_incoming(&e, $0.baseAddress!, 4)
+    }
+    expectEqual(Int(n), 3, "ignore_incoming packed: count")
+    expectEqual(Array(buf.prefix(Int(n))), [UInt32(111), UInt32(222), UInt32(333)],
+                "ignore_incoming packed: значения")
+    // Соседние поля секции декодируются рядом с packed-полем
+    expectEqual(evt.lora_region, Int32(9), "lora region alongside packed")
+    expectEqual(evt.lora_hop_limit, UInt32(7), "lora hop alongside packed")
+}
+
 func testDecodePositionApp() throws {
     var pos = Position()
     pos.latitudeI = 532443100
@@ -2532,6 +2576,7 @@ runTest("decode: unknown fields skipped") { try testDecodeUnknownFieldsAreSkippe
 runTest("decode: extended node_info (pos/metrics/hops/role/hw)") { try testDecodeExtendedNodeInfo() }
 runTest("decode: extended my_info (device_id/edition)") { try testDecodeMyInfoExtended() }
 runTest("decode: config sections (lora/position/bluetooth)") { try testDecodeConfigSections() }
+runTest("decode: LoRa ignore_incoming PACKED ↔ SwiftProtobuf (P-S2)") { try testDecodeLoRaIgnoreIncomingPacked() }
 runTest("decode: POSITION_APP payload") { try testDecodePositionApp() }
 runTest("decode: NODEINFO_APP mesh-пакет ↔ SwiftProtobuf (S3)") { try testDecodeNodeInfoPacketCrossValidation() }
 runTest("SendRateGate: учёт rate-limit прошивки (S9)") { testSendRateGate() }
