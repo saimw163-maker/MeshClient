@@ -140,7 +140,7 @@ lockdown, PKC); история — открытый JSON без пагинаци
 |---|---|---|
 | 0 | **Фаза 0** — живой чек-лист на устройстве (`docs/analysis/05-live-checklist-0.10.0.md`); ответ Q1 (packed `ignore_incoming`) открывает 1.3 | — |
 | 1.1 | **S3 — NODEINFO_APP в рантайме**: MeshC декодирует NodeInfo из payload mesh-пакета; алерты «новая/не слышна нода» работают вне дампов ✅ выполнено 2026-12-23 (User из NODEINFO_APP-payload в MeshC + логика сессий macOS/Android 1:1 + lastHeard от всех входящих пакетов; тесты: C 800k+, MeshCTests 1 200 630, host-JNI 35, Android pipeline) | M |
-| 1.2 | **S9 — клиентский учёт rate-limit прошивки** per portnum (text 2 с / position 10 с / traceroute 30 с) | S–M |
+| 1.2 | **S9 — клиентский учёт rate-limit прошивки** per portnum (text 2 с / position 10 с / traceroute 30 с) ✅ выполнено 2026-12-23 (очередь текст/реакций/позиции + отказ traceroute/rx-level со статусом + коды ошибок 32–38; тесты: SendRateGate, MeshCTests +2, Android pipeline +7 с ManualScheduler/rateClock) | S–M |
 | 1.3 | **P-S2 — packed `ignore_incoming`** (после ответа Q1) | S |
 | 1.5 | **Пакет незначительных фиксов** (hop_limit из настройки рации, пикеры региона/preset, .bak для chats.json, сброс бейджа, маскирование PSK…) | S–M |
 | 1.6 | **Пробелы тестов**: fuzz повреждённого входа + санитайзеры, LoRa round-trip, JSON-мост JNI, session-тесты macOS, таймауты | M |

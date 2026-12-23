@@ -27,6 +27,11 @@ class SessionPipelineTest {
     private lateinit var session: MeshSession
     private val noOpScheduler = DelayScheduler { _, _ -> {} }
 
+    /** Часы rate-limitera (S9) для класс-сессии: фиксированы по умолчанию;
+        тесты с несколькими отправками одного portnum продвигают их вручную
+        (окно прошивки: TEXT 2 с / POSITION 10 с / TRACEROUTE 30 с) */
+    private var rateClockMs = 0L
+
     @Before
     fun setUp() {
         // dylib должен быть собран gradle-задачей; если пути нет — пропускаем
@@ -43,6 +48,7 @@ class SessionPipelineTest {
             transport = MeshSession.Transport { sent.add(it) },
             store = null,
             scheduler = noOpScheduler,
+            rateClock = { rateClockMs },
         )
     }
 
@@ -636,6 +642,7 @@ class SessionPipelineTest {
         // NAK от самой ноды (например, NO_RESPONSE — «нет сервиса отвечать»):
         // ноду услышали — уровень записывается, ошибка не ставится
         sent.clear()
+        rateClockMs += 10_000 // S9: окно позиции (10 с) прошло — ping принимается
         session.sendRxLevelRequest(1234u)
         assertEquals(1, sent.size)
         val req2 = wrapToRadioAsFromRadio(sent[0]).let {
@@ -656,6 +663,7 @@ class SessionPipelineTest {
         // ноды обновлена; дедуп-трекер не тронут — штатная рассылка той же
         // позиции позже всё равно попадёт в чат
         sent.clear()
+        rateClockMs += 10_000 // S9: окно позиции (10 с) прошло — ping принимается
         session.sendRxLevelRequest(1234u)
         assertEquals(1, sent.size)
         val req3 = wrapToRadioAsFromRadio(sent[0]).let {
@@ -1102,8 +1110,192 @@ class SessionPipelineTest {
             user = byteArrayOf(0x0A, 0xFF.toByte())))
         val node = session.nodesSnapshot().first { it.num == 999u }
         assertEquals("known", node.longName) // имя не изменилось
-        assertEquals("known", node.longName) // имя не изменилось
         assertEquals(1, session.nodesSnapshot().size) // новая нода не создана
+    }
+
+    // ---- Rate-limit исходящих (находка S9) ----
+    // Прошивка троттлит per portnum (TEXT 2 с / POSITION 10 с / TRACEROUTE 30 с;
+    // PhoneAPI.cpp; превышение — NAK RATE_LIMIT_EXCEEDED=38). С ManualScheduler
+    // и инъектированными rateClock — детерминированно (без ожидания реального
+    // времени). Чистая логика гейта — SendRateLimitTest.
+
+    private class FakeClock(var ms: Long = 0L)
+
+    /** Ручной планировщик: задачи фаерятся явно из теста. Watermark (mark +
+        fireNewerThan) — чтобы фаерить только drain-задачи тестового шага,
+        не задевая задачи, запланированные setup'ом (config retry и т.п.) */
+    private class ManualScheduler : DelayScheduler {
+        private class Task(val index: Int, val block: () -> Unit) { var cancelled = false }
+        private val pending = mutableListOf<Task>()
+        private var nextIndex = 0
+        /** Водяной знак запланированных задач */
+        fun mark(): Int = nextIndex
+        override fun schedule(delayMs: Long, block: () -> Unit): () -> Unit {
+            val t = Task(nextIndex++, block)
+            pending.add(t)
+            return { t.cancelled = true; pending.remove(t) }
+        }
+        /** Фаерит незаcancelled-задачи, запланированные не раньше watermark
+            (в порядке планов); перепланированные внутри фаера задачи ждут
+            следующего вызова */
+        fun fireNewerThan(markIndex: Int) {
+            val toRun = pending.filter { !it.cancelled && it.index >= markIndex }.toList()
+            pending.removeAll(toRun)
+            toRun.forEach { it.block() }
+        }
+    }
+
+    private class RateLimitFixture {
+        val clock = FakeClock()
+        val sent = mutableListOf<ByteArray>()
+        val scheduler = ManualScheduler()
+        /** Watermark планировщика после setup (drain-задачи — новее) */
+        var mark: Int = 0
+        lateinit var session: MeshSession
+    }
+
+    /** Сессия с ручным планировщиком и фейковыми часами; подключение + my_info;
+        sent очищается (want_config_id из requestConfig не считаем) */
+    private fun setupRateLimitTest(): RateLimitFixture {
+        val f = RateLimitFixture()
+        f.session = MeshSession(
+            transport = MeshSession.Transport { f.sent.add(it) },
+            store = null,
+            scheduler = f.scheduler,
+            rateClock = { f.clock.ms },
+        )
+        f.session.handleConnectionChanged(true)
+        f.session.handleFromRadioBytes(myInfoPacket(42u))
+        f.sent.clear()
+        f.mark = f.scheduler.mark()
+        return f
+    }
+
+    @Test
+    fun testRateLimitQueuesSecondText() {
+        val f = setupRateLimitTest()
+        // Первое сообщение — сразу (окно открыто)
+        f.session.sendText(999u, "first")
+        assertEquals(1, f.sent.size)
+        // Второе внутри 2-секундного окна — в очередь, не отправляется
+        f.session.sendText(999u, "second")
+        assertEquals(1, f.sent.size)
+        assertEquals(1, f.session.rateLimitedQueueDepth(MeshEventParser.PORT_TEXT_MESSAGE))
+        // Окно не прошло — фаер drain ничего не отправляет (перепланируется)
+        f.scheduler.fireNewerThan(f.mark)
+        assertEquals(1, f.sent.size)
+        // Сдвигаемся за окно и фаерим — отправлено
+        f.clock.ms += 2_000
+        f.scheduler.fireNewerThan(f.mark)
+        assertEquals(2, f.sent.size)
+        assertEquals(0, f.session.rateLimitedQueueDepth(MeshEventParser.PORT_TEXT_MESSAGE))
+    }
+
+    @Test
+    fun testRateLimitQueueOrderAndSpacing() {
+        val f = setupRateLimitTest()
+        f.session.sendText(999u, "m1") // сразу (t=0)
+        f.session.sendText(999u, "m2") // очередь
+        f.session.sendText(999u, "m3") // очередь (FIFO)
+        assertEquals(1, f.sent.size)
+        assertEquals(2, f.session.rateLimitedQueueDepth(MeshEventParser.PORT_TEXT_MESSAGE))
+        f.clock.ms += 2_000
+        f.scheduler.fireNewerThan(f.mark)          // m2 отправлен; drain перепланируется на m3
+        assertEquals(2, f.sent.size)
+        assertEquals(1, f.session.rateLimitedQueueDepth(MeshEventParser.PORT_TEXT_MESSAGE))
+        f.clock.ms += 2_000
+        f.scheduler.fireNewerThan(f.mark)          // m3 отправлен
+        assertEquals(3, f.sent.size)
+        assertEquals(0, f.session.rateLimitedQueueDepth(MeshEventParser.PORT_TEXT_MESSAGE))
+    }
+
+    @Test
+    fun testRateLimitDefersSecondPosition() {
+        val f = setupRateLimitTest()
+        // Позиция своей ноды (иначе отправлять нечего)
+        f.session.handleFromRadioBytes(nodeInfoPacket(num = 42u, latI = 532443100, lonI = 501858300))
+        assertTrue(f.session.sendPosition(999u))
+        assertEquals(1, f.sent.size)
+        // Вторая 📍 внутри 10-секундного окна позиции — принята, но в очереди
+        assertTrue(f.session.sendPosition(999u))
+        assertEquals(1, f.sent.size)
+        assertEquals(1, f.session.rateLimitedQueueDepth(MeshEventParser.PORT_POSITION_APP))
+        f.clock.ms += 10_000
+        f.scheduler.fireNewerThan(f.mark)
+        assertEquals(2, f.sent.size)
+        assertEquals(0, f.session.rateLimitedQueueDepth(MeshEventParser.PORT_POSITION_APP))
+    }
+
+    @Test
+    fun testRateLimitRejectsTracerouteInWindow() {
+        val f = setupRateLimitTest()
+        f.session.sendTraceroute(999u)
+        assertEquals(1, f.sent.size)
+        // Второй внутри 30-секундного окна — отклонён (не в очереди)
+        f.session.sendTraceroute(999u)
+        assertEquals(1, f.sent.size)
+        assertEquals(0, f.session.rateLimitedQueueDepth(MeshEventParser.PORT_TRACEROUTE))
+        assertTrue(f.session.statusText.contains("Трассировка"))
+        // После окна — снова принимается
+        f.clock.ms += 30_000
+        f.session.sendTraceroute(999u)
+        assertEquals(2, f.sent.size)
+    }
+
+    @Test
+    fun testRateLimitRejectsRxLevelInPositionWindow() {
+        val f = setupRateLimitTest()
+        f.session.handleFromRadioBytes(nodeInfoPacket(num = 42u, latI = 532443100, lonI = 501858300))
+        // Позиция отправлена — 10-секундное окно позиции занято
+        assertTrue(f.session.sendPosition(999u))
+        assertEquals(1, f.sent.size)
+        // rx-level ping внутри окна позиции — отклонён (не отправляется)
+        f.session.sendRxLevelRequest(999u)
+        assertEquals(1, f.sent.size)
+        assertTrue(f.session.statusText.contains("Уровень приёма"))
+        // После окна позиции — ping уходит
+        f.clock.ms += 10_000
+        f.session.sendRxLevelRequest(999u)
+        assertEquals(2, f.sent.size)
+    }
+
+    @Test
+    fun testRateLimitQueueClearedOnDisconnect() {
+        val f = setupRateLimitTest()
+        f.session.sendText(999u, "first")
+        f.session.sendText(999u, "second") // очередь
+        assertEquals(1, f.session.rateLimitedQueueDepth(MeshEventParser.PORT_TEXT_MESSAGE))
+        // Обрыв: drain-задачи отменены, очередь очищена
+        f.session.handleConnectionChanged(false)
+        assertEquals(0, f.session.rateLimitedQueueDepth(MeshEventParser.PORT_TEXT_MESSAGE))
+        f.scheduler.fireNewerThan(f.mark) // все задачи отменены обрывом — фаерить нечего
+        assertEquals(1, f.sent.size)
+        // Переподключение: rate-limiter переживает reconnect (состояние
+        // лимитера прошивки тоже не сбрасывается) — окно от первого сообщения
+        // ещё открыто, новое сообщение встаёт в очередь
+        f.session.handleConnectionChanged(true)
+        f.session.handleFromRadioBytes(myInfoPacket(42u))
+        f.sent.clear()
+        val mark2 = f.scheduler.mark() // config retry переподключения — не фаерим
+        f.session.sendText(999u, "after reconnect")
+        assertEquals(0, f.sent.size)
+        assertEquals(1, f.session.rateLimitedQueueDepth(MeshEventParser.PORT_TEXT_MESSAGE))
+        f.clock.ms += 2_000
+        f.scheduler.fireNewerThan(mark2)
+        assertEquals(1, f.sent.size)
+    }
+
+    @Test
+    fun testRateLimitReactionSharesTextWindow() {
+        val f = setupRateLimitTest()
+        f.session.sendText(999u, "msg") // сразу (t=0)
+        // Реакция внутри окна текста — тот же portnum TEXT_MESSAGE → очередь
+        f.session.sendReaction(999u, "👍", 777u)
+        assertEquals(1, f.sent.size)
+        assertEquals(1, f.session.rateLimitedQueueDepth(MeshEventParser.PORT_TEXT_MESSAGE))
+        f.clock.ms += 2_000
+        f.scheduler.fireNewerThan(f.mark)
+        assertEquals(2, f.sent.size)
     }
 
     @Test

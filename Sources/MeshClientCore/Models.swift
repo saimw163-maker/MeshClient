@@ -635,7 +635,7 @@ public struct RadioPositionConfig: Hashable {
 }
 
 /// Ошибка маршрутизации из Routing.Error
-func routingErrorText(_ raw: Int) -> String {
+public func routingErrorText(_ raw: Int) -> String {
     switch raw {
     case 1: return "нет маршрута"
     case 2: return "получен NAK"
@@ -646,6 +646,47 @@ func routingErrorText(_ raw: Int) -> String {
     case 7: return "пакет слишком большой"
     case 8: return "нет ответа"
     case 9: return "лимит duty cycle"
+    case 32: return "запрос отклонён прошивкой"
+    case 33: return "нет авторизации"
+    case 34: return "ошибка PKC-ключа"
+    case 35: return "неизвестный публичный ключ"
+    case 36: return "неверный admin-ключ сессии"
+    case 38: return "частая отправка — рация ограничивает"
     default: return "ошибка \(raw)"
+    }
+}
+
+/// Клиентский учёт rate-limit прошивки для исходящих ToRadio-пакетов с
+/// телефона (находка S9). Прошивка троттлит per portnum (PhoneAPI.cpp
+/// handleToRadio: TEXT_MESSAGE 2 с, POSITION/WAYPOINT/ALERT/TELEMETRY 10 с,
+/// TRACEROUTE 30 с; при превышении — NAK Routing.Error.RATE_LIMIT_EXCEEDED=38).
+/// Сессия фиксирует факт отправки per portnum (record) и спрашивает остаток
+/// окна (remaining). Окна — compile-time константы прошивки (запросить их у
+/// рации нельзя; сверено по исходникам 2.7.x/2.8.3 — Issue #6700: могут
+/// измениться в будущих сборках). Чистая структура — юнит-тестируема без
+/// сессии (Android-порт: SendRateGate.kt).
+public struct SendRateGate {
+    /// portnum → окно троттлинга, секунды (firmware PhoneAPI.cpp). Клиент
+    /// отправляет только эти три portnum; прошивка также троттлит
+    /// WAYPOINT/ALERT/TELEMETRY (10 с) — клиент их не отправляет.
+    public static let windows: [UInt32: TimeInterval] = [
+        1: 2,   // TEXT_MESSAGE_APP (текст + tapback-реакции)
+        3: 10,  // POSITION_APP (📍, ping уровня приёма)
+        70: 30, // TRACEROUTE_APP
+    ]
+
+    private var lastSent: [UInt32: Date] = [:]
+
+    public init() {}
+
+    /// Зафиксировать отправку пакета данного portnum (в момент записи в рацию).
+    public mutating func record(_ portnum: UInt32, at date: Date = Date()) {
+        lastSent[portnum] = date
+    }
+
+    /// Остаток окна троттлинга, секунды; 0 — можно отправлять сейчас.
+    public func remaining(_ portnum: UInt32, now: Date = Date()) -> TimeInterval {
+        guard let window = Self.windows[portnum], let last = lastSent[portnum] else { return 0 }
+        return max(0, window - now.timeIntervalSince(last))
     }
 }

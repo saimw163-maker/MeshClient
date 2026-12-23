@@ -695,6 +695,44 @@ func testDecodeNodeInfoPacketCrossValidation() throws {
     check(!evt.has_nodeinfo_user, "nodeinfo-packet: битый User — без флага")
 }
 
+// ---- SendRateGate: клиентский учёт rate-limit прошивки (находка S9) ----
+
+func testSendRateGate() {
+    let t0 = Date(timeIntervalSince1970: 1000)
+    var gate = SendRateGate()
+    // Свежее состояние: все окна открыты
+    expectEqual(gate.remaining(1, now: t0), TimeInterval(0), "gate: свежий текст")
+    expectEqual(gate.remaining(3, now: t0), TimeInterval(0), "gate: свежая позиция")
+    expectEqual(gate.remaining(70, now: t0), TimeInterval(0), "gate: свежий traceroute")
+    // Незнакомый portnum (admin/nodeinfo/...) — не троттлится
+    expectEqual(gate.remaining(6, now: t0), TimeInterval(0), "gate: неизвестный portnum")
+    // Текст: окно 2 с
+    gate.record(1, at: t0)
+    expectEqual(gate.remaining(1, now: t0), TimeInterval(2), "gate: текст — окно открыто")
+    expectEqual(gate.remaining(1, now: t0.addingTimeInterval(1.5)), TimeInterval(0.5), "gate: текст — остаток")
+    expectEqual(gate.remaining(1, now: t0.addingTimeInterval(2)), TimeInterval(0), "gate: текст — окно прошло")
+    // Позиция: окно 10 с, независимо per portnum
+    gate.record(3, at: t0)
+    expectEqual(gate.remaining(3, now: t0.addingTimeInterval(3)), TimeInterval(7), "gate: позиция — независимое окно")
+    expectEqual(gate.remaining(1, now: t0.addingTimeInterval(3)), TimeInterval(0), "gate: текст прошёл, позиция троттлит")
+    // Traceroute: 30 с; отрицательных остатков нет
+    gate.record(70, at: t0)
+    expectEqual(gate.remaining(70, now: t0.addingTimeInterval(100)), TimeInterval(0), "gate: traceroute — clamp в 0")
+}
+
+// ---- routingErrorText: паритет с Routing.Error (mesh.proto) + код 38 (S9) ----
+
+func testRoutingErrorText() {
+    expectEqual(routingErrorText(1), "нет маршрута", "err 1 NO_ROUTE")
+    expectEqual(routingErrorText(5), "исчерпан лимит ретрансляций", "err 5 MAX_RETRANSMIT")
+    expectEqual(routingErrorText(7), "пакет слишком большой", "err 7 TOO_LARGE")
+    expectEqual(routingErrorText(8), "нет ответа", "err 8 NO_RESPONSE")
+    expectEqual(routingErrorText(9), "лимит duty cycle", "err 9 DUTY_CYCLE_LIMIT")
+    expectEqual(routingErrorText(38), "частая отправка — рация ограничивает", "err 38 RATE_LIMIT_EXCEEDED")
+    expectEqual(routingErrorText(32), "запрос отклонён прошивкой", "err 32 BAD_REQUEST")
+    check(routingErrorText(99).contains("99"), "err неизвестный: код в тексте")
+}
+
 // ---- TELEMETRY_APP: кросс-валидация MeshC ↔ SwiftProtobuf ----
 
 func testTelemetryCrossValidation() throws {
@@ -2496,6 +2534,8 @@ runTest("decode: extended my_info (device_id/edition)") { try testDecodeMyInfoEx
 runTest("decode: config sections (lora/position/bluetooth)") { try testDecodeConfigSections() }
 runTest("decode: POSITION_APP payload") { try testDecodePositionApp() }
 runTest("decode: NODEINFO_APP mesh-пакет ↔ SwiftProtobuf (S3)") { try testDecodeNodeInfoPacketCrossValidation() }
+runTest("SendRateGate: учёт rate-limit прошивки (S9)") { testSendRateGate() }
+runTest("routingErrorText: паритет с Routing.Error + код 38 (S9)") { testRoutingErrorText() }
 runTest("decode: TELEMETRY_APP ↔ SwiftProtobuf (device/env/power)") { try testTelemetryCrossValidation() }
 runTest("decode: TRACEROUTE_APP ↔ SwiftProtobuf (запрос/маршрут)") { try testTracerouteCrossValidation() }
 runTest("encode/decode: POSITION_APP геопозиция ↔ SwiftProtobuf") { try testPositionMessageCrossValidation() }

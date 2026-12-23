@@ -38,6 +38,8 @@ class MeshSession(
     private val transport: Transport,
     private val store: ChatStore? = null,
     private val scheduler: DelayScheduler = mainLooperScheduler(),
+    /** Часы rate-limitera (S9): инъектируемы для детерминированных JVM-тестов */
+    private val rateClock: () -> Long = { System.currentTimeMillis() },
 ) {
 
     /** BLE-транспорт (в продакшене — MeshtasticBle; в тестах — fake) */
@@ -246,6 +248,23 @@ class MeshSession(
 
     // Корреляция доставки
     private val pendingAcks = mutableMapOf<UInt, UInt>()          // packetID → nodeNum
+
+    // Rate-limit исходящих (S9): прошивка троттлит per portnum (TEXT 2 с /
+    // POSITION 10 с / TRACEROUTE 30 с; превышение — NAK RATE_LIMIT_EXCEEDED=38).
+    // Текст/реакции/позиция: очередь (не теряются, статус честный);
+    // traceroute/rx-level: отказ со статусом (интерактивная семантика).
+    // rateGate переживает переподключения: состояние лимитера прошивки
+    // (PhoneAPI) тоже не сбрасывается reconnect'ом.
+    private val rateGate = SendRateGate(clock = rateClock)
+    /** Очередь отложенных отправок per portnum (drain ждёт окна прошивки) */
+    private val deferredSends = mutableMapOf<UInt, MutableList<ByteArray>>()
+    /** Canceller drain-задачи per portnum (одна на portnum; гаснет при пустой очереди) */
+    private val rateLimitDrains = mutableMapOf<UInt, (() -> Unit)?>()
+
+    /** Глубина очереди отложенных отправок portnum (S9) — виден JVM-тестам */
+    internal fun rateLimitedQueueDepth(portnum: UInt): Int = synchronized(this) {
+        deferredSends[portnum]?.size ?: 0
+    }
     /** Дедупликация входящих POSITION_APP: нода → (lat_i, lon_i, время).
         Авто-рассылки позиции прошивки и дублирующая доставка (MQTT+LoRa)
         не должны заспамить чат: та же нода с теми же координатами в течение
@@ -424,6 +443,12 @@ class MeshSession(
                 pendingModuleGet = null
                 pendingModuleSet = null
                 moduleConfigBusy = false
+                // Очередь отложенных отправок (S9): drain-задачи отменяются,
+                // очередь чистится (сообщения в статусе «отправляется» — как
+                // и при обрыве в пути к рации; статус обновит следующий дамп/ACK)
+                rateLimitDrains.values.forEach { it?.invoke() }
+                rateLimitDrains.clear()
+                deferredSends.clear()
                 refreshingNodes = false
                 configReady = false
                 statusText = "Отключено"
@@ -1219,6 +1244,17 @@ class MeshSession(
                 lastError = "Traceroute: нет подключения к рации"
                 return
             }
+            // S9: прошивка лимитирует traceroute раз в 30 с — второй запрос
+            // внутри окна получил бы NAK RATE_LIMIT_EXCEEDED=38. Не ставим
+            // в очередь (интерактивный запрос со своим pending-состоянием и
+            // таймаутами) — показываем, когда рация примет следующий.
+            val remaining = rateGate.remaining(MeshEventParser.PORT_TRACEROUTE)
+            if (remaining > 0) {
+                val secs = (remaining + 999) / 1000
+                statusText = "Трассировка: рация примет новый запрос через ~$secs с (лимит 30 с)"
+                Diagnostics.log("rate-limit: traceroute отклонён — окно через $secs с [MeshC]")
+                return
+            }
             tracerouteAttempts[nodeNum] = 1
         }
         dispatchTraceroute(nodeNum, 1)
@@ -1242,6 +1278,7 @@ class MeshSession(
             lastError = "MeshC: ошибка кодирования traceroute-запроса"
             return
         }
+        rateGate.record(MeshEventParser.PORT_TRACEROUTE)
         transport.send(encoded)
         pendingTraceroutes[packetID] = nodeNum
         // Новый экземпляр (copy) — см. комментарий в обработчике NAK:
@@ -1357,6 +1394,17 @@ class MeshSession(
             lastError = "Уровень приёма: нет подключения к рации"
             return
         }
+        // S9: rx-level ping — POSITION_APP-пакет; прошивка лимитирует позицию
+        // раз в 10 с — ping внутри окна получил бы NAK-38 и таймаут измерения
+        // (ложный «офлайн»). Не ставим в очередь (измерение актуально в момент
+        // запроса) — показываем, когда рация примет следующий.
+        val remaining = rateGate.remaining(MeshEventParser.PORT_POSITION_APP)
+        if (remaining > 0) {
+            val secs = (remaining + 999) / 1000
+            statusText = "Уровень приёма: рация примет новый запрос через ~$secs с (лимит позиции 10 с)"
+            Diagnostics.log("rate-limit: rx-level отклонён — окно позиции через $secs с [MeshC]")
+            return
+        }
         rxLevelAttempts[nodeNum] = 1
         rxLevelPropagationSeen.remove(nodeNum)
         dispatchRxLevelRequest(nodeNum, 1)
@@ -1384,6 +1432,7 @@ class MeshSession(
             lastError = "MeshC: ошибка кодирования запроса уровня приёма"
             return
         }
+        rateGate.record(MeshEventParser.PORT_POSITION_APP)
         transport.send(encoded)
         pendingRxLevels[packetID] = nodeNum
         // Новый экземпляр (copy) — см. комментарий в обработчике traceroute NAK:
@@ -1503,6 +1552,73 @@ class MeshSession(
     // MARK: Отправка сообщений
 
     /** Личное сообщение; replyToID — id пакета сообщения-ответа (Data.reply_id) */
+    // MARK: Rate-limit исходящих (S9)
+
+    /** Отправить ToRadio-байты с учётом rate-limit прошивки. Окно открыто —
+        запись в рацию сразу + фиксация времени; иначе — очередь (drain ждёт
+        окна и отправляет по порядку, каждый следующий — после открытия окна
+        предыдущего). Возвращает true, если отправлено сразу.
+        Порт sendWithRateLimit (Swift). */
+    private fun sendWithRateLimit(data: ByteArray, portnum: UInt, queueNote: String): Boolean {
+        synchronized(this) {
+            val remaining = rateGate.remaining(portnum)
+            if (remaining <= 0) {
+                rateGate.record(portnum)
+                transport.send(data)
+                return true
+            }
+            deferredSends.getOrPut(portnum) { mutableListOf() }.add(data)
+            val secs = (remaining + 999) / 1000
+            statusText = "$queueNote (через ~$secs с)"
+            Diagnostics.log("rate-limit: portnum $portnum — отправка отложена на ${remaining} мс (очередь ${deferredSends[portnum]?.size}) [MeshC]")
+            startRateLimitDrain(portnum)
+            return false
+        }
+    }
+
+    /** Drain per portnum: одна запланированная задача; после каждой отправки
+        перепланируется, пока очередь непуста (окно открывается на каждый
+        пакет). Гаснет при пустой очереди или обрыве. */
+    private fun startRateLimitDrain(portnum: UInt) {
+        synchronized(this) {
+            if (rateLimitDrains.containsKey(portnum)) return
+            scheduleRateLimitDrain(portnum)
+        }
+    }
+
+    private fun scheduleRateLimitDrain(portnum: UInt) {
+        val remainingMs = rateGate.remaining(portnum)
+        rateLimitDrains[portnum] = scheduler.schedule(remainingMs) { rateLimitDrainStep(portnum) }
+    }
+
+    private fun rateLimitDrainStep(portnum: UInt) {
+        synchronized(this) {
+            rateLimitDrains.remove(portnum)
+            if (!connected) {
+                deferredSends.remove(portnum)
+                return
+            }
+            val queue = deferredSends[portnum] ?: return
+            if (queue.isEmpty()) {
+                deferredSends.remove(portnum)
+                return
+            }
+            if (rateGate.remaining(portnum) > 0) {
+                // Гонка: окно снова закрыто (между планом и фаером была другая
+                // отправка) — перепланируем на остаток
+                scheduleRateLimitDrain(portnum)
+                return
+            }
+            val data = queue.removeAt(0)
+            if (queue.isEmpty()) deferredSends.remove(portnum)
+            rateGate.record(portnum)
+            transport.send(data)
+            Diagnostics.log("rate-limit: portnum $portnum — отложенная отправка выполнена (осталось ${queue.size}) [MeshC]")
+            if (queue.isNotEmpty()) scheduleRateLimitDrain(portnum)
+            notifyChanged()
+        }
+    }
+
     fun sendText(nodeNum: UInt, text: String, replyToID: UInt? = null) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() || !connected) {
@@ -1526,7 +1642,8 @@ class MeshSession(
             lastError = "MeshC: ошибка кодирования сообщения"
             return
         }
-        transport.send(encoded)
+        // Реестр и сообщение — ДО очереди (S9): при обрыве pendingAcks
+        // пометит сообщение из очереди неудачей
         if (!isSelf) pendingAcks[packetID] = nodeNum
         appendMessage(
             ChatMessage(
@@ -1537,6 +1654,8 @@ class MeshSession(
             ),
             nodeNum,
         )
+        sendWithRateLimit(encoded, MeshEventParser.PORT_TEXT_MESSAGE,
+            "Сообщение в очереди — рация ограничивает частую отправку")
         notifyChanged()
     }
 
@@ -1560,7 +1679,6 @@ class MeshSession(
             lastError = "MeshC: ошибка кодирования сообщения"
             return
         }
-        transport.send(encoded)
         // Broadcast-сообщение не получает ACK — статус сразу «доставлено»
         // (как на macOS; иначе «⏳ отправляется» висел бы навсегда)
         appendChannelMessage(
@@ -1571,6 +1689,8 @@ class MeshSession(
             ),
             channelIndex,
         )
+        sendWithRateLimit(encoded, MeshEventParser.PORT_TEXT_MESSAGE,
+            "Сообщение канала в очереди — рация ограничивает частую отправку")
         notifyChanged()
     }
 
@@ -1616,7 +1736,8 @@ class MeshSession(
             lastError = "MeshC: ошибка кодирования геопозиции"
             return false
         }
-        transport.send(encoded)
+        // Реестр и сообщение — ДО очереди (S9): при обрыве pendingAcks
+        // пометит сообщение из очереди неудачей
         if (!isSelf) pendingAcks[packetID] = nodeNum
         appendMessage(
             ChatMessage(
@@ -1629,6 +1750,8 @@ class MeshSession(
             ),
             nodeNum,
         )
+        sendWithRateLimit(encoded, MeshEventParser.PORT_POSITION_APP,
+            "Позиция в очереди — рация ограничивает частую отправку")
         notifyChanged()
         return true
     }
@@ -1655,7 +1778,6 @@ class MeshSession(
             lastError = "MeshC: ошибка кодирования геопозиции"
             return false
         }
-        transport.send(encoded)
         // Broadcast без ACK — статус сразу «доставлено» (паритет с macOS)
         appendChannelMessage(
             ChatMessage(
@@ -1667,6 +1789,8 @@ class MeshSession(
             ),
             channelIndex,
         )
+        sendWithRateLimit(encoded, MeshEventParser.PORT_POSITION_APP,
+            "Позиция канала в очереди — рация ограничивает частую отправку")
         notifyChanged()
         return true
     }
@@ -1804,12 +1928,13 @@ class MeshSession(
             lastError = "MeshC: ошибка кодирования реакции"
             return
         }
-        transport.send(encoded)
         reactionPackets[packetID] = convKey to targetPacketID
         // Оптимистично добавляем свою реакцию
         addReaction(convKey, targetPacketID,
             Reaction(emoji = trimmed, fromNode = myNodeNum, packetID = packetID,
                 status = MessageStatus.Sending))
+        sendWithRateLimit(encoded, MeshEventParser.PORT_TEXT_MESSAGE,
+            "Реакция в очереди — рация ограничивает частую отправку")
         Diagnostics.log("reaction: send $trimmed → target $targetPacketID ($convKey)")
         notifyChanged()
     }
@@ -3027,15 +3152,26 @@ class MeshSession(
     }
 
     /** Тексты ошибок маршрутизации (порт routingErrorText) */
-    private fun routingErrorText(code: Int): String = when (code) {
-        0 -> "NONE"
-        1 -> "TOO_LARGE"
-        2 -> "NO_ROUTE"
-        3 -> "GOT_NAK_FROM_DROPPED"
-        4 -> "TIMEOUT"
-        5 -> "NO_INTERFACE"
-        6 -> "MAX_RETRANSMIT"
-        7 -> "NO_CHANNEL"
+    /** Тексты Routing.Error (mesh.proto) — паритет с routingErrorText
+        (Models.swift, macOS). internal — виден JVM-тестам. Прежняя таблица
+        была смещена на единицу (1→TOO_LARGE вместо NO_ROUTE и т.д.) —
+        исправлено по актуальному enum. */
+    internal fun routingErrorText(code: Int): String = when (code) {
+        1 -> "нет маршрута"
+        2 -> "получен NAK"
+        3 -> "таймаут"
+        4 -> "нет интерфейса"
+        5 -> "исчерпан лимит ретрансляций"
+        6 -> "канал отключён"
+        7 -> "пакет слишком большой"
+        8 -> "нет ответа"
+        9 -> "лимит duty cycle"
+        32 -> "запрос отклонён прошивкой"
+        33 -> "нет авторизации"
+        34 -> "ошибка PKC-ключа"
+        35 -> "неизвестный публичный ключ"
+        36 -> "неверный admin-ключ сессии"
+        38 -> "частая отправка — рация ограничивает"
         else -> "Ошибка $code"
     }
 

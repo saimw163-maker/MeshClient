@@ -211,6 +211,21 @@ public final class MeshSession: ObservableObject {
     private var moduleSetRefreshTask: Task<Void, Never>?
     /// packetID реакции → (ключ разговора, id целевого сообщения) — доставка
     private var reactionPackets: [UInt32: (convKey: String, targetID: UInt32)] = [:]
+    // MARK: Rate-limit исходящих (S9)
+    //
+    // Прошивка троттлит исходящие ToRadio-пакеты с телефона per portnum
+    // (TEXT 2 с / POSITION 10 с / TRACEROUTE 30 с; превышение — NAK
+    // RATE_LIMIT_EXCEEDED=38). Текст/реакции/позиция: очередь с отложенной
+    // отправкой (сообщение не теряется, статус честный); traceroute и
+    // rx-level ping: отказ со статусом (интерактивная семантика — измерение
+    // и маршрут актуальны в момент запроса). rateGate переживает
+    // переподключения: состояние лимитера прошивки (PhoneAPI) тоже не
+    // сбрасывается reconnect'ом.
+    private var rateGate = SendRateGate()
+    /// Очередь отложенных отправок per portnum (drain ждёт окна прошивки)
+    private var deferredSends: [UInt32: [(data: Data, onFailure: ((String) -> Void)?)]] = [:]
+    /// Drain-задача на portnum (одна на portnum; гаснет при пустой очереди)
+    private var rateLimitDrainTasks: [UInt32: Task<Void, Never>] = [:]
     /// packetID операции над нодой → (kind, узел): rollback/commit по ACK/NAK
     private var nodeOps: [UInt32: (kind: NodeOpKind, nodeNum: UInt32)] = [:]
     private var reconnectTask: Task<Void, Never>?
@@ -356,6 +371,73 @@ public final class MeshSession: ObservableObject {
 
     /// Отправить личное сообщение; `replyToID` — id пакета сообщения,
     /// на который это ответ (Data.reply_id)
+    // MARK: Rate-limit исходящих (S9)
+
+    /// Отправить ToRadio-байты с учётом rate-limit прошивки. Окно открыто —
+    /// запись в рацию сразу + фиксация времени; иначе — очередь (drain-задача
+    /// ждёт окна и отправляет по порядку, каждый следующий — после открытия
+    /// окна предыдущего). Возвращает true, если отправлено сразу.
+    private func sendWithRateLimit(_ data: Data, portnum: UInt32, queueNote: String,
+                                   onFailure: ((String) -> Void)? = nil) -> Bool {
+        let remaining = rateGate.remaining(portnum)
+        guard remaining > 0 else {
+            rateGate.record(portnum)
+            ble.send(data, onFailure: onFailure)
+            return true
+        }
+        deferredSends[portnum, default: []].append((data, onFailure))
+        let secs = Int(ceil(remaining))
+        statusText = "\(queueNote) (через ~\(secs) с)"
+        Diagnostics.log("rate-limit: portnum \(portnum) — отправка отложена на \(String(format: "%.1f", remaining)) с (в очереди \(deferredSends[portnum]?.count ?? 0)) [MeshC]")
+        startRateLimitDrain(portnum)
+        return false
+    }
+
+    /// Drain-задача очереди portnum: ждёт открытия окна, отправляет голову
+    /// очереди, повторяет для остальных (окно открывается на каждый пакет).
+    /// Одна задача на portnum; гаснет при пустой очереди или обрыве.
+    private func startRateLimitDrain(_ portnum: UInt32) {
+        guard rateLimitDrainTasks[portnum] == nil else { return }
+        rateLimitDrainTasks[portnum] = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let remaining = await MainActor.run { self.rateGate.remaining(portnum) }
+                if remaining > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                    continue
+                }
+                let sent = await MainActor.run { self.drainOneRateLimited(portnum) }
+                if sent { continue } // отправлен — ждём следующего окна и продолжаем
+                // Очередь пуста или обрыв — выходим. Перед выходом чистим ссылку
+                // и перепроверяем очередь атомарно (одним MainActor.run): если
+                // предмет появился между drainOne и выходом, sendWithRateLimit
+                // видел нашу ссылку и не запустил новую задачу — запустим сами
+                await MainActor.run {
+                    self.rateLimitDrainTasks[portnum] = nil
+                    if let queue = self.deferredSends[portnum], !queue.isEmpty {
+                        self.startRateLimitDrain(portnum)
+                    }
+                }
+                return
+            }
+        }
+    }
+
+    /// Отправить голову очереди portnum (один пакет за вызов). false — очередь
+    /// пуста или обрыв соединения (задача гаснет); true — отправлен (цикл
+    /// повторит и сам выждет следующее окно).
+    private func drainOneRateLimited(_ portnum: UInt32) -> Bool {
+        guard state == .connected else { return false }
+        guard var queue = deferredSends[portnum], !queue.isEmpty else { return false }
+        guard rateGate.remaining(portnum) <= 0 else { return true } // гонка: окно не открыто — повтор
+        let item = queue.removeFirst()
+        deferredSends[portnum] = queue
+        rateGate.record(portnum)
+        ble.send(item.data, onFailure: item.onFailure)
+        Diagnostics.log("rate-limit: portnum \(portnum) — отложенная отправка выполнена (осталось в очереди \(queue.count)) [MeshC]")
+        return true
+    }
+
     public func sendText(to nodeNum: UInt32, text: String, replyToID: UInt32? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, state == .connected else {
@@ -405,7 +487,9 @@ public final class MeshSession: ObservableObject {
                                   channelIndex: Int32(channel),
                                   replyID: replyToID),
                       to: nodeNum)
-        ble.send(Data(buf.prefix(n)), onFailure: isSelf ? nil : { [weak self] reason in
+        sendWithRateLimit(Data(buf.prefix(n)), portnum: UInt32(MESHC_PORT_TEXT_MESSAGE),
+                          queueNote: "Сообщение в очереди — рация ограничивает частую отправку",
+                          onFailure: isSelf ? nil : { [weak self] reason in
             Task { @MainActor in
                 self?.pendingAcks.removeValue(forKey: packetID)
                 self?.updateMessageStatus(packetID, to: nodeNum, status: .failed, note: reason)
@@ -480,7 +564,9 @@ public final class MeshSession: ObservableObject {
                                   longitude: pos.lon,
                                   altitude: alt),
                       to: nodeNum)
-        ble.send(data, onFailure: isSelf ? nil : { [weak self] reason in
+        sendWithRateLimit(data, portnum: UInt32(MESHC_PORT_POSITION_APP),
+                          queueNote: "Позиция в очереди — рация ограничивает частую отправку",
+                          onFailure: isSelf ? nil : { [weak self] reason in
             Task { @MainActor in
                 self?.pendingAcks.removeValue(forKey: packetID)
                 self?.updateMessageStatus(packetID, to: nodeNum, status: .failed, note: reason)
@@ -525,7 +611,9 @@ public final class MeshSession: ObservableObject {
                                          longitude: pos.lon,
                                          altitude: alt),
                              channel: channelIndex)
-        ble.send(data, onFailure: { [weak self] reason in
+        sendWithRateLimit(data, portnum: UInt32(MESHC_PORT_POSITION_APP),
+                          queueNote: "Позиция канала в очереди — рация ограничивает частую отправку",
+                          onFailure: { [weak self] reason in
             Task { @MainActor in
                 self?.markChannelSendFailed(packetID, channel: channelIndex, reason: reason)
             }
@@ -1739,7 +1827,9 @@ public final class MeshSession: ObservableObject {
                                          channelIndex: channelIndex,
                                          replyID: replyToID),
                              channel: channelIndex)
-        ble.send(Data(buf.prefix(n)), onFailure: { [weak self] reason in
+        sendWithRateLimit(Data(buf.prefix(n)), portnum: UInt32(MESHC_PORT_TEXT_MESSAGE),
+                          queueNote: "Сообщение канала в очереди — рация ограничивает частую отправку",
+                          onFailure: { [weak self] reason in
             Task { @MainActor in
                 self?.markChannelSendFailed(packetID, channel: channelIndex, reason: reason)
             }
@@ -2801,6 +2891,17 @@ public final class MeshSession: ObservableObject {
             lastError = "Traceroute: нет подключения к рации"
             return
         }
+        // S9: прошивка лимитирует traceroute раз в 30 с (PhoneAPI.cpp);
+        // второй запрос внутри окна получил бы NAK RATE_LIMIT_EXCEEDED=38.
+        // Не ставим в очередь (интерактивный запрос со своим pending-состоянием
+        // и таймаутами) — показываем, когда рация примет следующий.
+        let remaining = rateGate.remaining(UInt32(MESHC_PORT_TRACEROUTE))
+        guard remaining <= 0 else {
+            let secs = Int(ceil(remaining))
+            statusText = "Трассировка: рация примет новый запрос через ~\(secs) с (лимит 30 с)"
+            Diagnostics.log("rate-limit: traceroute отклонён — окно через \(secs) с [MeshC]")
+            return
+        }
         tracerouteAttempts[nodeNum] = 1
         dispatchTraceroute(nodeNum, attempt: 1)
     }
@@ -2824,6 +2925,7 @@ public final class MeshSession: ObservableObject {
             lastError = "MeshC: ошибка кодирования traceroute-запроса"
             return
         }
+        rateGate.record(UInt32(MESHC_PORT_TRACEROUTE))
         ble.send(Data(buf.prefix(n)))
         pendingTraceroutes[packetID] = nodeNum
         // Таймаут масштабируется размером сети (см. tracerouteTimeoutSeconds):
@@ -2996,6 +3098,17 @@ public final class MeshSession: ObservableObject {
             lastError = "Уровень приёма: нет подключения к рации"
             return
         }
+        // S9: rx-level ping — POSITION_APP-пакет; прошивка лимитирует позицию
+        // раз в 10 с — ping внутри окна получил бы NAK-38 и таймаут измерения
+        // (ложный «офлайн»). Не ставим в очередь (измерение актуально в момент
+        // запроса) — показываем, когда рация примет следующий.
+        let remaining = rateGate.remaining(UInt32(MESHC_PORT_POSITION_APP))
+        guard remaining <= 0 else {
+            let secs = Int(ceil(remaining))
+            statusText = "Уровень приёма: рация примет новый запрос через ~\(secs) с (лимит позиции 10 с)"
+            Diagnostics.log("rate-limit: rx-level отклонён — окно позиции через \(secs) с [MeshC]")
+            return
+        }
         rxLevelAttempts[nodeNum] = 1
         rxLevelPropagationSeen.remove(nodeNum)
         dispatchRxLevelRequest(nodeNum, attempt: 1)
@@ -3034,6 +3147,7 @@ public final class MeshSession: ObservableObject {
             lastError = "MeshC: ошибка кодирования запроса уровня приёма"
             return
         }
+        rateGate.record(UInt32(MESHC_PORT_POSITION_APP))
         ble.send(Data(buf.prefix(n)))
         pendingRxLevels[packetID] = nodeNum
         if var nodeObj = nodes[nodeNum] {
@@ -3224,6 +3338,13 @@ public final class MeshSession: ObservableObject {
     /// помечаем failed и чистим реестры корреляции (иначе утечки и
     /// зависшие статусы реакций/админ-запросов/операций над нодами)
     private func failPendingOnDisconnect() {
+        // Очередь отложенных отправок (S9): drain-задачи отменяются. Сообщения
+        // из очереди уже в pendingAcks/reactionPackets — общий цикл ниже
+        // пометит их failed; пакеты без ACK (себе/канал) — оптимистичный
+        // статус, чистим молча
+        rateLimitDrainTasks.values.forEach { $0.cancel() }
+        rateLimitDrainTasks.removeAll()
+        deferredSends.removeAll()
         // Быстрые сообщения: отложенные get/set уже не дождутся ответа —
         // снимаем pending-состояние и таймер (кэш списка остаётся: при
         // переподключении UI перезапросит по требованию)
@@ -3361,7 +3482,9 @@ public final class MeshSession: ObservableObject {
                     Reaction(emoji: trimmed, fromNode: myNodeNum,
                              packetID: packetID, date: Date(),
                              status: isBroadcast ? .delivered : .sending))
-        ble.send(Data(buf.prefix(n)), onFailure: isBroadcast ? nil : { [weak self] reason in
+        sendWithRateLimit(Data(buf.prefix(n)), portnum: UInt32(MESHC_PORT_TEXT_MESSAGE),
+                          queueNote: "Реакция в очереди — рация ограничивает частую отправку",
+                          onFailure: isBroadcast ? nil : { [weak self] reason in
             Task { @MainActor in
                 self?.reactionPackets.removeValue(forKey: packetID)
                 self?.updateReactionStatus(convKey: convKey, targetPacketID: targetPacketID,
