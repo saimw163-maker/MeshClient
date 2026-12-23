@@ -1113,6 +1113,56 @@ class SessionPipelineTest {
         assertEquals(1, session.nodesSnapshot().size) // новая нода не создана
     }
 
+    // ---- Таймаут ACK (долг S6) ----
+    // Подтверждение доставки может потеряться на сети (или прошивка молчит для
+    // oversized-пакетов — живой тест 2026-12-23): без таймаута сообщение висело
+    // «⏳» навсегда. Теперь через ACK_TIMEOUT_MS (60 с) — Failed («нет
+    // подтверждения»). ManualScheduler фаерит таймаут вручную.
+
+    @Test
+    fun testAckTimeoutMarksFailed() {
+        val sched = ManualScheduler()
+        val sent = mutableListOf<ByteArray>()
+        val session = MeshSession(
+            transport = MeshSession.Transport { sent.add(it) },
+            store = null,
+            scheduler = sched,
+            rateClock = { 0L },
+        )
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        val mark = sched.mark() // после подключения: фаерим только ACK-таймаут
+        session.sendText(1234u, "проверка таймаута ACK")
+        assertEquals(MessageStatus.Sending, session.conversation(1234u)[0].status)
+        // ACK не пришёл → таймаут помечает сообщение Failed («нет подтверждения»)
+        sched.fireNewerThan(mark)
+        assertEquals(MessageStatus.Failed, session.conversation(1234u)[0].status)
+    }
+
+    @Test
+    fun testAckCancelsTimeout() {
+        // ACK от ноды-получателя → Delivered, таймаут отменён (доставленное
+        // сообщение не должно стать Failed спустя 60 с).
+        val sched = ManualScheduler()
+        val sent = mutableListOf<ByteArray>()
+        val session = MeshSession(
+            transport = MeshSession.Transport { sent.add(it) },
+            store = null,
+            scheduler = sched,
+            rateClock = { 0L },
+        )
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        val mark = sched.mark()
+        session.sendText(1234u, "проверка отмены таймаута")
+        val pktID = session.conversation(1234u)[0].packetID
+        session.handleFromRadioBytes(routingPacket(requestID = pktID, errorReason = null, from = 1234u))
+        assertEquals(MessageStatus.Delivered, session.conversation(1234u)[0].status)
+        // Таймаут отменён — фаерим его: доставленное сообщение остаётся Delivered
+        sched.fireNewerThan(mark)
+        assertEquals(MessageStatus.Delivered, session.conversation(1234u)[0].status)
+    }
+
     // ---- Rate-limit исходящих (находка S9) ----
     // Прошивка троттлит per portnum (TEXT 2 с / POSITION 10 с / TRACEROUTE 30 с;
     // PhoneAPI.cpp; превышение — NAK RATE_LIMIT_EXCEEDED=38). С ManualScheduler

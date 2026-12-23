@@ -144,6 +144,7 @@ lockdown, PKC); история — открытый JSON без пагинаци
 | 1.3 | **P-S2 — packed `ignore_incoming`** ✅ выполнено 2026-12-23 (Q1: прошивка передаёт packed — nanopb-дефолт, PB_ENCODE_ARRAYS_UNPACKED не определён; MeshC декодирует обе формы: packed wire type LEN → varint'ы внутри, cap≤4, строгий стиль; тесты C 800 409 / MeshCTests 1 200 654 / JNI 36 / Android 104; copy-modify-send больше не стирает непустой ignore_incoming) | S |
 | 1.5 | **Пакет незначительных фиксов** (hop_limit из настройки рации, пикеры региона/preset, .bak для chats.json, сброс бейджа, маскирование PSK…) | S–M |
 | 1.6 | **Пробелы тестов**: fuzz повреждённого входа + санитайзеры, LoRa round-trip, JSON-мост JNI, session-тесты macOS, таймауты | M |
+| 1.7 | **Таймаут ACK — «нет подтверждения» вместо вечного «⏳»** (новый долг из UI-сессии Фазы 0, родств. S6) ✅ выполнено 2026-12-23 (нет ACK/NAK за 60 с → сообщение Failed с заметкой «нет подтверждения доставки»; таймер отменяется при ACK/NAK, сбое записи, удалении и обрыве; порт ackTimeoutSeconds macOS Task + ACK_TIMEOUT_MS Android scheduler-canceller; тесты: Android pipeline +2 — 106/106; реакции reactionPackets без таймера — follow-up) | S |
 | 3.2 | **Дистрибуция**: стабильная сборка APK в релизный конвейер (релизный ключ проекта) | S |
 | Р | Хвост P2/P3 ревью: синхронизация зеркал MeshCBridge.kt, continue-on-error swift-джоба, x86_64 в run_ctests.sh, прокрутка диалога canned, сброс canned-кэша при connect, таймауты set-операций, гейт ADMIN_APP по packet_id и др. | S |
 

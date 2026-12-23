@@ -85,6 +85,19 @@
   MeshCTests (кросс-валидация SwiftProtobuf PACKED → MeshC — 1 200 654),
   JNI host (packed → JSON-массив — 36), Android pipeline (байты → JNI → C →
   JSON → сессия → loraInfo.ignoreIncoming — 104/104).
+- **Таймаут ACK — «нет подтверждения» вместо вечного «⏳» (долг S6,
+  подтверждён живьём) — macOS + Android**: если ACK/NAK не пришёл за 60 с,
+  сообщение оставалось в Sending («⏳») навсегда — подтверждение могло
+  потеряться на сети (живой тест 2026-12-23: сообщение доставлено 4hbb, но ⏳
+  после потерянного ACK), а прошивка молчит для oversized-пакетов (нет
+  ACK/NAK вовсе). Теперь: спустя 60 с сообщение помечается Failed с заметкой
+  «нет подтверждения доставки (ACK не пришёл за 60 с)». Таймер отменяется при
+  ACK/NAK, сбое записи, удалении сообщения и обрыве соединения (macOS —
+  failPendingOnDisconnect отменяет все; Android — таймер срабатывает и помечает
+  Failed, под защитой проверки pendingAcks, поэтому поздний ACK не перезатирается).
+  Порт: ackTimeoutSeconds (macOS, Task) + ACK_TIMEOUT_MS (Android, scheduler
+  canceller). Реакции (reactionPackets) без таймера — follow-up. Тесты:
+  Android pipeline (+2: timeout→Failed, ACK отменяет таймаут — 106/106).
 
 ## [0.10.0] — 2026-12-22
 

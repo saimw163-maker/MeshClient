@@ -248,6 +248,8 @@ class MeshSession(
 
     // Корреляция доставки
     private val pendingAcks = mutableMapOf<UInt, UInt>()          // packetID → nodeNum
+    /** Таймауты ACK (долг S6): packetID → canceller (scheduler.schedule) */
+    private val ackTimeouts = mutableMapOf<UInt, (() -> Unit)?>()
 
     // Rate-limit исходящих (S9): прошивка троттлит per portnum (TEXT 2 с /
     // POSITION 10 с / TRACEROUTE 30 с; превышение — NAK RATE_LIMIT_EXCEEDED=38).
@@ -1012,6 +1014,7 @@ class MeshSession(
                     updateMessageStatus(requestID, nodeNum, MessageStatus.Delivered)
                 }
                 pendingAcks.remove(requestID)
+                cancelAckTimeout(requestID)
             }
 
             MeshEventParser.PORT_POSITION_APP -> {
@@ -1648,7 +1651,10 @@ class MeshSession(
         }
         // Реестр и сообщение — ДО очереди (S9): при обрыве pendingAcks
         // пометит сообщение из очереди неудачей
-        if (!isSelf) pendingAcks[packetID] = nodeNum
+        if (!isSelf) {
+            pendingAcks[packetID] = nodeNum
+            scheduleAckTimeout(packetID, nodeNum)
+        }
         appendMessage(
             ChatMessage(
                 packetID = packetID, fromNode = myNodeNum, text = trimmed,
@@ -1742,7 +1748,10 @@ class MeshSession(
         }
         // Реестр и сообщение — ДО очереди (S9): при обрыве pendingAcks
         // пометит сообщение из очереди неудачей
-        if (!isSelf) pendingAcks[packetID] = nodeNum
+        if (!isSelf) {
+            pendingAcks[packetID] = nodeNum
+            scheduleAckTimeout(packetID, nodeNum)
+        }
         appendMessage(
             ChatMessage(
                 packetID = packetID, fromNode = myNodeNum,
@@ -3010,6 +3019,31 @@ class MeshSession(
         persist()
     }
 
+    /** Запланировать таймаут ACK для пакета (долг S6): если ACK/NAK не пришёл
+        за ACK_TIMEOUT_MS — помечаем Failed («нет подтверждения доставки»).
+        Самоочистка при срабатывании (если pendingAcks уже снят ACK/NAK/удалением
+        — молча выходим). Отменяется при ACK/NAK и удалении сообщения. */
+    private fun scheduleAckTimeout(packetID: UInt, nodeNum: UInt) {
+        ackTimeouts[packetID]?.invoke()
+        ackTimeouts[packetID] = scheduler.schedule(ACK_TIMEOUT_MS) {
+            synchronized(this) {
+                ackTimeouts.remove(packetID)
+                if (pendingAcks[packetID] != null) {
+                    pendingAcks.remove(packetID)
+                    updateMessageStatus(packetID, nodeNum, MessageStatus.Failed,
+                        "нет подтверждения доставки (ACK не пришёл за ${ACK_TIMEOUT_MS / 1000} с)")
+                    Diagnostics.log("ack-timeout: пакет $packetID → node:$nodeNum — нет подтверждения, failed [MeshC]")
+                }
+            }
+        }
+    }
+
+    /** Отменить таймаут ACK пакета (пришёл ACK/NAK / сообщение удалено). */
+    private fun cancelAckTimeout(packetID: UInt) {
+        ackTimeouts[packetID]?.invoke()
+        ackTimeouts.remove(packetID)
+    }
+
     private fun updateMessageStatus(packetID: UInt, nodeNum: UInt,
                                     status: MessageStatus, note: String? = null) {
         val messages = conversations[nodeNum] ?: return
@@ -3185,6 +3219,13 @@ class MeshSession(
             пакета; drain на точной границе окна может получить NAK-38 от
             прошивки. Живой тест 2026-12-23 (порт rateLimitDrainMargin macOS). */
         const val RATE_LIMIT_DRAIN_MARGIN_MS = 500L
+
+        /** Таймаут ACK (долг S6): если ACK/NAK не пришёл за это время — помечаем
+            сообщение Failed («нет подтверждения доставки») вместо вечного Sending
+            (подтверждение может потеряться на сети; прошивка молчит для
+            oversized-пакетов — живой тест 2026-12-23). Отменяется при ACK/NAK
+            и удалении сообщения. Порт ackTimeoutSeconds (macOS). */
+        const val ACK_TIMEOUT_MS = 60_000L
 
         /** Таймаут traceroute масштабируется размером сети (порт
             tracerouteTimeoutSeconds macOS): база 30 с (малая сеть) +

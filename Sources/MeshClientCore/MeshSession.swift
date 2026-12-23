@@ -232,6 +232,14 @@ public final class MeshSession: ObservableObject {
     /// внутрь окна прошивки (NAK RATE_LIMIT_EXCEEDED). Запас гарантирует,
     /// что окно прошивки уже прошло (живой тест 2026-12-23: очередь S9).
     private static let rateLimitDrainMargin: TimeInterval = 0.5
+    /// Таймаут ACK (долг S6): если ACK/NAK не пришёл за это время — помечаем
+    /// сообщение failed («нет подтверждения доставки») вместо вечного «⏳» —
+    /// подтверждение может потеряться на сети, а прошивка молчит для
+    /// oversized-пакетов (живой тест 2026-12-23: доставленное сообщение с ⏳;
+    /// oversized — silence). Отменяется при ACK/NAK, сбое записи, удалении
+    /// сообщения и обрыве соединения.
+    private static let ackTimeoutSeconds: TimeInterval = 60
+    private var ackTimeoutTasks: [UInt32: Task<Void, Never>] = [:]
     /// packetID операции над нодой → (kind, узел): rollback/commit по ACK/NAK
     private var nodeOps: [UInt32: (kind: NodeOpKind, nodeNum: UInt32)] = [:]
     private var reconnectTask: Task<Void, Never>?
@@ -485,7 +493,10 @@ public final class MeshSession: ObservableObject {
         }
         // Реестры и сообщение — ДО отправки: onFailure асинхронный и должен
         // найти уже добавленное сообщение (иначе статус зависнет в «⏳»)
-        if !isSelf { pendingAcks[packetID] = nodeNum }
+        if !isSelf {
+            pendingAcks[packetID] = nodeNum
+            scheduleAckTimeout(packetID, nodeNum: nodeNum)
+        }
         appendMessage(ChatMessage(packetID: packetID,
                                   fromNode: myNodeNum,
                                   text: trimmed,
@@ -560,7 +571,10 @@ public final class MeshSession: ObservableObject {
             return false
         }
         // Реестры и сообщение — ДО отправки: onFailure асинхронный
-        if !isSelf { pendingAcks[packetID] = nodeNum }
+        if !isSelf {
+            pendingAcks[packetID] = nodeNum
+            scheduleAckTimeout(packetID, nodeNum: nodeNum)
+        }
         appendMessage(ChatMessage(packetID: packetID,
                                   fromNode: myNodeNum,
                                   text: Self.locationText(lat: pos.lat, lon: pos.lon, alt: alt),
@@ -2561,6 +2575,7 @@ public final class MeshSession: ObservableObject {
                 updateMessageStatus(requestID, to: nodeNum, status: .delivered)
             }
             pendingAcks.removeValue(forKey: requestID)
+            cancelAckTimeout(requestID)
 
         case UInt32(MESHC_PORT_POSITION_APP):
             if evt.pkt_from == myNodeNum, myNodeNum != 0, manualPosition == nil,
@@ -3315,6 +3330,33 @@ public final class MeshSession: ObservableObject {
     }
 
     /// Обновить статус нашего отправленного сообщения (корреляция ACK/NAK)
+    /// Запланировать таймаут ACK для пакета (долг S6): если ACK/NAK не пришёл
+    /// за ackTimeoutSeconds — помечаем failed («нет подтверждения доставки»).
+    /// Самоочистка при срабатывании (снимаем ссылку; если pendingAcks уже снят
+    /// ACK/сбоем/удалением — молча выходим). Отменяется при ACK/NAK и обрыве.
+    private func scheduleAckTimeout(_ packetID: UInt32, nodeNum: UInt32) {
+        ackTimeoutTasks[packetID]?.cancel()
+        ackTimeoutTasks[packetID] = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.ackTimeoutSeconds * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.ackTimeoutTasks[packetID] = nil
+                guard self.pendingAcks[packetID] != nil else { return }
+                self.pendingAcks.removeValue(forKey: packetID)
+                self.updateMessageStatus(packetID, to: nodeNum, status: .failed,
+                                          note: "нет подтверждения доставки (ACK не пришёл за \(Int(Self.ackTimeoutSeconds)) с)")
+                Diagnostics.log("ack-timeout: пакет \(packetID) → !\(String(format: "%08x", nodeNum)) — нет подтверждения, failed [MeshC]")
+            }
+        }
+    }
+
+    /// Отменить таймаут ACK пакета (пришёл ACK/NAK / обрыв соединения).
+    private func cancelAckTimeout(_ packetID: UInt32) {
+        ackTimeoutTasks[packetID]?.cancel()
+        ackTimeoutTasks[packetID] = nil
+    }
+
     private func updateMessageStatus(_ packetID: UInt32, to nodeNum: UInt32,
                                      status: MessageStatus, note: String? = nil) {
         guard var messages = conversations[nodeNum],
@@ -3378,6 +3420,8 @@ public final class MeshSession: ObservableObject {
             updateMessageStatus(packetID, to: nodeNum, status: .failed, note: "соединение разорвано до ACK")
         }
         pendingAcks.removeAll()
+        for task in ackTimeoutTasks.values { task.cancel() }
+        ackTimeoutTasks.removeAll()
         for (packetID, info) in reactionPackets {
             updateReactionStatus(convKey: info.convKey, targetPacketID: info.targetID,
                                  packetID: packetID, status: .failed)
