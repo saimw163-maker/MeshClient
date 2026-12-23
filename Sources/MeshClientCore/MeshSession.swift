@@ -37,7 +37,26 @@ public final class MeshSession: ObservableObject {
     }
     @Published public var statusText = "Bluetooth недоступен"
     /// Текущий выбранный чат: личный (узел) или групповой (канал)
-    @Published public var selection: ChatSelection?
+    @Published public var selection: ChatSelection? {
+        didSet {
+            // Сброс бейджа при открытии разговора (ROADMAP 1.5): счётчик
+            // непрочитанных обнуляется, когда разговор открыт в правой панели
+            // — иначе бейдж висел, даже когда пользователь уже видит сообщения.
+            // Входящие при открытом разговоре не считаются (guard
+            // isConversationOpen в обработчиках), так что бейдж остаётся 0.
+            guard let sel = selection, sel != oldValue else { return }
+            let key: String
+            switch sel {
+            case .node(let num): key = "node:\(num)"
+            case .channel(let index): key = "chan:\(index)"
+            case .device, .map: return
+            }
+            if unreadCounts[key] != nil {
+                unreadCounts[key] = nil
+                persist()
+            }
+        }
+    }
     /// Сообщения групповых чатов по каналам (индекс канала → сообщения)
     @Published public var channelMessages: [Int32: [ChatMessage]] = [:]
     /// Счётчики непрочитанных: "node:N" / "chan:N" → число входящих,
@@ -245,6 +264,15 @@ public final class MeshSession: ObservableObject {
     /// порог 200 — блокируем до отправки (oversized-пакеты прошивка игнорирует
     /// молча — живая находка 2026-12-23). Порт MAX_TEXT_BYTES (Android).
     private static let maxTextBytes = 200
+    /// Эффективный hop_limit для исходящих MeshPacket: настроенный в рации
+    /// LoRa hop_limit; если конфиг ещё не получен — fallback 7 (hop_limit=0 в
+    /// mesh.proto означает «только прямым соседям», multi-hop не дойдёт).
+    /// Раньше был зашит 3 — уже, чем настраивает рация (ROADMAP 1.5; тот же
+    /// паттерн, что у traceroute).
+    private var effectiveHopLimit: UInt32 {
+        let cfg = loraInfo?.hopLimit ?? 0
+        return cfg > 0 ? cfg : 7
+    }
     /// packetID операции над нодой → (kind, узел): rollback/commit по ACK/NAK
     private var nodeOps: [UInt32: (kind: NodeOpKind, nodeNum: UInt32)] = [:]
     private var reconnectTask: Task<Void, Never>?
@@ -494,7 +522,7 @@ public final class MeshSession: ObservableObject {
             msg.text = bytes.baseAddress
             msg.text_len = bytes.count
             msg.want_ack = !isSelf
-            msg.hop_limit = 3
+            msg.hop_limit = effectiveHopLimit
             msg.reply_id = replyToID ?? 0
             msg.has_reply_id = replyToID != nil
             return buf.withUnsafeMutableBufferPointer {
@@ -548,7 +576,7 @@ public final class MeshSession: ObservableObject {
             msg.altitude = alt ?? 0
             msg.time = UInt32(Date().timeIntervalSince1970)
             msg.want_ack = wantAck
-            msg.hop_limit = 3
+            msg.hop_limit = effectiveHopLimit
             return Int(meshc_enc_position_message($0.baseAddress!, $0.count, &msg))
         }
         guard n > 0 else { return nil }
@@ -1849,7 +1877,7 @@ public final class MeshSession: ObservableObject {
             msg.text = bytes.baseAddress
             msg.text_len = bytes.count
             msg.want_ack = false
-            msg.hop_limit = 3
+            msg.hop_limit = effectiveHopLimit
             msg.reply_id = replyToID ?? 0
             msg.has_reply_id = replyToID != nil
             return buf.withUnsafeMutableBufferPointer {
@@ -3534,7 +3562,7 @@ public final class MeshSession: ObservableObject {
             // нод затопили бы канал (та же политика, что у текста/позиции
             // канала); личные реакции — с ACK (отслеживаем доставку)
             msg.want_ack = (to != MESHC_BROADCAST_ADDR)
-            msg.hop_limit = 3
+            msg.hop_limit = effectiveHopLimit
             msg.reply_id = targetPacketID
             msg.has_reply_id = true
             msg.emoji_flag = 1 // Data.emoji — tapback-флаг (не кодпоинт)

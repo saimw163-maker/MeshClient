@@ -18,6 +18,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -614,6 +616,9 @@ private fun ChannelEditorDialog(
                 .orEmpty()
         )
     }
+    // PSK маскирован по умолчанию (ROADMAP 1.5): ключ не виден на экране
+    // (защита от подглядывания); «глаз» — разовый показ для проверки/копирования.
+    var showPsk by remember { mutableStateOf(false) }
     var role by remember {
         mutableStateOf(
             initial?.let { info -> ChannelRole.entries.firstOrNull { it.raw == info.roleRaw } }
@@ -653,6 +658,20 @@ private fun ChannelEditorDialog(
                         )
                     },
                     singleLine = true,
+                    visualTransformation = if (showPsk) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        IconButton(onClick = { showPsk = !showPsk }) {
+                            Text(
+                                if (showPsk) "скрыть" else "показать",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    },
                 )
                 keyHint?.let {
                     Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)

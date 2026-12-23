@@ -13,6 +13,21 @@ import java.util.Date
  */
 class ChatStore(private val file: File) {
 
+    /** Бэкап chats.json (ROADMAP 1.5): пишется перед каждой записью; load()
+        откатывается на него, если основной файл отсутствует/повреждён. */
+    private val backupFile: File
+        get() = File(file.absoluteFile.parentFile, file.name + ".bak")
+
+    /** Корень основного файла или откат на .bak (ROADMAP 1.5): если основной
+        файл отсутствует/повреждён (JSON не парсится) — берём .bak. Иначе
+        повреждение означало бы потерю истории. */
+    private fun readRoot(): JSONObject? {
+        runCatching { file.readText() }.getOrNull()?.let { text ->
+            runCatching { JSONObject(text) }.getOrNull()?.let { return it }
+        }
+        return runCatching { JSONObject(backupFile.readText()) }.getOrNull()
+    }
+
     class Archive {
         val direct = mutableMapOf<UInt, MutableList<ChatMessage>>()
         val channels = mutableMapOf<Int, MutableList<ChatMessage>>()
@@ -57,8 +72,7 @@ class ChatStore(private val file: File) {
     fun load(): Archive {
         val archive = Archive()
         try {
-            if (!file.exists()) return archive
-            val root = JSONObject(file.readText())
+            val root = readRoot() ?: return archive
             root.optJSONObject("direct")?.let { directObj ->
                 for (key in directObj.keys()) {
                     val num = key.toUIntOrNull() ?: continue
@@ -189,7 +203,20 @@ class ChatStore(private val file: File) {
             if (archive.phoneGpsEnabled) root.put("phoneGpsEnabled", true)
             if (archive.showChannelPositions) root.put("showChannelPositions", true)
             file.parentFile?.mkdirs()
-            file.writeText(root.toString())
+            val json = root.toString()
+            // .bak перед записью (ROADMAP 1.5): бэкап предыдущей версии
+            if (file.exists()) {
+                runCatching { file.copyTo(backupFile, overwrite = true) }
+            }
+            // Атомарная запись (ROADMAP 1.5): во временный файл, затем замена
+            // основного — crash во время записи не повредит chats.json
+            // (rename атомарен в пределах одной ФС)
+            val tmp = File(file.absoluteFile.parentFile, file.name + ".tmp")
+            tmp.writeText(json)
+            if (!tmp.renameTo(file)) {
+                file.writeText(json)  // фолбэк, если rename недоступен
+                tmp.delete()
+            }
         } catch (e: Exception) {
             Diagnostics.log("ChatStore: save error: ${e.message}")
         }

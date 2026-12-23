@@ -128,7 +128,7 @@ public final class ChatStore {
             // Дочитываем отложенную запись (debounce save()), чтобы load()
             // видел актуальное состояние (save→load в тестах и при старте)
             flushPendingLocked()
-            guard let data = try? Data(contentsOf: fileURL) else { return LoadedArchive() }
+            guard let data = loadableData() else { return LoadedArchive() }
 
             // Новый формат
             if let archive = try? JSONDecoder.isoDate.decode(ChatArchive.self, from: data) {
@@ -229,8 +229,33 @@ public final class ChatStore {
         }
     }
 
+    /// Бэкап chats.json (ROADMAP 1.5): пишется перед каждой записью; load()
+    /// откатывается на него, если основной файл повреждён.
+    private var backupURL: URL {
+        fileURL.deletingPathExtension().appendingPathExtension("json.bak")
+    }
+
+    /// Данные основного файла или откат на .bak (ROADMAP 1.5): если основной
+    /// файл отсутствует/повреждён (не декодируется ни новый, ни старый формат)
+    /// — берём .bak. Иначе повреждение истории означало бы её потерю.
+    private func loadableData() -> Data? {
+        if let d = try? Data(contentsOf: fileURL) {
+            if (try? JSONDecoder.isoDate.decode(ChatArchive.self, from: d)) != nil
+                || (try? JSONDecoder.isoDate.decode([String: [ChatMessage]].self, from: d)) != nil {
+                return d
+            }
+        }
+        return try? Data(contentsOf: backupURL)
+    }
+
     private func writeToDisk(_ archive: ChatArchive) {
         guard let data = try? JSONEncoder.isoDate.encode(archive) else { return }
+        // .bak перед записью (ROADMAP 1.5): бэкап предыдущей версии — на случай
+        // повреждения основного файла (load() откатится на .bak).
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            try? FileManager.default.removeItem(at: backupURL)
+            try? FileManager.default.copyItem(at: fileURL, to: backupURL)
+        }
         try? data.write(to: fileURL, options: .atomic)
     }
 

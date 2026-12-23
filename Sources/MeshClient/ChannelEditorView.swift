@@ -16,6 +16,9 @@ struct ChannelEditorView: View {
 
     @State private var name = ""
     @State private var pskText = ""
+    /// PSK маскирован по умолчанию (ROADMAP 1.5): ключ не виден на экране
+    /// (защита от подглядывания); «глаз» — разовый показ для проверки/копирования.
+    @State private var showPSK = false
     @State private var role: ChannelRole = .secondary
     @State private var errorMsg: String?
     @State private var warningMsg: String?
@@ -27,8 +30,23 @@ struct ChannelEditorView: View {
 
             Form {
                 TextField("Имя канала", text: $name)
-                TextField("PSK (base64 или hex)", text: $pskText)
+                HStack {
+                    Group {
+                        if showPSK {
+                            TextField("PSK (base64 или hex)", text: $pskText)
+                        } else {
+                            SecureField("PSK (base64 или hex)", text: $pskText)
+                        }
+                    }
                     .font(.body.monospaced())
+                    Button {
+                        showPSK.toggle()
+                    } label: {
+                        Image(systemName: showPSK ? "eye.slash" : "eye")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(showPSK ? "Скрыть PSK" : "Показать PSK")
+                }
 
                 Picker("Роль", selection: $role) {
                     ForEach(ChannelRole.allCases) { r in
