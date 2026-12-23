@@ -3,7 +3,7 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 проект следует [семантическому версионированию](https://semver.org/lang/ru/).
 
-## [Unreleased]
+## [0.10.1] — 2026-12-23
 
 ### Добавлено
 - **Версия в заголовке приложения — macOS + Android**: заголовок окна
