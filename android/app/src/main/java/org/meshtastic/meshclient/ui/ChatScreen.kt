@@ -785,6 +785,7 @@ private fun ChatScreenScaffold(
             // Поле ввода — только на вкладке «Чат» (или в групповом канале,
             // где вкладок нет): на вкладке «Информация» ввод не нужен
             if (!showTabs || selectedTab == 1) {
+                val draftBytes = draft.toByteArray(Charsets.UTF_8).size
                 Row(
                     Modifier.fillMaxWidth().padding(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -822,6 +823,16 @@ private fun ChatScreenScaffold(
                     placeholder = { Text("Сообщение…") },
                     maxLines = 4,
                 )
+                // Счётчик байт: показываем при приближении к лимиту LoRa (3/4
+                // от 200), красный при превышении — oversized-пакет прошивка
+                // проигнорирует (живая находка 2026-12-23). Отправка блокируется.
+                if (draftBytes > MeshSession.MAX_TEXT_BYTES * 3 / 4) {
+                    Text(
+                        "$draftBytes/${MeshSession.MAX_TEXT_BYTES}",
+                        fontSize = 11.sp,
+                        color = if (draftBytes > MeshSession.MAX_TEXT_BYTES) Color.Red else Color.Gray,
+                    )
+                }
                 IconButton(
                     onClick = {
                         val trimmed = draft.trim()
@@ -831,7 +842,7 @@ private fun ChatScreenScaffold(
                             replyTarget = null
                         }
                     },
-                    enabled = draft.isNotBlank(),
+                    enabled = draft.isNotBlank() && draftBytes <= MeshSession.MAX_TEXT_BYTES,
                 ) {
                     Icon(Icons.Default.Send, "Отправить")
                 }

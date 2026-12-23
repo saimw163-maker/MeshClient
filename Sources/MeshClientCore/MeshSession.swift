@@ -240,6 +240,11 @@ public final class MeshSession: ObservableObject {
     /// сообщения и обрыве соединения.
     private static let ackTimeoutSeconds: TimeInterval = 60
     private var ackTimeoutTasks: [UInt32: Task<Void, Never>] = [:]
+    /// Лимит длины текста сообщения (UTF-8 байты). Пакет LoRa: предел текста
+    /// ~215 байт (255 − 16 заголовок − накладные MeshPacket/Data); консервативный
+    /// порог 200 — блокируем до отправки (oversized-пакеты прошивка игнорирует
+    /// молча — живая находка 2026-12-23). Порт MAX_TEXT_BYTES (Android).
+    private static let maxTextBytes = 200
     /// packetID операции над нодой → (kind, узел): rollback/commit по ACK/NAK
     private var nodeOps: [UInt32: (kind: NodeOpKind, nodeNum: UInt32)] = [:]
     private var reconnectTask: Task<Void, Never>?
@@ -458,6 +463,15 @@ public final class MeshSession: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, state == .connected else {
             Diagnostics.log("sendText(to=\(nodeNum)) dropped: empty=\(trimmed.isEmpty), state=\(state.rawValue)")
+            return
+        }
+        // Лимит длины (находка живого теста 2026-12-23: oversized-пакеты
+        // прошивка не подтверждает — сообщение висло бы «⏳»). Консервативный
+        // порог — блокируем до отправки с явной ошибкой.
+        let textByteCount = trimmed.utf8.count
+        guard textByteCount <= Self.maxTextBytes else {
+            lastError = "Сообщение слишком длинное: \(textByteCount) байт (лимит \(Self.maxTextBytes)) — сократите текст"
+            Diagnostics.log("sendText(to=\(nodeNum)) rejected: \(textByteCount) bytes > \(Self.maxTextBytes) [MeshC]")
             return
         }
         let channel = sendChannelFor(nodeNum: nodeNum)
@@ -1812,6 +1826,13 @@ public final class MeshSession: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, state == .connected else {
             Diagnostics.log("sendText(channel=\(channelIndex)) dropped: empty=\(trimmed.isEmpty), state=\(state.rawValue)")
+            return
+        }
+        // Лимит длины (см. sendText(to:) — oversized прошивка игнорирует молча)
+        let textByteCount = trimmed.utf8.count
+        guard textByteCount <= Self.maxTextBytes else {
+            lastError = "Сообщение слишком длинное: \(textByteCount) байт (лимит \(Self.maxTextBytes)) — сократите текст"
+            Diagnostics.log("sendText(channel=\(channelIndex)) rejected: \(textByteCount) bytes > \(Self.maxTextBytes) [MeshC]")
             return
         }
         let packetID = UInt32.random(in: 1...UInt32.max)

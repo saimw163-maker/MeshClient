@@ -1632,6 +1632,15 @@ class MeshSession(
             Diagnostics.log("sendText(to=$nodeNum) dropped: empty=${trimmed.isEmpty()}, connected=$connected")
             return
         }
+        // Лимит длины (находка живого теста 2026-12-23: oversized-пакеты
+        // прошивка не подтверждает). Консервативный порог — блокируем до
+        // отправки с явной ошибкой. Порт maxTextBytes (macOS).
+        val textBytes = trimmed.toByteArray(Charsets.UTF_8).size
+        if (textBytes > MAX_TEXT_BYTES) {
+            lastError = "Сообщение слишком длинное: $textBytes байт (лимит $MAX_TEXT_BYTES) — сократите текст"
+            Diagnostics.log("sendText(to=$nodeNum) rejected: $textBytes bytes > $MAX_TEXT_BYTES [MeshC]")
+            return
+        }
         val channel = sendChannelFor(nodeNum)
         val packetID = randomPacketID()
         // Сообщение себе (личный чат своей ноды — карточка «своей» ноды из
@@ -1674,6 +1683,13 @@ class MeshSession(
         val trimmed = text.trim()
         if (trimmed.isEmpty() || !connected) {
             Diagnostics.log("sendText(chan=$channelIndex) dropped: empty=${trimmed.isEmpty()}, connected=$connected")
+            return
+        }
+        // Лимит длины (см. sendText(nodeNum) — oversized прошивка игнорирует молча)
+        val textBytes = trimmed.toByteArray(Charsets.UTF_8).size
+        if (textBytes > MAX_TEXT_BYTES) {
+            lastError = "Сообщение слишком длинное: $textBytes байт (лимит $MAX_TEXT_BYTES) — сократите текст"
+            Diagnostics.log("sendText(chan=$channelIndex) rejected: $textBytes bytes > $MAX_TEXT_BYTES [MeshC]")
             return
         }
         val packetID = randomPacketID()
@@ -3226,6 +3242,12 @@ class MeshSession(
             oversized-пакетов — живой тест 2026-12-23). Отменяется при ACK/NAK
             и удалении сообщения. Порт ackTimeoutSeconds (macOS). */
         const val ACK_TIMEOUT_MS = 60_000L
+
+        /** Лимит длины текста сообщения в UTF-8 байтах (порт maxTextBytes macOS).
+            Пакет LoRa: предел текста ~215 байт (255 − 16 заголовок − накладные
+            MeshPacket/Data); консервативный порог 200 — блокируем до отправки
+            (oversized-пакеты прошивка игнорирует молча — живая находка 2026-12-23). */
+        const val MAX_TEXT_BYTES = 200
 
         /** Таймаут traceroute масштабируется размером сети (порт
             tracerouteTimeoutSeconds macOS): база 30 с (малая сеть) +

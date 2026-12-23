@@ -1163,6 +1163,28 @@ class SessionPipelineTest {
         assertEquals(MessageStatus.Delivered, session.conversation(1234u)[0].status)
     }
 
+    @Test
+    fun testOversizedTextRejected() {
+        // Валидация длины (живая находка 2026-12-23): oversized-пакет (>~215 байт
+        // текста) прошивка игнорирует молча — сообщение висело бы «⏳» навсегда.
+        // Клиент блокирует отправку >200 байт до передачи и явно сообщает об
+        // ошибке (lastError), а не молча отбрасывает/не подтверждает.
+        val session = MeshSession(
+            transport = MeshSession.Transport { },
+            store = null,
+        )
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        val longText = "ы".repeat(150) // 150 кириллических = 300 байт > 200
+        session.sendText(1234u, longText)
+        assertTrue(session.conversation(1234u).isEmpty()) // oversized не добавлено
+        assertNotNull(session.lastError)
+        assertTrue(session.lastError!!.contains("слишком длинное"))
+        // Короткое сообщение (< лимита) уходит как обычно
+        session.sendText(1234u, "короткое") // 16 байт < 200
+        assertEquals(1, session.conversation(1234u).size)
+    }
+
     // ---- Rate-limit исходящих (находка S9) ----
     // Прошивка троттлит per portnum (TEXT 2 с / POSITION 10 с / TRACEROUTE 30 с;
     // PhoneAPI.cpp; превышение — NAK RATE_LIMIT_EXCEEDED=38). С ManualScheduler
