@@ -1568,7 +1568,7 @@ class MeshSession(
                 return true
             }
             deferredSends.getOrPut(portnum) { mutableListOf() }.add(data)
-            val secs = (remaining + 999) / 1000
+            val secs = (remaining + RATE_LIMIT_DRAIN_MARGIN_MS + 999) / 1000
             statusText = "$queueNote (через ~$secs с)"
             Diagnostics.log("rate-limit: portnum $portnum — отправка отложена на ${remaining} мс (очередь ${deferredSends[portnum]?.size}) [MeshC]")
             startRateLimitDrain(portnum)
@@ -1587,7 +1587,11 @@ class MeshSession(
     }
 
     private fun scheduleRateLimitDrain(portnum: UInt) {
-        val remainingMs = rateGate.remaining(portnum)
+        // Запас drain-таймера (порт rateLimitDrainMargin macOS): фиксация
+        // отправки — до записи в рацию (~0.45 с), окно прошивки начинается в
+        // момент обработки пакета; drain на точной границе может попасть внутрь
+        // окна прошивки (NAK-38). Живой тест 2026-12-23.
+        val remainingMs = rateGate.remaining(portnum) + RATE_LIMIT_DRAIN_MARGIN_MS
         rateLimitDrains[portnum] = scheduler.schedule(remainingMs) { rateLimitDrainStep(portnum) }
     }
 
@@ -3176,6 +3180,12 @@ class MeshSession(
     }
 
     companion object {
+        /** Запас drain-таймера rate-limit (S9): фиксация отправки — до записи
+            в рацию (~0.45 с), окно прошивки начинается в момент обработки
+            пакета; drain на точной границе окна может получить NAK-38 от
+            прошивки. Живой тест 2026-12-23 (порт rateLimitDrainMargin macOS). */
+        const val RATE_LIMIT_DRAIN_MARGIN_MS = 500L
+
         /** Таймаут traceroute масштабируется размером сети (порт
             tracerouteTimeoutSeconds macOS): база 30 с (малая сеть) +
             0.25 с на ноду, максимум 90 с — 145 нод → 66 с, 250+ нод →

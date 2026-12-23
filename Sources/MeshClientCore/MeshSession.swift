@@ -226,6 +226,12 @@ public final class MeshSession: ObservableObject {
     private var deferredSends: [UInt32: [(data: Data, onFailure: ((String) -> Void)?)]] = [:]
     /// Drain-задача на portnum (одна на portnum; гаснет при пустой очереди)
     private var rateLimitDrainTasks: [UInt32: Task<Void, Never>] = [:]
+    /// Запас drain-таймера: фиксация отправки происходит ДО записи ToRadio в
+    /// рацию (наблюдённая задержка ~0.45 с), а окно прошивки начинается в
+    /// момент обработки пакета — drain точно на границе окна может попасть
+    /// внутрь окна прошивки (NAK RATE_LIMIT_EXCEEDED). Запас гарантирует,
+    /// что окно прошивки уже прошло (живой тест 2026-12-23: очередь S9).
+    private static let rateLimitDrainMargin: TimeInterval = 0.5
     /// packetID операции над нодой → (kind, узел): rollback/commit по ACK/NAK
     private var nodeOps: [UInt32: (kind: NodeOpKind, nodeNum: UInt32)] = [:]
     private var reconnectTask: Task<Void, Never>?
@@ -386,7 +392,7 @@ public final class MeshSession: ObservableObject {
             return true
         }
         deferredSends[portnum, default: []].append((data, onFailure))
-        let secs = Int(ceil(remaining))
+        let secs = Int(ceil(remaining + Self.rateLimitDrainMargin))
         statusText = "\(queueNote) (через ~\(secs) с)"
         Diagnostics.log("rate-limit: portnum \(portnum) — отправка отложена на \(String(format: "%.1f", remaining)) с (в очереди \(deferredSends[portnum]?.count ?? 0)) [MeshC]")
         startRateLimitDrain(portnum)
@@ -403,7 +409,9 @@ public final class MeshSession: ObservableObject {
                 guard let self else { return }
                 let remaining = await MainActor.run { self.rateGate.remaining(portnum) }
                 if remaining > 0 {
-                    try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+                    // Ждём остаток окна прошивки + запас (см. rateLimitDrainMargin)
+                    try? await Task.sleep(nanoseconds:
+                        UInt64((remaining + Self.rateLimitDrainMargin) * 1_000_000_000))
                     continue
                 }
                 let sent = await MainActor.run { self.drainOneRateLimited(portnum) }
