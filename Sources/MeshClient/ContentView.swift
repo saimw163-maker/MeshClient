@@ -6,6 +6,16 @@ struct ContentView: View {
     /// Открытие окна настроек (кнопка-слайдеры в тулбаре)
     @Environment(\.openWindow) private var openWindow
 
+    /// Заголовок окна: имя приложения + версия из Info.plist
+    /// (CFBundleShortVersionString — make_app.sh пишет VERSION). В dev-сборке
+    /// без бандла версии нет — тогда просто «MeshClient».
+    private var windowTitle: String {
+        if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
+            return "MeshClient \(v)"
+        }
+        return "MeshClient"
+    }
+
     var body: some View {
         // Фиксированный двухпанельный макет: список слева всегда виден и не
         // меняется при выборе; данные о ноде/чаты — только в правой панели
@@ -32,7 +42,7 @@ struct ContentView: View {
             .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(minWidth: 760, minHeight: 480)
-        .navigationTitle("MeshClient")
+        .navigationTitle(windowTitle)
         .toolbar {
             // Быстрый вход в настройки приложения (тема/внешний вид):
             // дублирует меню «MeshClient → Настройки…» и ⌘, — шестерёнка

@@ -90,6 +90,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true  // BuildConfig.VERSION_NAME — версия в заголовке приложения
     }
 
     compileOptions {

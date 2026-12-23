@@ -6,6 +6,12 @@
 ## [Unreleased]
 
 ### Добавлено
+- **Версия в заголовке приложения — macOS + Android**: заголовок окна
+  (macOS, `navigationTitle`) и шапка вкладок (Android, TopAppBar) показывают
+  «MeshClient 0.10.0». Версия берётся из единого источника (файл VERSION →
+  Info.plist `CFBundleShortVersionString` / Android `BuildConfig.VERSION_NAME`)
+  — ручная синхронизация не нужна; в dev-сборке macOS без бандла — просто
+  «MeshClient».
 - **Клиентский учёт rate-limit прошивки (находка S9) — macOS + Android**:
   прошивка троттлит исходящие ToRadio-пакеты с телефона per portnum
   (PhoneAPI.cpp: TEXT_MESSAGE 2 с, POSITION/WAYPOINT/ALERT/TELEMETRY 10 с,

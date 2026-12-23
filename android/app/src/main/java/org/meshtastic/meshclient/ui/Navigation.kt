@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.meshtastic.meshclient.BuildConfig
 import org.meshtastic.meshclient.Diagnostics
 import org.meshtastic.meshclient.MeshtasticService
 
@@ -187,7 +188,7 @@ fun MeshClientApp() {
         // скрыт (NoActionBar-тема) — у чатов своя шапка с именем ноды.
         topBar = {
             TopAppBar(
-                title = { Text("MeshClient") },
+                title = { Text("MeshClient ${BuildConfig.VERSION_NAME}") },
                 actions = {
                     ownerName?.let { name ->
                         // Заголовок «MeshClient» рендерится стилем titleTextStyle
