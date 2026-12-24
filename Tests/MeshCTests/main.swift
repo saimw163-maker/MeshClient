@@ -2636,6 +2636,7 @@ final class FakeTransport: MeshtasticTransport {
 
     func emitFromRadio(_ data: Data) { onFromRadioData?(data) }
     func emitConnection(_ connected: Bool) { onConnectionChanged?(connected) }
+    func emitState(_ state: BLEState) { onStateChanged?(state) }
 }
 
 /// Прокручивает run loop главного актора, чтобы Task { @MainActor } внутри
@@ -2698,6 +2699,198 @@ func testSessionPipelineFakeTransport() {
 
 runTest("Пайплайн сессии (B2): FakeTransport — подключение/my_info/node_info/config_complete") {
     testSessionPipelineFakeTransport()
+}
+
+// ---- B8: таймауты сессии через ManualScheduler (паритет с Android) ----
+// Таймауты ранее не тестировались ни на одной платформе (Task-based
+// таймеры — ручно не фаерить). Шов SessionScheduler (B8) + ManualScheduler
+// с watermark-фаером: таймауты get_canned/get_module_config, ACK-таймаут
+// (S6), отмена по обрыву.
+
+/// Ручной планировщик (паритет с Android ManualScheduler): задачи не
+/// фаерятся автоматически; fireNewerThan(mark) фаерит задачи,
+/// запланированные не раньше watermark.
+final class ManualScheduler: SessionScheduler {
+    private final class Item {
+        let index: Int
+        let block: @MainActor () -> Void
+        var cancelled = false
+        init(index: Int, block: @escaping @MainActor () -> Void) {
+            self.index = index
+            self.block = block
+        }
+    }
+    private var pending: [Item] = []
+    private var nextIndex = 0
+
+    /// Водяной знак запланированных задач
+    func mark() -> Int { nextIndex }
+
+    func schedule(after seconds: TimeInterval,
+                  _ block: @escaping @MainActor () -> Void) -> @MainActor () -> Void {
+        let item = Item(index: nextIndex, block: block)
+        nextIndex += 1
+        pending.append(item)
+        return { [weak self] in
+            item.cancelled = true
+            self?.pending.removeAll { $0 === item }
+        }
+    }
+
+    /// Фаерит незаcancelled-задачи, запланированные не раньше watermark
+    /// (в порядке планов); перепланированные внутри фаера задачи ждут
+    /// следующего вызова.
+    @MainActor func fireNewerThan(_ markIndex: Int) {
+        let toRun = pending.filter { !$0.cancelled && $0.index >= markIndex }
+        pending.removeAll { item in toRun.contains { $0 === item } }
+        for item in toRun {
+            item.block()
+        }
+    }
+}
+
+/// Фикстура тестов таймаутов: изолированный стор + FakeTransport +
+/// ManualScheduler + сессия в подключённом состоянии с my_info (гейты
+/// refreshCannedMessages/refreshModuleConfig: state == .connected &&
+/// myNodeNum != 0).
+private struct TimeoutFixture {
+    let session: MeshSession
+    let ble: FakeTransport
+    let sched: ManualScheduler
+}
+
+@MainActor private func makeTimeoutFixture() -> TimeoutFixture {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("meshctests-timeout-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    let store = ChatStore(fileURL: tmpDir.appendingPathComponent("chats.json"))
+    let ble = FakeTransport()
+    let sched = ManualScheduler()
+    let session = MeshSession(store: store, ble: ble, scheduler: sched)
+    ble.emitState(.connected)
+    pumpMain()
+    // my_info → myNodeNum (перехваченные pio_env-байты; гейт refresh-методов)
+    let myInfo = Data([0x1a, 0x15, 0x08, 0x84, 0xbf, 0xa5, 0xdd, 0x0b,
+                       0x40, 0x0c, 0x58, 0xf8, 0xeb, 0x01, 0x6a, 0x05,
+                       0x74, 0x62, 0x65, 0x61, 0x6d, 0x78, 0x6e])
+    ble.emitFromRadio(myInfo)
+    pumpMain()
+    return TimeoutFixture(session: session, ble: ble, sched: sched)
+}
+
+/// B8-1: таймаут get_canned (10 с) — «рация не ответила», busy снят;
+/// запоздалый ответ после таймаута — список всё равно обновляется.
+func testCannedGetTimeoutManualScheduler() {
+    MainActor.assumeIsolated {
+        let fx = makeTimeoutFixture()
+        // Watermark ДО действия: фаерим задачи, запланированные позже
+        // (таймаут get_canned — новее watermark; mark после действия
+        // включил бы саму задачу в «старые» и она не фаерилась бы)
+        let mark = fx.sched.mark()
+        fx.session.refreshCannedMessages()
+        pumpMain()
+        check(fx.session.cannedMessagesBusy, "canned timeout: busy после get_canned")
+
+        fx.sched.fireNewerThan(mark)
+        pumpMain()
+        check(!fx.session.cannedMessagesBusy, "canned timeout: busy снят по таймауту")
+        check(fx.session.statusText.contains("рация не ответила"),
+              "canned timeout: статус «рация не ответила»")
+
+        // Запоздалый ответ после таймаута — данные валидны, список
+        // обновляется (комментарий applyCannedMessagesResponse).
+        // FromRadio{packet{from=0 (гейт источника), decoded{ADMIN_APP:
+        // AdminMessage{11: "A|B"}}, id=0}}
+        let cannedResp = Data([0x12, 0x15,
+                               0x0D, 0x00, 0x00, 0x00, 0x00,           // from=0 (fixed32)
+                               0x22, 0x09,                             // decoded (LEN 9)
+                               0x08, 0x06,                             // Data.portnum=6 ADMIN_APP
+                               0x12, 0x05,                             // Data.payload (LEN 5)
+                               0x5A, 0x03, 0x41, 0x7C, 0x42,           // AdminMessage{11: "A|B"}
+                               0x35, 0x00, 0x00, 0x00, 0x00])          // id=0
+        fx.ble.emitFromRadio(cannedResp)
+        pumpMain()
+        check(fx.session.cannedMessages == ["A", "B"],
+              "canned timeout: запоздалый ответ после таймаута — список обновлён")
+    }
+}
+runTest("B8: таймаут get_canned (ManualScheduler) — «рация не ответила» + запоздалый ответ") {
+    testCannedGetTimeoutManualScheduler()
+}
+
+/// B8-2: таймаут get_module_config (10 с) — «рация не ответила», busy снят.
+func testModuleGetTimeoutManualScheduler() {
+    MainActor.assumeIsolated {
+        let fx = makeTimeoutFixture()
+        let mark = fx.sched.mark()   // watermark до действия (см. B8-1)
+        fx.session.refreshModuleConfig(.neighborInfo)
+        pumpMain()
+        check(fx.session.moduleConfigBusy, "module timeout: busy после get_module_config")
+
+        fx.sched.fireNewerThan(mark)
+        pumpMain()
+        check(!fx.session.moduleConfigBusy, "module timeout: busy снят по таймауту")
+        check(fx.session.statusText.contains("рация не ответила"),
+              "module timeout: статус «рация не ответила»")
+    }
+}
+runTest("B8: таймаут get_module_config (ManualScheduler) — «рация не ответила»") {
+    testModuleGetTimeoutManualScheduler()
+}
+
+/// B8-3: ACK-таймаут (60 с, долг S6 — паритет с Android ManualScheduler-
+/// тестом): сообщение «⏳» → failed «нет подтверждения доставки»;
+/// самоочистка ссылки — повторный фаер no-op.
+func testAckTimeoutManualScheduler() {
+    MainActor.assumeIsolated {
+        let fx = makeTimeoutFixture()
+        let mark = fx.sched.mark()   // watermark до действия (см. B8-1)
+        fx.session.sendText(to: 12345, text: "hi")
+        pumpMain()
+        check(fx.session.conversations[12345]?.last?.status == .sending,
+              "ack timeout: «sending» до таймаута")
+
+        fx.sched.fireNewerThan(mark)   // фаерим 60-секундный ACK-таймаут
+        pumpMain()
+        check(fx.session.conversations[12345]?.last?.status == .failed,
+              "ack timeout: 60 с без ACK → failed (нет подтверждения)")
+
+        // Самоочистка: тело сняло ссылку — повторный фаер no-op
+        fx.sched.fireNewerThan(mark)
+        pumpMain()
+        check(fx.session.conversations[12345]?.last?.status == .failed,
+              "ack timeout: самоочистка — повторный фаер no-op")
+    }
+}
+runTest("B8: ACK-таймаут (ManualScheduler) — 60 с → failed «нет подтверждения» (S6)") {
+    testAckTimeoutManualScheduler()
+}
+
+/// B8-4: обрыв соединения отменяет ACK-таймаут (failPendingOnDisconnect):
+/// сообщение failed «соединение разорвано до ACK», фаер таймаута — no-op.
+func testDisconnectCancelsAckTimeout() {
+    MainActor.assumeIsolated {
+        let fx = makeTimeoutFixture()
+        let mark = fx.sched.mark()   // watermark до действия (см. B8-1)
+        fx.session.sendText(to: 12345, text: "hi")
+        pumpMain()
+        check(fx.session.conversations[12345]?.last?.status == .sending,
+              "ack disconnect: «sending» до обрыва")
+
+        fx.ble.emitConnection(false)   // обрыв → failPendingOnDisconnect
+        pumpMain()
+        check(fx.session.conversations[12345]?.last?.status == .failed,
+              "ack disconnect: обрыв → failed (разорвано до ACK)")
+
+        // ACK-таймаут отменён — фаер no-op (статус не меняется)
+        fx.sched.fireNewerThan(mark)
+        pumpMain()
+        check(fx.session.conversations[12345]?.last?.status == .failed,
+              "ack disconnect: отменённый таймаут — статус не изменился")
+    }
+}
+runTest("B8: отмена ACK-таймаута при обрыве (failPendingOnDisconnect)") {
+    testDisconnectCancelsAckTimeout()
 }
 
 print("")

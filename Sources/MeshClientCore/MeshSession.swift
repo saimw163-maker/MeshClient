@@ -171,6 +171,10 @@ public final class MeshSession: ObservableObject {
 
     private let ble: MeshtasticTransport
     private let store: ChatStore
+    /// Планировщик отложенных задач сессии (B8: шов для тестов таймаутов —
+    /// паритет с Android DelayScheduler). Дефолт — Task.sleep на главном
+    /// акторе (прежние таймеры 1:1); в тестах — ManualScheduler.
+    private let scheduler: SessionScheduler
     private var wantConfigID: UInt32 = 0
     private var nodeInfoCount = 0
     private var configRetryTask: Task<Void, Never>?
@@ -211,9 +215,10 @@ public final class MeshSession: ObservableObject {
     private var adminRequests: [UInt32: String] = [:]
     /// packetID ожидающего ответа get_canned (корреляция ADMIN_APP-ответа)
     private var pendingCannedGet: UInt32?
-    /// Таймер ожидания ответа на get_canned (страховка: рация может не
-    /// ответить — старая прошивка без модуля; UI не должен висеть в «загрузке»)
-    private var cannedGetTimeoutTask: Task<Void, Never>?
+    /// Таймаут ожидания ответа на get_canned (страховка: рация может не
+    /// ответить — старая прошивка без модуля; UI не должен висеть в «загрузке»).
+    /// B8: canceller через SessionScheduler (шов для тестов)
+    private var cannedGetTimeoutCancel: (@MainActor () -> Void)?
     /// packetID установки быстрых сообщений (ожидание ACK/NAK в adminRequests)
     private var pendingCannedSet: UInt32?
     /// packetID ожидающего ответа get_module_config/get_config (корреляция
@@ -221,13 +226,15 @@ public final class MeshSession: ObservableObject {
     private var pendingModuleGet: (packetID: UInt32, kind: ModuleConfigKind)?
     /// Таймер ожидания ответа на get конфига модуля (страховка: рация может
     /// не ответить — UI не должен висеть в «загрузке»)
-    private var moduleGetTimeoutTask: Task<Void, Never>?
+    /// B8: canceller через SessionScheduler (шов для тестов)
+    private var moduleGetTimeoutCancel: (@MainActor () -> Void)?
     /// packetID ожидания ACK/NAK установки конфига модуля (в adminRequests)
     private var pendingModuleSet: (packetID: UInt32, kind: ModuleConfigKind)?
     /// Отложенный best-effort перезапрос модуля после ACK: прошивка может
     /// клампит значения (neighbor_info < 4 ч → 6 ч); ответ обычно приходит
     /// до перезагрузки (~7 c). При обрыве — отменяется
-    private var moduleSetRefreshTask: Task<Void, Never>?
+    /// B8: canceller через SessionScheduler (шов для тестов)
+    private var moduleSetRefreshCancel: (@MainActor () -> Void)?
     /// packetID реакции → (ключ разговора, id целевого сообщения) — доставка
     private var reactionPackets: [UInt32: (convKey: String, targetID: UInt32)] = [:]
     // MARK: Rate-limit исходящих (S9)
@@ -258,7 +265,7 @@ public final class MeshSession: ObservableObject {
     /// oversized — silence). Отменяется при ACK/NAK, сбое записи, удалении
     /// сообщения и обрыве соединения.
     private static let ackTimeoutSeconds: TimeInterval = 60
-    private var ackTimeoutTasks: [UInt32: Task<Void, Never>] = [:]
+    private var ackTimeoutTasks: [UInt32: (@MainActor () -> Void)] = [:]
     /// Лимит длины текста сообщения (UTF-8 байты). Пакет LoRa: предел текста
     /// ~215 байт (255 − 16 заголовок − накладные MeshPacket/Data); консервативный
     /// порог 200 — блокируем до отправки (oversized-пакеты прошивка игнорирует
@@ -299,9 +306,11 @@ public final class MeshSession: ObservableObject {
     /// юнит-тестов пайплайна сессии (B2: FakeTransport + изолированный
     /// ChatStore в Tests/MeshCTests), паритет с Android pipeline-тестами.
     public init(store: ChatStore = ChatStore(),
-                ble: MeshtasticTransport) {
+                ble: MeshtasticTransport,
+                scheduler: SessionScheduler = SystemSessionScheduler()) {
         self.store = store
         self.ble = ble
+        self.scheduler = scheduler
         let archive = store.load()
         conversations = archive.direct
         channelMessages = archive.channels
@@ -1254,17 +1263,13 @@ public final class MeshSession: ObservableObject {
         cannedMessagesBusy = true
         ble.send(Data(buf.prefix(n)))
         Diagnostics.log("admin: get_canned_messages packet=\(packetID) [MeshC]")
-        cannedGetTimeoutTask?.cancel()
-        cannedGetTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self, self.pendingCannedGet == packetID else { return }
-                self.pendingCannedGet = nil
-                self.cannedMessagesBusy = false
-                self.statusText = "Быстрые сообщения: рация не ответила"
-                Diagnostics.log("MeshSession: get_canned — таймаут ожидания ответа [MeshC]")
-            }
+        cannedGetTimeoutCancel?()
+        cannedGetTimeoutCancel = scheduler.schedule(after: 10) { [weak self] in
+            guard let self, self.pendingCannedGet == packetID else { return }
+            self.pendingCannedGet = nil
+            self.cannedMessagesBusy = false
+            self.statusText = "Быстрые сообщения: рация не ответила"
+            Diagnostics.log("MeshSession: get_canned — таймаут ожидания ответа [MeshC]")
         }
     }
 
@@ -1318,8 +1323,8 @@ public final class MeshSession: ObservableObject {
     /// таймаута get-запроса — список всё равно обновляем (данные валидны).
     private func applyCannedMessagesResponse(_ evt: MeshcFromRadioEvent) {
         var e = evt // изменяемая копия для C-аксессора
-        cannedGetTimeoutTask?.cancel()
-        cannedGetTimeoutTask = nil
+        cannedGetTimeoutCancel?()
+        cannedGetTimeoutCancel = nil
         pendingCannedGet = nil
         let raw = cString(Int(MESHC_MAX_CANNED_LEN)) {
             meshc_evt_canned_messages(&e, $0, Int(MESHC_MAX_CANNED_LEN))
@@ -1381,17 +1386,13 @@ public final class MeshSession: ObservableObject {
         moduleConfigBusy = true
         ble.send(Data(buf.prefix(n)))
         Diagnostics.log("admin: get_module_config \(kind.label) packet=\(packetID) [MeshC]")
-        moduleGetTimeoutTask?.cancel()
-        moduleGetTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 10_000_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self, self.pendingModuleGet?.packetID == packetID else { return }
-                self.pendingModuleGet = nil
-                self.moduleConfigBusy = false
-                self.statusText = "\(kind.label): рация не ответила"
-                Diagnostics.log("MeshSession: get_module_config \(kind.label) — таймаут ожидания ответа [MeshC]")
-            }
+        moduleGetTimeoutCancel?()
+        moduleGetTimeoutCancel = scheduler.schedule(after: 10) { [weak self] in
+            guard let self, self.pendingModuleGet?.packetID == packetID else { return }
+            self.pendingModuleGet = nil
+            self.moduleConfigBusy = false
+            self.statusText = "\(kind.label): рация не ответила"
+            Diagnostics.log("MeshSession: get_module_config \(kind.label) — таймаут ожидания ответа [MeshC]")
         }
     }
 
@@ -1663,8 +1664,8 @@ public final class MeshSession: ObservableObject {
             // Таймер гасим ТОЛЬКО для того запроса, на который пришёл ответ
             // (ревью P1.4: безусловный cancel проглатывал таймер нового get,
             // если приходил запоздалый ответ старого — busy мог зависнуть)
-            moduleGetTimeoutTask?.cancel()
-            moduleGetTimeoutTask = nil
+            moduleGetTimeoutCancel?()
+            moduleGetTimeoutCancel = nil
             pendingModuleGet = nil
             moduleConfigBusy = false
             statusText = "\(kind.label): конфигурация получена"
@@ -1692,8 +1693,8 @@ public final class MeshSession: ObservableObject {
             gpsMode: evt.pos_cfg_gps_mode == UInt32.max ? 0 : evt.pos_cfg_gps_mode)
         Diagnostics.log("admin: позиционные настройки загружены (broadcast=\(positionConfig?.positionBroadcastSecs ?? 0) c) [MeshC]")
         if pendingModuleGet?.kind == .position {
-            moduleGetTimeoutTask?.cancel()
-            moduleGetTimeoutTask = nil
+            moduleGetTimeoutCancel?()
+            moduleGetTimeoutCancel = nil
             pendingModuleGet = nil
             moduleConfigBusy = false
             statusText = "Позиционные настройки загружены"
@@ -1704,15 +1705,11 @@ public final class MeshSession: ObservableObject {
     /// клампит значения; ответ обычно приходит до перезагрузки (~7 c).
     /// При обрыве соединения отменяется (pending чистит failPendingOnDisconnect).
     private func scheduleModuleSetRefresh(_ kind: ModuleConfigKind) {
-        moduleSetRefreshTask?.cancel()
-        moduleSetRefreshTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_000_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.moduleSetRefreshTask = nil
-                self.refreshModuleConfig(kind)
-            }
+        moduleSetRefreshCancel?()
+        moduleSetRefreshCancel = scheduler.schedule(after: 3) { [weak self] in
+            guard let self else { return }
+            self.moduleSetRefreshCancel = nil
+            self.refreshModuleConfig(kind)
         }
     }
 
@@ -1969,11 +1966,11 @@ public final class MeshSession: ObservableObject {
             positionConfig = nil
             moduleConfigBusy = false
             pendingModuleGet = nil
-            moduleGetTimeoutTask?.cancel()
-            moduleGetTimeoutTask = nil
+            moduleGetTimeoutCancel?()
+            moduleGetTimeoutCancel = nil
             pendingModuleSet = nil
-            moduleSetRefreshTask?.cancel()
-            moduleSetRefreshTask = nil
+            moduleSetRefreshCancel?()
+            moduleSetRefreshCancel = nil
             // Кэш быстрых сообщений — сброс (как модульные: состояние другой
             // рации не наследуем; UI перезапросит список по требованию, P2.7)
             cannedMessages = []
@@ -3402,25 +3399,21 @@ public final class MeshSession: ObservableObject {
     /// Самоочистка при срабатывании (снимаем ссылку; если pendingAcks уже снят
     /// ACK/сбоем/удалением — молча выходим). Отменяется при ACK/NAK и обрыве.
     private func scheduleAckTimeout(_ packetID: UInt32, nodeNum: UInt32) {
-        ackTimeoutTasks[packetID]?.cancel()
-        ackTimeoutTasks[packetID] = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(Self.ackTimeoutSeconds * 1_000_000_000))
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.ackTimeoutTasks[packetID] = nil
-                guard self.pendingAcks[packetID] != nil else { return }
-                self.pendingAcks.removeValue(forKey: packetID)
-                self.updateMessageStatus(packetID, to: nodeNum, status: .failed,
-                                          note: "нет подтверждения доставки (ACK не пришёл за \(Int(Self.ackTimeoutSeconds)) с)")
-                Diagnostics.log("ack-timeout: пакет \(packetID) → !\(String(format: "%08x", nodeNum)) — нет подтверждения, failed [MeshC]")
-            }
+        ackTimeoutTasks[packetID]?()
+        ackTimeoutTasks[packetID] = scheduler.schedule(after: Self.ackTimeoutSeconds) { [weak self] in
+            guard let self else { return }
+            self.ackTimeoutTasks[packetID] = nil
+            guard self.pendingAcks[packetID] != nil else { return }
+            self.pendingAcks.removeValue(forKey: packetID)
+            self.updateMessageStatus(packetID, to: nodeNum, status: .failed,
+                                      note: "нет подтверждения доставки (ACK не пришёл за \(Int(Self.ackTimeoutSeconds)) с)")
+            Diagnostics.log("ack-timeout: пакет \(packetID) → !\(String(format: "%08x", nodeNum)) — нет подтверждения, failed [MeshC]")
         }
     }
 
     /// Отменить таймаут ACK пакета (пришёл ACK/NAK / обрыв соединения).
     private func cancelAckTimeout(_ packetID: UInt32) {
-        ackTimeoutTasks[packetID]?.cancel()
+        ackTimeoutTasks[packetID]?()
         ackTimeoutTasks[packetID] = nil
     }
 
@@ -3465,18 +3458,18 @@ public final class MeshSession: ObservableObject {
         // Быстрые сообщения: отложенные get/set уже не дождутся ответа —
         // снимаем pending-состояние и таймер (кэш списка остаётся: при
         // переподключении UI перезапросит по требованию)
-        cannedGetTimeoutTask?.cancel()
-        cannedGetTimeoutTask = nil
+        cannedGetTimeoutCancel?()
+        cannedGetTimeoutCancel = nil
         pendingCannedGet = nil
         pendingCannedSet = nil
         cannedMessagesBusy = false
         // Конфиги модулей: отложенные get/set уже не дождутся ответа —
         // снимаем pending-состояние и таймеры (кэши сбросит следующее
         // подключение: состояние другой рации не наследуем)
-        moduleGetTimeoutTask?.cancel()
-        moduleGetTimeoutTask = nil
-        moduleSetRefreshTask?.cancel()
-        moduleSetRefreshTask = nil
+        moduleGetTimeoutCancel?()
+        moduleGetTimeoutCancel = nil
+        moduleSetRefreshCancel?()
+        moduleSetRefreshCancel = nil
         pendingModuleGet = nil
         pendingModuleSet = nil
         moduleConfigBusy = false
@@ -3487,7 +3480,7 @@ public final class MeshSession: ObservableObject {
             updateMessageStatus(packetID, to: nodeNum, status: .failed, note: "соединение разорвано до ACK")
         }
         pendingAcks.removeAll()
-        for task in ackTimeoutTasks.values { task.cancel() }
+        for cancelAck in ackTimeoutTasks.values { cancelAck() }
         ackTimeoutTasks.removeAll()
         for (packetID, info) in reactionPackets {
             updateReactionStatus(convKey: info.convKey, targetPacketID: info.targetID,
