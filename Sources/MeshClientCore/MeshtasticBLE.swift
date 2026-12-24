@@ -29,7 +29,7 @@ public struct DiscoveredDevice: Identifiable, Hashable {
 ///  - ToRadio   f75c76d2-…  write (withResponse)
 ///  - FromRadio 2c55e69e-…  read (новая прошивка); legacy 8ba2bcc2-… с notify
 ///  - FromNum   ed9da18c-…  notify (сигнал "есть новые пакеты")
-final class MeshtasticBLE: NSObject {
+final class MeshtasticBLE: NSObject, MeshtasticTransport {
 
     // MARK: UUID
 

@@ -169,8 +169,8 @@ public final class MeshSession: ObservableObject {
 
     // MARK: Internals
 
-    private let ble = MeshtasticBLE()
-    private let store = ChatStore()
+    private let ble: MeshtasticTransport
+    private let store: ChatStore
     private var wantConfigID: UInt32 = 0
     private var nodeInfoCount = 0
     private var configRetryTask: Task<Void, Never>?
@@ -289,7 +289,19 @@ public final class MeshSession: ObservableObject {
     private var lastConnectedDevice: DiscoveredDevice?
     private var cancellables = Set<AnyCancellable>()
 
-    public init() {
+    /// Боевой конструктор (приложение): реальный BLE-транспорт + обычный стор.
+    public convenience init() {
+        self.init(store: ChatStore(), ble: MeshtasticBLE())
+    }
+
+    /// store/ble инъектируются (ble обязателен — дефолт с internal
+    /// MeshtasticBLE в публичной сигнатуре не выносится): шов для
+    /// юнит-тестов пайплайна сессии (B2: FakeTransport + изолированный
+    /// ChatStore в Tests/MeshCTests), паритет с Android pipeline-тестами.
+    public init(store: ChatStore = ChatStore(),
+                ble: MeshtasticTransport) {
+        self.store = store
+        self.ble = ble
         let archive = store.load()
         conversations = archive.direct
         channelMessages = archive.channels

@@ -26,8 +26,18 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     private var authorizationRequested = false
 
+    /// UNUserNotificationCenter недоступен в процессе без бандла
+    /// (CLI-тесты, dev-сборка swift run): вызовы current()/
+    /// setNotificationCategories/requestAuthorization/add могут упасть —
+    /// уведомительные пути становятся no-op. Внутри app-бандла
+    /// bundleIdentifier всегда присутствует.
+    private var notificationsUnavailable: Bool {
+        Bundle.main.bundleIdentifier == nil
+    }
+
     private override init() {
         super.init()
+        guard !notificationsUnavailable else { return }
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         // Категория с инлайн-полем «Ответить»: UNTextInputNotificationAction
@@ -48,6 +58,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     /// Запросить разрешения на уведомления (однократно, при первом подключении)
     func requestAuthorizationIfNeeded() {
+        guard !notificationsUnavailable else { return }
         guard !authorizationRequested else { return }
         authorizationRequested = true
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
@@ -63,6 +74,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// `selection` — чат, который откроется по тапу.
     func notifyIncoming(senderName: String, text: String, selection: ChatSelection,
                         totalUnread: Int) {
+        guard !notificationsUnavailable else { return }
         let content = UNMutableNotificationContent()
         content.title = senderName
         content.body = String(text.prefix(120))
@@ -86,6 +98,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// traceroute с авто-повтором может идти минуты — пользователь мог
     /// переключиться из окна приложения. Тап → панель запрошенной ноды.
     func notifyTraceroute(nodeName: String, body: String, nodeNum: UInt32) {
+        guard !notificationsUnavailable else { return }
         let content = UNMutableNotificationContent()
         content.title = nodeName
         content.body = String(body.prefix(120))
@@ -104,6 +117,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     /// панель ноды (selection в userInfo — как у сообщений, обработчик
     /// didReceive уже открывает чат/панель по selection)
     func notifyAlert(nodeName: String, body: String, nodeNum: UInt32) {
+        guard !notificationsUnavailable else { return }
         let content = UNMutableNotificationContent()
         content.title = nodeName
         content.body = String(body.prefix(120))

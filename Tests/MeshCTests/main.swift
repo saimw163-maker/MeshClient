@@ -2611,6 +2611,95 @@ runTest("Экспорт истории: CSV — заголовок, RFC 4180-э�
 runTest("Экспорт истории: HTML — экранирование спецсимволов") { testChatExportHtmlEscaping() }
 runTest("Экспорт истории: пустая история (все форматы)") { try testChatExportEmptyHistory() }
 
+// ---- B2: пайплайн сессии через FakeTransport (байты → C-ядро → сессия) ----
+// Логика macOS-сессии ранее проверялась только C-кодеком (кросс-валидация
+// выше); Android-пайплайн образцово покрыт. FakeTransport гоняет тот же
+// пайплайн без живого радио: байты → meshc_dec_from_radio → события
+// сессии → состояние. ChatStore изолирован (временный файл — реальный
+// chats.json не затрагивается).
+
+/// Тестовый транспорт: пишет исходящие и синхронно дёргает колбэки сессии.
+final class FakeTransport: MeshtasticTransport {
+    var onFromRadioData: ((Data) -> Void)?
+    var onConnectionChanged: ((Bool) -> Void)?
+    var onDiscovered: (([DiscoveredDevice]) -> Void)?
+    var onStateChanged: ((BLEState) -> Void)?
+    var onError: ((String) -> Void)?
+    var sent: [Data] = []
+
+    func start() {}
+    func startScanning() {}
+    func stopScanning() {}
+    func connect(_ device: DiscoveredDevice) {}
+    func disconnect() {}
+    func send(_ data: Data, onFailure: ((String) -> Void)?) { sent.append(data) }
+
+    func emitFromRadio(_ data: Data) { onFromRadioData?(data) }
+    func emitConnection(_ connected: Bool) { onConnectionChanged?(connected) }
+}
+
+/// Прокручивает run loop главного актора, чтобы Task { @MainActor } внутри
+/// колбэков сессии были обработаны (харнесс синхронный).
+func pumpMain(_ seconds: Double = 0.05) {
+    RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+}
+
+func testSessionPipelineFakeTransport() {
+    // Харнесс синхронный; тест запускается из top-level кода main.swift
+    // (@MainActor) — assumeIsolated привязывает тело к главному актору
+    // (MeshSession @MainActor). RunLoop-прокачка внутри обрабатывает
+    // Task { @MainActor } колбэков сессии.
+    MainActor.assumeIsolated {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meshctests-session-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        // Изолированный стор: тест не трогает реальный chats.json
+        let store = ChatStore(fileURL: tmpDir.appendingPathComponent("chats.json"))
+        let ble = FakeTransport()
+        let session = MeshSession(store: store, ble: ble)
+        pumpMain()
+
+        // 1. Подключение: сессия запрашивает конфигурацию (want_config через
+        //    транспорт — handleConnectionChanged(true) → requestConfig)
+        ble.emitConnection(true)
+        pumpMain()
+        check(!ble.sent.isEmpty, "session pipeline: подключение → want_config отправлен")
+
+        // 2. my_info → myNodeNum (FromRadio{my_info}, перехваченные pio_env-байты)
+        let myInfo = Data([0x1a, 0x15, 0x08, 0x84, 0xbf, 0xa5, 0xdd, 0x0b,
+                           0x40, 0x0c, 0x58, 0xf8, 0xeb, 0x01, 0x6a, 0x05,
+                           0x74, 0x62, 0x65, 0x61, 0x6d, 0x78, 0x6e])
+        ble.emitFromRadio(myInfo)
+        pumpMain()
+        expectEqual(session.myNodeNum, UInt32(3148439428),
+                    "session pipeline: my_info → myNodeNum")
+
+        // 3. node_info-дамп → нода в базе (FromRadio{node_info: NodeInfo{num=12345,
+        //    user{long_name="TestLong"}}}) — путь базы нод при подключении
+        let nodeInfo = Data([0x22, 0x0f,
+                             0x08, 0xb9, 0x60,                       // num=12345 (field 1)
+                             0x12, 0x0a,                             // user (field 2, LEN 10)
+                             0x12, 0x08, 0x54, 0x65, 0x73, 0x74,     // long_name="TestLong"
+                             0x4c, 0x6f, 0x6e, 0x67])
+        ble.emitFromRadio(nodeInfo)
+        pumpMain()
+        check(session.nodes[12345] != nil,
+              "session pipeline: node_info → нода в базе")
+
+        // 4. config_complete → configReady (FromRadio{7: 987654})
+        let configComplete = Data([0x38, 0x86, 0xa4, 0x3c])
+        ble.emitFromRadio(configComplete)
+        pumpMain()
+        check(session.configReady,
+              "session pipeline: config_complete → configReady")
+    }
+}
+
+runTest("Пайплайн сессии (B2): FakeTransport — подключение/my_info/node_info/config_complete") {
+    testSessionPipelineFakeTransport()
+}
+
 print("")
 print("Проверок выполнено: \(checksRun)")
 if failures.isEmpty {
