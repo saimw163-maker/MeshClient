@@ -47,6 +47,38 @@ public class MeshCBridge {
                                                             int broadcastSmartMinimumIntervalSecs,
                                                             int gpsEnGpio, int gpsMode);
     static native byte[] nativeEncodeAdminGetPositionConfig(int myNodeNum, int packetId);
+    // 17 аргументов — наиболее вероятные ошибки маршаллинга (ревью B7/G6);
+    // подписи сверены с mesh_jni.c и Kotlin-эталоном MeshCBridge.kt.
+    static native byte[] nativeEncodeAdminSetTelemetry(int myNodeNum, int packetId,
+                                                       int deviceUpdateInterval,
+                                                       int environmentUpdateInterval,
+                                                       boolean environmentMeasurementEnabled,
+                                                       boolean environmentScreenEnabled,
+                                                       boolean environmentDisplayFahrenheit,
+                                                       boolean airQualityEnabled,
+                                                       int airQualityInterval,
+                                                       boolean powerMeasurementEnabled,
+                                                       int powerUpdateInterval,
+                                                       boolean powerScreenEnabled,
+                                                       boolean healthMeasurementEnabled,
+                                                       int healthUpdateInterval,
+                                                       boolean healthScreenEnabled,
+                                                       boolean deviceTelemetryEnabled,
+                                                       boolean airQualityScreenEnabled);
+    static native byte[] nativeEncodeAdminSetExternalNotification(int myNodeNum, int packetId,
+                                                                  boolean enabled, int outputMs,
+                                                                  int output, boolean active,
+                                                                  boolean alertMessage,
+                                                                  boolean alertBell,
+                                                                  boolean usePwm,
+                                                                  int outputVibra,
+                                                                  int outputBuzzer,
+                                                                  boolean alertMessageVibra,
+                                                                  boolean alertMessageBuzzer,
+                                                                  boolean alertBellVibra,
+                                                                  boolean alertBellBuzzer,
+                                                                  int nagTimeout,
+                                                                  boolean useI2sAsBuzzer);
     static native String nativeDecodeFromRadio(byte[] bytes);
 
     static int checks = 0;
@@ -328,6 +360,181 @@ public class MeshCBridge {
         String jsonLora = nativeDecodeFromRadio(loraPacked);
         check(jsonLora != null && jsonLora.contains("\"lora_ignore_incoming\":[10,20,30]"),
                 "lora ignore_incoming packed JSON: массив [10,20,30] (P-S2)");
+
+        // 20. NODEINFO-дамп (FromRadio.node_info field 4 → JSON type 2) —
+        //     основной путь базы нод при подключении (B1/G6: событие не
+        //     было протестировано вовсе). NodeInfo{num=12345,
+        //     user{id="!a1b2c3d4", long="TestLong", short="TL", hw_model=5},
+        //     snr=7.5, last_heard=1700000000,
+        //     device_metrics{battery=87, voltage=4.1}, channel=2,
+        //     via_mqtt=false, hops_away=3}.
+        byte[] user20 = {
+                0x0A, 0x09, '!', 'a', '1', 'b', '2', 'c', '3', 'd', '4', // id (field 1)
+                0x12, 0x08, 'T', 'e', 's', 't', 'L', 'o', 'n', 'g',      // long_name (field 2)
+                0x1A, 0x02, 'T', 'L',                                     // short_name (field 3)
+                0x28, 0x05                                                // hw_model=5 (field 5)
+        };
+        byte[] devMet20 = {
+                0x08, 0x57,                                              // battery_level=87 (field 1)
+                0x15, 0x33, 0x33, (byte) 0x83, 0x40                      // voltage=4.1f (field 2, fixed32)
+        };
+        byte[] nodeInfo20 = new byte[3 + (2 + user20.length) + 5 + 5
+                + (2 + devMet20.length) + 2 + 2 + 2];
+        int p20 = 0;
+        nodeInfo20[p20++] = 0x08; nodeInfo20[p20++] = (byte) 0xB9;
+        nodeInfo20[p20++] = 0x60;                                        // num=12345 (field 1)
+        nodeInfo20[p20++] = 0x12; nodeInfo20[p20++] = (byte) user20.length;
+        System.arraycopy(user20, 0, nodeInfo20, p20, user20.length);
+        p20 += user20.length;
+        nodeInfo20[p20++] = 0x25; nodeInfo20[p20++] = 0x00; nodeInfo20[p20++] = 0x00;
+        nodeInfo20[p20++] = (byte) 0xF0; nodeInfo20[p20++] = 0x40;       // snr=7.5 (fixed32)
+        nodeInfo20[p20++] = 0x2D; nodeInfo20[p20++] = 0x00;
+        nodeInfo20[p20++] = (byte) 0xF1; nodeInfo20[p20++] = 0x53;
+        nodeInfo20[p20++] = 0x65;                                        // last_heard (fixed32)
+        nodeInfo20[p20++] = 0x32; nodeInfo20[p20++] = (byte) devMet20.length;
+        System.arraycopy(devMet20, 0, nodeInfo20, p20, devMet20.length);
+        p20 += devMet20.length;
+        nodeInfo20[p20++] = 0x38; nodeInfo20[p20++] = 0x02;              // channel=2 (field 7)
+        nodeInfo20[p20++] = 0x40; nodeInfo20[p20++] = 0x00;              // via_mqtt=false (field 8)
+        nodeInfo20[p20++] = 0x48; nodeInfo20[p20++] = 0x03;              // hops_away=3 (field 9)
+        byte[] fr20 = new byte[2 + nodeInfo20.length];
+        fr20[0] = 0x22; fr20[1] = (byte) nodeInfo20.length;              // FromRadio.node_info (field 4)
+        System.arraycopy(nodeInfo20, 0, fr20, 2, nodeInfo20.length);
+        String json20 = nativeDecodeFromRadio(fr20);
+        check(json20 != null && json20.contains("\"type\":2")
+                        && json20.contains("\"node_num\":12345")
+                        && json20.contains("\"long_name\":\"TestLong\"")
+                        && json20.contains("\"short_name\":\"TL\"")
+                        && json20.contains("\"user_id\":\"!a1b2c3d4\"")
+                        && json20.contains("\"channel\":2")
+                        && json20.contains("\"snr\":7.50")
+                        && json20.contains("\"last_heard\":1700000000")
+                        && json20.contains("\"hops_away\":3")
+                        && json20.contains("\"via_mqtt\":false")
+                        && json20.contains("\"battery_level\":87")
+                        && json20.contains("\"voltage\":4.100")
+                        && json20.contains("\"hw_model\":5"),
+                "node_info дамп JSON: type 2 + все поля (B1/G6)");
+
+        // 21. Канальный дамп (FromRadio.channel field 10 → JSON type 3)
+        //     (B1/G6). Channel{index=2, settings{psk=[AA,BB], name="TestChan"},
+        //     role=3} — маппинг сверен с channel.proto: Channel{index=1,
+        //     settings=2, role=3}, ChannelSettings{channelNum=1, psk=2, name=3}.
+        byte[] settings21 = {
+                0x12, 0x02, (byte) 0xAA, (byte) 0xBB,                    // psk (field 2)
+                0x1A, 0x08, 'T', 'e', 's', 't', 'C', 'h', 'a', 'n'       // name (field 3)
+        };
+        byte[] channel21 = new byte[2 + (2 + settings21.length) + 2];
+        channel21[0] = 0x08; channel21[1] = 0x02;                        // index=2 (field 1)
+        channel21[2] = 0x12; channel21[3] = (byte) settings21.length;    // settings (field 2)
+        System.arraycopy(settings21, 0, channel21, 4, settings21.length);
+        channel21[4 + settings21.length] = 0x18;                         // role=3 (field 3)
+        channel21[5 + settings21.length] = 0x03;
+        byte[] fr21 = new byte[2 + channel21.length];
+        fr21[0] = 0x52; fr21[1] = (byte) channel21.length;               // FromRadio.channel (field 10)
+        System.arraycopy(channel21, 0, fr21, 2, channel21.length);
+        String json21 = nativeDecodeFromRadio(fr21);
+        check(json21 != null && json21.contains("\"type\":3")
+                        && json21.contains("\"ch_index\":2")
+                        && json21.contains("\"ch_role\":3")
+                        && json21.contains("\"ch_name\":\"TestChan\"")
+                        && json21.contains("\"ch_psk\":\"aabb\""),
+                "channel JSON: type 3 + index/role/name/psk (B1/G6)");
+
+        // 22. Конфиг-дамп (FromRadio.config field 5 → JSON type 5) (B1/G6):
+        //     PositionConfig{broadcast_secs=3600, smart=true, fixed=true} +
+        //     LoRaConfig{use_preset, preset=12, region=25, hop=7, tx_enabled,
+        //     tx_power=17, ignore_incoming UNPACKED [10,20]} — varint-форма
+        //     (packed-форму покрывает тест 19; декодер принимает обе).
+        byte[] pos22 = {0x08, (byte) 0x90, 0x1C, 0x10, 0x01, 0x18, 0x01};
+        byte[] lora22 = {
+                0x08, 0x01,                       // use_preset=true (field 1)
+                0x10, 0x0C,                       // modem_preset=12 (field 2)
+                0x38, 0x19,                       // region=25 (field 7)
+                0x40, 0x07,                       // hop_limit=7 (field 8)
+                0x48, 0x01,                       // tx_enabled=true (field 9)
+                0x50, 0x11,                       // tx_power=17 (field 10)
+                (byte) 0xB8, 0x06, 0x0A,          // ignore_incoming=10 (field 103, unpacked)
+                (byte) 0xB8, 0x06, 0x14           // ignore_incoming=20 (field 103, unpacked)
+        };
+        byte[] config22 = new byte[(2 + pos22.length) + (2 + lora22.length)];
+        config22[0] = 0x12; config22[1] = (byte) pos22.length;           // Config.position (field 2)
+        System.arraycopy(pos22, 0, config22, 2, pos22.length);
+        config22[2 + pos22.length] = 0x32;
+        config22[3 + pos22.length] = (byte) lora22.length;               // Config.lora (field 6)
+        System.arraycopy(lora22, 0, config22, 4 + pos22.length, lora22.length);
+        byte[] fr22 = new byte[2 + config22.length];
+        fr22[0] = 0x2A; fr22[1] = (byte) config22.length;                // FromRadio.config (field 5)
+        System.arraycopy(config22, 0, fr22, 2, config22.length);
+        String json22 = nativeDecodeFromRadio(fr22);
+        check(json22 != null && json22.contains("\"type\":5")
+                        && json22.contains("\"pos_cfg_present\":true")
+                        && json22.contains("\"pos_cfg_broadcast_secs\":3600")
+                        && json22.contains("\"pos_cfg_smart_enabled\":true")
+                        && json22.contains("\"pos_cfg_fixed_position\":true")
+                        && json22.contains("\"position_fixed\":1")
+                        && json22.contains("\"lora_use_preset\":true")
+                        && json22.contains("\"lora_modem_preset\":12")
+                        && json22.contains("\"lora_region\":25")
+                        && json22.contains("\"lora_hop_limit\":7")
+                        && json22.contains("\"lora_tx_enabled\":true")
+                        && json22.contains("\"lora_tx_power\":17")
+                        && json22.contains("\"lora_ignore_incoming\":[10,20]"),
+                "config JSON: type 5 + position/lora-секции (B1/G6)");
+
+        // 23. Metadata (FromRadio.metadata field 13 → JSON type 6):
+        //     firmware_version (B1/G6).
+        byte[] fw23 = "2.7.26.54e0d8d".getBytes();
+        byte[] meta23 = new byte[2 + fw23.length];
+        meta23[0] = 0x0A; meta23[1] = (byte) fw23.length;                // firmware_version (field 1)
+        System.arraycopy(fw23, 0, meta23, 2, fw23.length);
+        byte[] fr23 = new byte[2 + meta23.length];
+        fr23[0] = 0x6A; fr23[1] = (byte) meta23.length;                  // FromRadio.metadata (field 13)
+        System.arraycopy(meta23, 0, fr23, 2, meta23.length);
+        String json23 = nativeDecodeFromRadio(fr23);
+        check(json23 != null && json23.contains("\"type\":6")
+                        && json23.contains("\"firmware_version\":\"2.7.26.54e0d8d\""),
+                "metadata JSON: type 6 + firmware_version (B1/G6)");
+
+        // 24. config_complete_id (FromRadio field 7 varint → JSON type 4)
+        //     (B1/G6): конец дампа конфигурации.
+        byte[] fr24 = {0x38, (byte) 0x86, (byte) 0xA4, 0x3C};            // 987654
+        String json24 = nativeDecodeFromRadio(fr24);
+        check(json24 != null && json24.contains("\"type\":4")
+                        && json24.contains("\"config_complete_id\":987654"),
+                "config_complete JSON: type 4 + id (B1/G6)");
+
+        // 25. SetTelemetry через JNI (B7: 17 аргументов — маршаллинг
+        //     наиболее вероятных ошибок; подписи ранее сверялись только
+        //     вручную). Golden: AdminMessage{35: ModuleConfig{6:
+        //     TelemetryConfig{...}}} — поля по возрастанию, false/zero
+        //     опущены (proto3 omission): 08901c 10880e 1801 3001 388407
+        //     5801 60901c 7001.
+        byte[] tel25 = nativeEncodeAdminSetTelemetry(42, 201, 3600, 1800,
+                true, false, false, true, 900, false, 0, false,
+                true, 3600, false, true, false);
+        check(tel25 != null && tel25.length > 0, "set_telemetry encoded");
+        if (tel25 != null) {
+            byte[] fr25 = wrapAsFromRadio(tel25);
+            String json25 = fr25 != null ? nativeDecodeFromRadio(fr25) : null;
+            check(json25 != null && json25.contains("\"is_admin_response\":true")
+                            && json25.contains("9a0216321408901c10880e18013001388407580160901c7001"),
+                    "set_telemetry admin JSON: golden TelemetryConfig (B7)");
+        }
+
+        // 26. SetExternalNotification через JNI (B7: 17 аргументов).
+        //     Golden: AdminMessage{35: ModuleConfig{3: ExtNotif{...}}}:
+        //     0801 10f403 1803 2001 2801 4001 4802 5001 6801 701e.
+        byte[] ext26 = nativeEncodeAdminSetExternalNotification(42, 202, true, 500, 3,
+                true, true, false, false, 1, 2, true, false, false, true, 30, false);
+        check(ext26 != null && ext26.length > 0, "set_external_notification encoded");
+        if (ext26 != null) {
+            byte[] fr26 = wrapAsFromRadio(ext26);
+            String json26 = fr26 != null ? nativeDecodeFromRadio(fr26) : null;
+            check(json26 != null && json26.contains("\"is_admin_response\":true")
+                            && json26.contains("9a02171a15080110f4031803200128014001480250016801701e"),
+                    "set_external_notification admin JSON: golden ExtNotif (B7)");
+        }
 
         System.out.println();
         System.out.println("Проверок выполнено: " + checks);
