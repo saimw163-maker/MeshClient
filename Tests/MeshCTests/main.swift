@@ -2392,6 +2392,153 @@ func testChatStoreDebouncedSave() throws {
     check(fresh.load().unread["node:1"] == 9, "ChatStore: flushNow() записывает на диск")
 }
 
+// ---- Миграция chats.json → SQLite (ROADMAP 1.0.0 п.2, этап A3) ----
+// JSON пишется руками (ChatArchive internal — вне модуля): повторяет формат
+// старой версии (ключи = имена свойств Codable, опциональные поля опущены,
+// даты ISO8601, статусы — строковые rawValue).
+
+func testChatStoreMigrationFromJSON() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("MeshClientTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let fileURL = dir.appendingPathComponent("chats.json")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let json = """
+    {
+      "direct": {
+        "100": [
+          {"packetID": 42, "fromNode": 100, "text": "privet", "date": "2023-11-14T22:13:20Z", "isIncoming": true, "status": "delivered", "channelIndex": 0},
+          {"packetID": 43, "fromNode": 0, "text": "otvet", "date": "2023-11-14T22:14:00Z", "isIncoming": false, "status": "sending", "channelIndex": 0, "replyID": 42}
+        ]
+      },
+      "channels": {
+        "0": [
+          {"packetID": 44, "fromNode": 300, "text": "kanal", "date": "2023-11-14T22:15:00Z", "isIncoming": true, "status": "delivered", "channelIndex": 0, "latitude": 55.75, "longitude": 37.61, "altitude": 200}
+        ]
+      },
+      "reactions": {
+        "node:100": [
+          {"emoji": "👍", "fromNode": 200, "packetID": 45, "date": "2023-11-14T22:16:00Z", "status": "delivered"}
+        ]
+      },
+      "unread": {"node:100": 3},
+      "nodeFavorites": ["100"],
+      "knownNodes": [100, 200, 300],
+      "nodeNotes": {"100": "sosed"},
+      "manualPosition": {"latitude": 55.7558, "longitude": 37.6173, "altitude": 200},
+      "alertsEnabled": false,
+      "batteryAlertThreshold": 30
+    }
+    """
+    try json.write(to: fileURL, atomically: true, encoding: .utf8)
+
+    // Первый load() — миграция: JSON → SQLite + переименование в .migrated
+    let store = ChatStore(fileURL: fileURL)
+    let loaded = store.load()
+    check(loaded.direct[100]?.count == 2, "миграция: 2 личных сообщения")
+    check(loaded.direct[100]?.first?.text == "privet", "миграция: текст")
+    check(loaded.direct[100]?.first?.packetID == 42, "миграция: packetID")
+    check(loaded.direct[100]?.first?.date == Date(timeIntervalSince1970: 1_700_000_000),
+          "миграция: дата (ISO8601 → Date)")
+    check(loaded.direct[100]?.dropFirst().first?.replyID == 42, "миграция: replyID")
+    check(loaded.direct[100]?.dropFirst().first?.status == .sending, "миграция: статус")
+    check(loaded.channels[0]?.first?.text == "kanal", "миграция: сообщение канала")
+    check(loaded.channels[0]?.first?.latitude == 55.75, "миграция: геопозиция широта")
+    check(loaded.channels[0]?.first?.altitude == 200, "миграция: геопозиция высота")
+    check(loaded.reactions["node:100"]?.count == 1, "миграция: реакция")
+    check(loaded.reactions["node:100"]?.first?.emoji == "👍", "миграция: эмодзи реакции")
+    check(loaded.unread["node:100"] == 3, "миграция: непрочитанные")
+    check(loaded.nodePrefs.favorites == [UInt32(100)], "миграция: избранное")
+    check(loaded.knownNodes == [UInt32(100), 200, 300], "миграция: известные ноды")
+    check(loaded.nodePrefs.notes[100] == "sosed", "миграция: заметка")
+    check(loaded.manualPosition?.latitude == 55.7558, "миграция: ручная позиция")
+    check(loaded.alertsEnabled == false, "миграция: настройка алертов")
+    check(loaded.batteryAlertThreshold == 30, "миграция: порог батареи")
+
+    // JSON переименован в .migrated (резерв сохранён, не удалён)
+    let migrated = dir.appendingPathComponent("chats.json.migrated")
+    check(FileManager.default.fileExists(atPath: migrated.path), "миграция: JSON → .migrated")
+    check(!FileManager.default.fileExists(atPath: fileURL.path), "миграция: исходный JSON исчез")
+
+    // «Рестарт»: новый ChatStore читает из SQLite (миграция не повторяется)
+    let fresh = ChatStore(fileURL: fileURL)
+    let reloaded = fresh.load()
+    check(reloaded.direct[100]?.count == 2, "миграция: данные живут после рестарта")
+    check(reloaded.unread["node:100"] == 3, "миграция: непрочитанные после рестарта")
+    check(FileManager.default.fileExists(atPath: migrated.path), "миграция: .migrated-резерв на месте")
+}
+
+func testChatStoreMigrationLegacyFormat() throws {
+    // Старый формат: плоский [String(nodeNum): [ChatMessage]] → читается как direct
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("MeshClientTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let fileURL = dir.appendingPathComponent("chats.json")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let json = """
+    {"100": [{"packetID": 7, "fromNode": 100, "text": "legacy", "date": "2023-01-01T00:00:00Z", "isIncoming": true, "status": "delivered", "channelIndex": 0}]}
+    """
+    try json.write(to: fileURL, atomically: true, encoding: .utf8)
+
+    let store = ChatStore(fileURL: fileURL)
+    let loaded = store.load()
+    check(loaded.direct[100]?.first?.text == "legacy", "миграция legacy: плоский формат → direct")
+    check(loaded.direct[100]?.first?.packetID == 7, "миграция legacy: packetID")
+}
+
+func testChatStoreSQLiteRoundTrip() throws {
+    // Полный round-trip через SQLite (без JSON): сообщения со всеми полями,
+    // реакции, несколько чатов — save → load → идентичное состояние
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("MeshClientTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let fileURL = dir.appendingPathComponent("chats.json")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let store = ChatStore(fileURL: fileURL)
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    let msgGeo = ChatMessage(packetID: 10, fromNode: 5, text: "📍 точка", date: date,
+                             isIncoming: true, status: .failed, channelIndex: 0,
+                             replyID: nil, latitude: 55.75, longitude: 37.61, altitude: 120)
+    let msgPlain = ChatMessage(packetID: 11, fromNode: 0, text: "quote, \"text\"", date: date,
+                               isIncoming: false, status: .sending, channelIndex: 0, replyID: 10)
+    store.save(direct: [5: [msgGeo, msgPlain]], channels: [2: [msgPlain]],
+               reactions: ["node:5": [Reaction(emoji: "👍", fromNode: 5, packetID: 12,
+                                               date: date, status: .delivered)]],
+               unread: ["node:5": 2, "chan:2": 1],
+               prefs: NodePrefs(favorites: [5], ignored: [7], muted: [9], notes: [5: "нода"]),
+               manualPosition: ManualPosition(latitude: 1.5, longitude: 2.5),
+               showChannelPositions: true, channelMuted: [2],
+               alertsEnabled: false, batteryAlertThreshold: 42, notHeardAlertHours: 12,
+               knownNodes: [5, 7, 9])
+    store.flushNow()
+
+    let fresh = ChatStore(fileURL: fileURL)
+    let l = fresh.load()
+    check(l.direct[5]?.count == 2, "sqlite round-trip: 2 личных")
+    check(l.direct[5]?.first?.text == "📍 точка", "sqlite round-trip: emoji-текст")
+    check(l.direct[5]?.first?.status == .failed, "sqlite round-trip: статус failed")
+    check(l.direct[5]?.first?.latitude == 55.75, "sqlite round-trip: lat")
+    check(l.direct[5]?.first?.altitude == 120, "sqlite round-trip: alt")
+    check(l.direct[5]?.dropFirst().first?.replyID == 10, "sqlite round-trip: replyID")
+    check(l.direct[5]?.dropFirst().first?.text == "quote, \"text\"", "sqlite round-trip: кавычки/запятые в тексте")
+    check(l.channels[2]?.count == 1, "sqlite round-trip: канал")
+    check(l.reactions["node:5"]?.first?.emoji == "👍", "sqlite round-trip: реакция")
+    check(l.unread == ["node:5": 2, "chan:2": 1], "sqlite round-trip: непрочитанные")
+    check(l.nodePrefs.favorites == [5] && l.nodePrefs.ignored == [7] && l.nodePrefs.muted == [9],
+          "sqlite round-trip: наборы нод")
+    check(l.nodePrefs.notes[5] == "нода", "sqlite round-trip: заметка")
+    check(l.manualPosition == ManualPosition(latitude: 1.5, longitude: 2.5),
+          "sqlite round-trip: ручная позиция (без alt)")
+    check(l.showChannelPositions, "sqlite round-trip: showChannelPositions")
+    check(l.mutedChannels == [2], "sqlite round-trip: заглушённые каналы")
+    check(l.alertsEnabled == false && l.batteryAlertThreshold == 42 && l.notHeardAlertHours == 12,
+          "sqlite round-trip: настройки алертов")
+    check(l.knownNodes == [5, 7, 9], "sqlite round-trip: известные ноды")
+}
+
 // ---- Экспорт истории чатов (фича «Экспорт истории чатов»: JSON/CSV/HTML) ----
 
 /// Фиксированная дата для детерминированного вывода (2023-11-14T22:13:20Z)
@@ -2605,6 +2752,9 @@ runTest("ChatStore: персист заглушённых каналов") { try
 runTest("ChatStore: персист настроек алертов нод") { try testChatStoreAlertSettingsPersistence() }
 runTest("ChatStore: персист известных нод (алерт «появилась»)") { try testChatStoreKnownNodesPersistence() }
 runTest("ChatStore: debounce save + flushNow") { try testChatStoreDebouncedSave() }
+runTest("ChatStore: миграция chats.json → SQLite (полный формат)") { try testChatStoreMigrationFromJSON() }
+runTest("ChatStore: миграция legacy-формата (плоский → direct)") { try testChatStoreMigrationLegacyFormat() }
+runTest("ChatStore: SQLite round-trip (сообщения/реакции/настройки)") { try testChatStoreSQLiteRoundTrip() }
 runTest("Экспорт истории: makeSnapshot (имена нод/каналов, фолбэки)") { testChatExportMakeSnapshot() }
 runTest("Экспорт истории: JSON — структура, own/reply/геопозиция, порядок чатов") { try testChatExportJsonStructure() }
 runTest("Экспорт истории: CSV — заголовок, RFC 4180-экранирование") { testChatExportCsvEscaping() }

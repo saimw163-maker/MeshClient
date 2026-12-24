@@ -24,7 +24,10 @@ let package = Package(
         .target(
             name: "MeshClientCore",
             dependencies: ["MeshC"],
-            swiftSettings: [.swiftLanguageMode(.v5)]
+            swiftSettings: [.swiftLanguageMode(.v5)],
+            // SQLite (ROADMAP 1.0.0 п.2: chats.json → SQLite): системная
+            // libsqlite3 macOS — хранилище истории чатов ChatStore.
+            linkerSettings: [.linkedLibrary("sqlite3")],
         ),
         // C-ядро протокола Meshtastic + ARM64 asm varint ("машинный" остров)
         .target(
