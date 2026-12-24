@@ -2036,6 +2036,286 @@ static void test_lora_ignore_incoming_packed(void) {
     CHECK(evt.lora_ignore_incoming[3] == 400, "ignore_incoming cap: [3]=400");
 }
 
+/* ------------------------------------------------------------------ */
+/* LoRa round-trip decode→encode copy-modify-send (находка G2)        */
+/* ------------------------------------------------------------------ */
+/* Полный LoRaConfig декодируется (ранее аттестованы были 3 поля из 21),
+   копируется в MeshcAdminLora (с двумя изменениями), кодируется через
+   meshc_enc_admin_set_lora, секция LoRaConfig извлекается из
+   полученного AdminMessage{34: Config{6: ...}} и декодируется заново:
+   неизменённые поля должны сохраниться, изменённые — принять новые
+   значения. Это конвенция copy-modify-send клиента (редактор LoRa
+   отправляет полную секцию); баг класса P-S2 (тихая потеря поля при
+   перезаписи секции — ignore_incoming уже терялся) не должен
+   повториться незамеченным. */
+static void test_lora_roundtrip_copy_modify_send(void) {
+    MeshcFromRadioEvent evt1, evt2, evt3;
+    uint8_t lora[96], toRadio[320], fr[320];
+    MeshcWriter lw;
+    float freqOff = 0.5f, ovrFreq = 869.525f;
+    uint32_t freqBits, ovrBits;
+
+    memcpy(&freqBits, &freqOff, 4);
+    memcpy(&ovrBits, &ovrFreq, 4);
+
+    /* 1. Полный LoRaConfig на проводе (все поля, ненулевые значения) */
+    meshc_writer_init(&lw, lora, sizeof(lora));
+#define PUT_LORA_VARINT(field, value) do { \
+        meshc_writer_put_tag(&lw, (uint32_t)(field), MESHC_WIRE_VARINT); \
+        meshc_writer_put_varint(&lw, (uint64_t)(value)); \
+    } while (0)
+    PUT_LORA_VARINT(1, 1);     /* use_preset */
+    PUT_LORA_VARINT(2, 12);    /* modem_preset */
+    PUT_LORA_VARINT(3, 3);     /* bandwidth */
+    PUT_LORA_VARINT(4, 11);    /* spread_factor */
+    PUT_LORA_VARINT(5, 5);     /* coding_rate */
+    meshc_writer_put_tag(&lw, 6, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&lw, freqBits);            /* frequency_offset */
+    PUT_LORA_VARINT(7, 25);    /* region */
+    PUT_LORA_VARINT(8, 7);     /* hop_limit */
+    PUT_LORA_VARINT(9, 1);     /* tx_enabled */
+    PUT_LORA_VARINT(10, 17);   /* tx_power */
+    PUT_LORA_VARINT(11, 1);    /* channel_num */
+    PUT_LORA_VARINT(12, 1);    /* override_duty_cycle */
+    PUT_LORA_VARINT(13, 1);    /* sx126x_rx_boosted_gain */
+    meshc_writer_put_tag(&lw, 14, MESHC_WIRE_FIXED32);
+    meshc_writer_put_fixed32(&lw, ovrBits);             /* override_frequency */
+    PUT_LORA_VARINT(15, 1);    /* pa_fan_disabled */
+    PUT_LORA_VARINT(103, 111); /* ignore_incoming (unpacked-форма) */
+    PUT_LORA_VARINT(103, 222);
+    PUT_LORA_VARINT(103, 333);
+    PUT_LORA_VARINT(104, 1);   /* ignore_mqtt */
+    PUT_LORA_VARINT(105, 1);   /* config_ok_to_mqtt */
+    PUT_LORA_VARINT(106, 2);   /* fem_lna_mode */
+    PUT_LORA_VARINT(107, 1);   /* serial_hal_only */
+    PUT_LORA_VARINT(108, 1);   /* transparent_mode */
+#undef PUT_LORA_VARINT
+
+    CHECK(decode_lora_body(lora, lw.len, &evt1), "roundtrip: полная секция декодирована");
+
+    /* 2. Все поля первого декода (G2: раньше аттестованы были 3 из 21) */
+    CHECK(evt1.lora_use_preset, "roundtrip: use_preset");
+    CHECK(evt1.lora_modem_preset == 12, "roundtrip: modem_preset");
+    CHECK(evt1.lora_bandwidth == 3, "roundtrip: bandwidth");
+    CHECK(evt1.lora_spread_factor == 11, "roundtrip: spread_factor");
+    CHECK(evt1.lora_coding_rate == 5, "roundtrip: coding_rate");
+    {
+        uint32_t got;
+        memcpy(&got, &evt1.lora_frequency_offset, 4);
+        CHECK(got == freqBits, "roundtrip: frequency_offset (побитово)");
+    }
+    CHECK(evt1.lora_region == 25, "roundtrip: region");
+    CHECK(evt1.lora_hop_limit == 7, "roundtrip: hop_limit");
+    CHECK(evt1.lora_tx_enabled, "roundtrip: tx_enabled");
+    CHECK(evt1.lora_tx_power == 17, "roundtrip: tx_power");
+    CHECK(evt1.lora_channel_num == 1, "roundtrip: channel_num");
+    CHECK(evt1.lora_override_duty_cycle, "roundtrip: override_duty_cycle");
+    CHECK(evt1.lora_sx126x_rx_boosted_gain, "roundtrip: sx126x_rx_boosted_gain");
+    {
+        uint32_t got;
+        memcpy(&got, &evt1.lora_override_frequency, 4);
+        CHECK(got == ovrBits, "roundtrip: override_frequency (побитово)");
+    }
+    CHECK(evt1.lora_pa_fan_disabled, "roundtrip: pa_fan_disabled");
+    CHECK(evt1.lora_ignore_incoming_count == 3, "roundtrip: ignore_incoming count");
+    CHECK(evt1.lora_ignore_incoming[0] == 111, "roundtrip: ignore_incoming[0]");
+    CHECK(evt1.lora_ignore_incoming[1] == 222, "roundtrip: ignore_incoming[1]");
+    CHECK(evt1.lora_ignore_incoming[2] == 333, "roundtrip: ignore_incoming[2]");
+    CHECK(evt1.lora_ignore_mqtt, "roundtrip: ignore_mqtt");
+    CHECK(evt1.lora_config_ok_to_mqtt, "roundtrip: config_ok_to_mqtt");
+    CHECK(evt1.lora_fem_lna_mode == 2, "roundtrip: fem_lna_mode");
+    CHECK(evt1.lora_serial_hal_only, "roundtrip: serial_hal_only");
+    CHECK(evt1.lora_transparent_mode, "roundtrip: transparent_mode");
+
+    /* 3. Copy-modify: MeshcAdminLora из события + два изменения
+       (hop_limit 7→5, ignore_incoming[0] 111→999) */
+    MeshcAdminLora l;
+    memset(&l, 0, sizeof(l));
+    l.packet_id = 777;
+    l.my_node_num = 42;
+    l.use_preset = evt1.lora_use_preset;
+    l.modem_preset = (uint32_t)evt1.lora_modem_preset;
+    l.bandwidth = evt1.lora_bandwidth;
+    l.spread_factor = evt1.lora_spread_factor;
+    l.coding_rate = evt1.lora_coding_rate;
+    l.frequency_offset = evt1.lora_frequency_offset;
+    l.region = (uint32_t)evt1.lora_region;
+    l.hop_limit = 5;                    /* изменение: 7 → 5 */
+    l.tx_enabled = evt1.lora_tx_enabled;
+    l.tx_power = evt1.lora_tx_power;
+    l.channel_num = evt1.lora_channel_num;
+    l.override_duty_cycle = evt1.lora_override_duty_cycle;
+    l.sx126x_rx_boosted_gain = evt1.lora_sx126x_rx_boosted_gain;
+    l.override_frequency = evt1.lora_override_frequency;
+    l.pa_fan_disabled = evt1.lora_pa_fan_disabled;
+    l.ignore_mqtt = evt1.lora_ignore_mqtt;
+    l.serial_hal_only = evt1.lora_serial_hal_only;
+    l.transparent_mode = evt1.lora_transparent_mode;
+    l.fem_lna_mode = evt1.lora_fem_lna_mode;
+    l.config_ok_to_mqtt = evt1.lora_config_ok_to_mqtt;
+    uint32_t ii[3] = {999, 222, 333};   /* изменение: 111 → 999 */
+    l.ignore_incoming = ii;
+    l.ignore_incoming_count = 3;
+
+    /* 4. Кодируем (set_config → Config{lora} → AdminMessage{34} → ToRadio) */
+    size_t n = meshc_enc_admin_set_lora(toRadio, sizeof(toRadio), &l);
+    CHECK(n > 0, "roundtrip: set_lora закодирован");
+    if (n == 0) return;
+
+    /* 5. ToRadio→FromRadio (tag 0x0A→0x12, остальное не меняется) →
+       декод: MESH_PACKET с AdminMessage-payload */
+    memcpy(fr, toRadio, n);
+    CHECK(fr[0] == 0x0A, "roundtrip: ToRadio tag");
+    fr[0] = 0x12;
+    CHECK(meshc_dec_from_radio(fr, n, &evt2), "roundtrip: закодированный пакет декодирован");
+    CHECK(evt2.type == MESHC_EVT_MESH_PACKET && evt2.pkt_portnum == 6,
+          "roundtrip: ADMIN_APP-пакет");
+
+    /* 6. Извлекаем LoRaConfig из AdminMessage{34: Config{6: ...}} */
+    const uint8_t *loraBody = NULL;
+    size_t loraLen = 0;
+    MeshcReader r;
+    meshc_reader_init(&r, evt2.pkt_payload, evt2.pkt_payload_len);
+    while (meshc_reader_has_more(&r) && loraBody == NULL) {
+        uint32_t f, w;
+        if (!meshc_reader_read_tag(&r, &f, &w)) break;
+        if (f == 34 && w == MESHC_WIRE_LEN) {
+            size_t cn = 0;
+            const uint8_t *cp = meshc_reader_read_bytes(&r, &cn);
+            if (cp == NULL) break;
+            MeshcReader cr;
+            meshc_reader_init(&cr, cp, cn);
+            while (meshc_reader_has_more(&cr) && loraBody == NULL) {
+                uint32_t cf, cw;
+                if (!meshc_reader_read_tag(&cr, &cf, &cw)) break;
+                if (cf == 6 && cw == MESHC_WIRE_LEN) {
+                    loraBody = meshc_reader_read_bytes(&cr, &loraLen);
+                } else if (!meshc_reader_skip_field(&cr, cw)) {
+                    break;
+                }
+            }
+        } else if (!meshc_reader_skip_field(&r, w)) {
+            break;
+        }
+    }
+    CHECK(loraBody != NULL, "roundtrip: секция LoRaConfig извлечена");
+    if (loraBody == NULL) return;
+
+    /* 7. Ре-декод и сравнение: неизменённые поля сохранены,
+       изменённые — приняли новые значения */
+    CHECK(decode_lora_body(loraBody, loraLen, &evt3), "roundtrip: ре-декод");
+    CHECK(evt3.lora_use_preset, "roundtrip→2: use_preset сохранён");
+    CHECK(evt3.lora_modem_preset == 12, "roundtrip→2: modem_preset сохранён");
+    CHECK(evt3.lora_bandwidth == 3, "roundtrip→2: bandwidth сохранён");
+    CHECK(evt3.lora_spread_factor == 11, "roundtrip→2: spread_factor сохранён");
+    CHECK(evt3.lora_coding_rate == 5, "roundtrip→2: coding_rate сохранён");
+    {
+        uint32_t got;
+        memcpy(&got, &evt3.lora_frequency_offset, 4);
+        CHECK(got == freqBits, "roundtrip→2: frequency_offset сохранён");
+    }
+    CHECK(evt3.lora_region == 25, "roundtrip→2: region сохранён");
+    CHECK(evt3.lora_hop_limit == 5, "roundtrip→2: hop_limit изменён (7→5)");
+    CHECK(evt3.lora_tx_enabled, "roundtrip→2: tx_enabled сохранён");
+    CHECK(evt3.lora_tx_power == 17, "roundtrip→2: tx_power сохранён");
+    CHECK(evt3.lora_channel_num == 1, "roundtrip→2: channel_num сохранён");
+    CHECK(evt3.lora_override_duty_cycle, "roundtrip→2: override_duty_cycle сохранён");
+    CHECK(evt3.lora_sx126x_rx_boosted_gain, "roundtrip→2: sx126x_rx_boosted_gain сохранён");
+    {
+        uint32_t got;
+        memcpy(&got, &evt3.lora_override_frequency, 4);
+        CHECK(got == ovrBits, "roundtrip→2: override_frequency сохранён");
+    }
+    CHECK(evt3.lora_pa_fan_disabled, "roundtrip→2: pa_fan_disabled сохранён");
+    CHECK(evt3.lora_ignore_incoming_count == 3, "roundtrip→2: ignore_incoming count");
+    CHECK(evt3.lora_ignore_incoming[0] == 999, "roundtrip→2: ignore_incoming[0] изменён (111→999)");
+    CHECK(evt3.lora_ignore_incoming[1] == 222, "roundtrip→2: ignore_incoming[1] сохранён");
+    CHECK(evt3.lora_ignore_incoming[2] == 333, "roundtrip→2: ignore_incoming[2] сохранён");
+    CHECK(evt3.lora_ignore_mqtt, "roundtrip→2: ignore_mqtt сохранён");
+    CHECK(evt3.lora_config_ok_to_mqtt, "roundtrip→2: config_ok_to_mqtt сохранён");
+    CHECK(evt3.lora_fem_lna_mode == 2, "roundtrip→2: fem_lna_mode сохранён");
+    CHECK(evt3.lora_serial_hal_only, "roundtrip→2: serial_hal_only сохранён");
+    CHECK(evt3.lora_transparent_mode, "roundtrip→2: transparent_mode сохранён");
+}
+
+/* ------------------------------------------------------------------ */
+/* G1: fuzz повреждённого входа + структурные коррапции                */
+/* ------------------------------------------------------------------ */
+/* Мутации валидных событий (случайные байты, обрезки) не должны ронять
+   декодер: любой исход (отказ или событие) корректен, краш/зависание —
+   нет. Плюс структурные кейсы из ревью: пустой вход (G10), LEN >
+   буфера, несовпадение wire-типа. Детерминированный PRNG — падение
+   воспроизводимо. В CI прогоняется также под ASan+UBSan (джоба
+   core-c). Битые варинты внутри packed-блока покрывает
+   test_lora_ignore_incoming_packed (кейс 4). */
+static void test_corrupted_input_fuzz(void) {
+    MeshcFromRadioEvent evt;
+    uint64_t seed = 0x9E3779B97F4A7C15ULL;
+    uint8_t buf[64];
+
+    /* Базовые валидные события для мутаций */
+    uint8_t baseA[4] = {0x38, 0x86, 0xA4, 0x3C};            /* config_complete_id */
+    uint8_t baseB[6] = {0x6A, 0x04, 0x0A, 0x02, '2', '7'}; /* metadata "27" */
+    uint8_t baseC[32];                                      /* config{lora: packed} */
+    size_t baseCLen;
+    {
+        uint8_t packed[2] = {0x07, 0x08};
+        uint8_t lora[8], cfg[16];
+        MeshcWriter lw, cw, fw;
+        meshc_writer_init(&lw, lora, sizeof(lora));
+        meshc_writer_put_message(&lw, 103, packed, 2);      /* LoRaConfig{103 packed} */
+        meshc_writer_init(&cw, cfg, sizeof(cfg));
+        meshc_writer_put_message(&cw, 6, lora, lw.len);     /* Config{lora} */
+        meshc_writer_init(&fw, baseC, sizeof(baseC));
+        meshc_writer_put_message(&fw, 5, cfg, cw.len);      /* FromRadio{config} */
+        baseCLen = fw.len;
+    }
+
+    const uint8_t *bases[3] = {baseA, baseB, baseC};
+    size_t baseLens[3] = {sizeof(baseA), sizeof(baseB), baseCLen};
+    int refusals = 0, accepts = 0;
+
+#define NEXT_RAND() ((unsigned)((seed = seed * 6364136223846793005ULL \
+                                 + 1442695040888963407ULL) >> 33))
+    for (int iter = 0; iter < 30000; iter++) {
+        int bi = (int)(NEXT_RAND() % 3);
+        size_t len = baseLens[bi];
+        memcpy(buf, bases[bi], len);
+        /* иногда — обрезка хвоста (len остаётся ≥ 1) */
+        if ((NEXT_RAND() & 3) == 0 && len > 1) {
+            len -= 1 + (size_t)(NEXT_RAND() % (len - 1));
+        }
+        /* 1–3 мутации случайных байтов */
+        int muts = 1 + (int)(NEXT_RAND() % 3);
+        for (int m = 0; m < muts; m++) {
+            size_t pos = NEXT_RAND() % len;
+            uint8_t val = (uint8_t)NEXT_RAND();
+            buf[pos] = val;
+        }
+        /* Любой исход корректен: краш/зависание — провал (ловится
+         * ASan/таймаутом), поэтому сама проверка — факт завершения */
+        if (meshc_dec_from_radio(buf, len, &evt)) accepts++;
+        else refusals++;
+    }
+#undef NEXT_RAND
+    CHECK(refusals > 0, "fuzz: мутации дают отказы (декодер валидирует)");
+    CHECK(accepts > 0, "fuzz: часть мутаций остаётся валидной (фаззер не тривиален)");
+
+    /* G10: пустой вход — валидный NONE-событие (декодер не отказывает) */
+    CHECK(meshc_dec_from_radio((const uint8_t *)"", 0, &evt)
+                  && evt.type == MESHC_EVT_NONE,
+          "fuzz: пустой вход → NONE (G10)");
+    /* LEN > буфера — отказ (read_bytes → NULL → строгий стиль) */
+    uint8_t overLen[3] = {0x1A, 0x7F, 0x01}; /* field 3 (my_info) LEN=127 */
+    CHECK(!meshc_dec_from_radio(overLen, 3, &evt), "fuzz: LEN > буфера → отказ");
+    /* Не совпадение wire-типа: field 7 (config_complete_id) как LEN */
+    uint8_t badWire[3] = {0x3A, 0x01, 0x00};
+    CHECK(!meshc_dec_from_radio(badWire, 3, &evt), "fuzz: field 7 LEN вместо VARINT → отказ");
+    /* Обрыв варинта в начале (бит продолжения, конец буфера) */
+    uint8_t cutVarint[1] = {0x80};
+    CHECK(!meshc_dec_from_radio(cutVarint, 1, &evt), "fuzz: обрыв варинта → отказ");
+}
+
 int main(void) {
     printf("MeshCCtests: pure-C прогон ядра MeshC (host/Android)\n");
     test_varint_golden();
@@ -2053,6 +2333,8 @@ int main(void) {
     test_canned_messages();
     test_module_config();
     test_lora_ignore_incoming_packed();
+    test_lora_roundtrip_copy_modify_send();
+    test_corrupted_input_fuzz();
     test_telemetry_decode();
     test_traceroute_decode();
     test_position_message();

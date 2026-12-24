@@ -40,6 +40,24 @@ jobs:
           clang -c Sources/MeshC/src/mesh_proto.c -ISources/MeshC/include -o build-meshc/mesh_proto.x86_64.o
           nm build-meshc/mesh_proto.x86_64.o | grep varint
           echo "OK: asm-guard сработал (varint-символов в x86_64-объекте: 0), C-фолбэк на месте"
+      - name: Санитайзеры (ASan+UBSan) — прогон C-тестов (находка G1/B3)
+        # Fuzz повреждённого входа (test_corrupted_input_fuzz: 30000 мутаций
+        # валидных событий + структурные коррапции) под ASan+UBSan — слепая
+        # зона G1: декодер новых путей (AdminMessage/секции) не проверялся
+        # на битом входе. Linux-раннер исполняется всегда (в отличие от
+        # macOS-джоб — см. комментарий swift-джобы).
+        run: |
+          clang -std=c11 -O1 -g -fsanitize=address,undefined \
+            -fno-sanitize-recover=all -fno-omit-frame-pointer \
+            -ISources/MeshC/include \
+            Sources/MeshC/src/mesh_proto.c \
+            Sources/MeshC/src/mesh_codec.c \
+            Sources/MeshC/src/mesh_varint_asm.S \
+            Tests/MeshCCtests/main.c \
+            -o build-meshc/meshc_ctests_asan
+          ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            ./build-meshc/meshc_ctests_asan
     # (macOS-ветка cmake/ctest намеренно убрана: C-ядро на macOS проверяется
     #  сборкой MeshClientCore/MeshC в swift-джобе ниже — через SPM, с asm-островом)
 
