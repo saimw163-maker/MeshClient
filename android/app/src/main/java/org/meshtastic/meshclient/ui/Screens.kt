@@ -6,6 +6,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -717,6 +718,8 @@ private fun ChannelEditorDialog(
                                 if (showPsk) "скрыть" else "показать",
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                softWrap = false,
                             )
                         }
                     },
@@ -748,15 +751,26 @@ private fun ChannelEditorDialog(
                                 Button(
                                     onClick = { role = r },
                                     modifier = Modifier.weight(1f),
+                                    // Компактные отступы + одна строка: на
+                                    // узком диалоге «Secondary»/«Отключён»
+                                    // не переносятся (ручной тест 25.12)
+                                    contentPadding = PaddingValues(
+                                        horizontal = 8.dp, vertical = 6.dp),
                                 ) {
-                                    Text(label, fontSize = 12.sp)
+                                    Text(label, fontSize = 12.sp, maxLines = 1,
+                                         softWrap = false,
+                                         overflow = TextOverflow.Ellipsis)
                                 }
                             } else {
                                 OutlinedButton(
                                     onClick = { role = r },
                                     modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(
+                                        horizontal = 8.dp, vertical = 6.dp),
                                 ) {
-                                    Text(label, fontSize = 12.sp)
+                                    Text(label, fontSize = 12.sp, maxLines = 1,
+                                         softWrap = false,
+                                         overflow = TextOverflow.Ellipsis)
                                 }
                             }
                         }
