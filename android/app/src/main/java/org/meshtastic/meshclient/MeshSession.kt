@@ -349,6 +349,10 @@ class MeshSession(
                 // ещё до подключения к рации; дамп node_info при подключении
                 // обновляет их (порт macOS MeshSession init)
                 archive.nodes?.let { nodes.putAll(it) }
+                // Конфигурация каналов из БД (0.13.1): имена/роли без PSK —
+                // список каналов доступен до подключения; при подключении
+                // очищается (новый дамп — паритет с nodes)
+                archive.channelInfos?.let { channels.putAll(it) }
             }
         }
     }
@@ -618,6 +622,10 @@ class MeshSession(
                 // видны ноды двух mesh-сетей (ревью 0.11.0, finding 3).
                 nodes.clear()
                 requestConfig()
+                // Конфигурация каналов — сброс (паритет с nodes: дамп новой
+                // рации наполнит заново; записи из БД живут только до
+                // подключения, pskKnown=false)
+                channels.clear()
                 scheduleConfigRetry()
                 // Офлайн-очередь (0.13.0 §2): сообщения, набранные без связи,
                 // уходят при подключении (rate gate S9 применится на flush)
@@ -3468,6 +3476,10 @@ class MeshSession(
                 archive.showChannelPositions = showChannelPositions
                 // Снимок нод (имена/позиции/lastHeard) — порт macOS persist nodes
                 archive.nodes = nodes.toMap()
+                // Конфигурация каналов — только при готовом конфиге (во время
+                // дампа/после обрыва таблицу channels не трогаем: сохранённые
+                // записи переживают переподключение — порт macOS persist)
+                archive.channelInfos = if (configReady) channels.toMap() else null
                 s.save(archive)
             }
         }

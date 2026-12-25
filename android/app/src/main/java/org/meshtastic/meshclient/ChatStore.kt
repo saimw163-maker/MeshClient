@@ -70,6 +70,11 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
         /** Снимок нод (имена/позиции/lastHeard) для таблицы nodes; null —
             при save() таблицу nodes не трогать (паритет с macOS save(nodes: nil)) */
         var nodes: Map<UInt, MeshNode>? = null
+        /** Конфигурация каналов (idx → ChannelInfo; имена/роли/uplink — БЕЗ
+         *  PSK, 0.13.1) для таблицы channels; null — при save() таблицу
+         *  channels не трогать (порт macOS save(channelInfos: nil)). Сессия
+         *  передаёт только при configReady */
+        var channelInfos: Map<Int, ChannelInfo>? = null
     }
 
     // ---- Даты: ISO8601 UTC (зеркало macOS; старый JSON хранил epoch millis) ----
@@ -102,8 +107,8 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
     /** Версия схемы — якорь для будущих ALTER TABLE-миграций
      *  (PRAGMA user_version; ревью 0.11.0, finding 5).
      *  v2 — FTS5-глобальный поиск (0.13.0 §4); v3 — персист телеметрии
-     *  (0.13.0 §5). */
-    private val schemaVersion = 3
+     *  (0.13.0 §5); v4 — конфигурация каналов без PSK (0.13.1). */
+    private val schemaVersion = 4
 
     private fun ensureSchema() {
         if (schemaInstalled) return
@@ -200,8 +205,19 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
                     "ch2_current REAL, ch3_voltage REAL, ch3_current REAL)")
             backend.exec(
                 "CREATE INDEX IF NOT EXISTS idx_telemetry_node ON telemetry_samples(node_num, ts)")
-            // Якорь версии для будущих миграций (ревью 0.11.0, finding 5)
-            backend.exec("PRAGMA user_version = $schemaVersion")
+            // Версия ступени (не schemaVersion!): каждая миграция ставит свою
+            // версию — иначе следующий блок (< 4) пропустился бы и таблица
+            // channels не создалась бы (баг 25.12: 13 падений ChatStoreTest)
+            backend.exec("PRAGMA user_version = 3")
+        }
+        if (readUserVersion() < 4) {
+            // Конфигурация каналов без PSK (0.13.1): имена/роли для списка
+            // каналов до подключения (паттерн таблицы nodes, 0.11.0)
+            backend.exec(
+                "CREATE TABLE IF NOT EXISTS channels (" +
+                    "idx INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', " +
+                    "role INTEGER NOT NULL DEFAULT 0, uplink INTEGER NOT NULL DEFAULT 1)")
+            backend.exec("PRAGMA user_version = 4")
         }
     }
 
@@ -540,6 +556,17 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
         for ((idx, msgs) in archive.channels) {
             for (m in msgs) insertMessage("chan:$idx", m)
         }
+        // Конфигурация каналов (0.13.1): полная замена при non-null
+        // (порт macOS writeChannelInfosLocked); PSK не персистится
+        archive.channelInfos?.let { infos ->
+            backend.exec("DELETE FROM channels")
+            for ((idx, ch) in infos) {
+                backend.run(
+                    "INSERT OR REPLACE INTO channels (idx, name, role, uplink) VALUES (?,?,?,?)",
+                    listOf(idx.toLong(), ch.name, ch.roleRaw.toLong(),
+                        if (ch.uplinkEnabled) 1L else 0L))
+            }
+        }
         for ((key, rs) in archive.reactions) {
             for (r in rs) insertReaction(key, r)
         }
@@ -700,6 +727,22 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
             nodesMap[num] = node
         }
         archive.nodes = nodesMap
+        // Конфигурация каналов (0.13.1): имена/роли без PSK — список каналов
+        // доступен до подключения (паттерн nodes); pskKnown=false до
+        // следующего config-дампа (PSK-аудит по этим каналам молчит)
+        val channelMap = mutableMapOf<Int, ChannelInfo>()
+        backend.query(
+            "SELECT idx, name, role, uplink FROM channels ORDER BY idx", emptyList()) { row ->
+            val idx = (row[0] as? Long)?.toInt() ?: return@query
+            channelMap[idx] = ChannelInfo(
+                index = idx,
+                name = row[1] as? String ?: "",
+                uplinkEnabled = ((row[3] as? Long) ?: 1L) != 0L,
+                roleRaw = (row[2] as? Long)?.toInt() ?: 0,
+                pskKnown = false,
+            )
+        }
+        archive.channelInfos = channelMap
         return archive
     }
 

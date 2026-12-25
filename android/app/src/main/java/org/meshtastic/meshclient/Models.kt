@@ -191,15 +191,22 @@ data class ChannelInfo(
     val roleRaw: Int = 0,
     val pskSize: Int = 0,
     val psk: ByteArray = ByteArray(0),
+    /** PSK известен (пришёл из config-дампа рации). false — канал
+     *  восстановлен из БД (имена/роли персистятся без PSK — 0.13.1):
+     *  PSK-аудит молчит, иначе ложное «без шифрования» (порт macOS
+     *  ChannelInfo.pskKnown) */
+    val pskKnown: Boolean = true,
 ) {
     val isDisabled: Boolean get() = roleRaw == 0
     val isPrimary: Boolean get() = roleRaw == 1
 
     override fun equals(other: Any?): Boolean =
         this === other || (other is ChannelInfo && index == other.index &&
-            name == other.name && roleRaw == other.roleRaw && psk.contentEquals(other.psk))
+            name == other.name && roleRaw == other.roleRaw && psk.contentEquals(other.psk) &&
+            pskKnown == other.pskKnown)
 
-    override fun hashCode(): Int = 31 * (31 * index + name.hashCode()) + roleRaw
+    override fun hashCode(): Int = 31 * (31 * (31 * index + name.hashCode()) + roleRaw) +
+        pskKnown.hashCode()
 }
 
 /** PSK-аудит канала (0.13.0 §1) — паритет с macOS PskAudit: классификация
@@ -230,8 +237,10 @@ object PskAuditCheck {
     }
 }
 
-/** Предупреждение о типе ключа канала (порт ChannelInfo.pskWarning macOS). */
-fun ChannelInfo.pskWarning(): String? = PskAuditCheck.warning(psk)
+/** Предупреждение о типе ключа канала (порт ChannelInfo.pskWarning macOS);
+ *  null — свой ключ ИЛИ PSK неизвестен (канал из БД без PSK — 0.13.1). */
+fun ChannelInfo.pskWarning(): String? =
+    if (pskKnown) PskAuditCheck.warning(psk) else null
 
 /** Tapback-реакция (порт Reaction) */
 data class Reaction(

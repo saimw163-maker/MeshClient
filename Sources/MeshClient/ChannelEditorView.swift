@@ -117,7 +117,9 @@ struct ChannelEditorView: View {
     private var pskAuditWarning: String? {
         switch mode {
         case .edit(let info):
-            return PskAudit.warning(info.psk)
+            // pskWarning учитывает pskKnown: канал из БД (без PSK, 0.13.1)
+            // не даёт ложного «без шифрования»
+            return info.pskWarning
         case .create:
             let trimmed = pskText.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty { return nil }

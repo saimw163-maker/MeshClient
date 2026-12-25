@@ -79,6 +79,10 @@ public struct LoadedArchive {
     public var notHeardAlertEnabled = true
     /// Номера нод, замеченные за все сессии (алерт «нода появилась»)
     public var knownNodes: Set<UInt32> = []
+    /// Конфигурация каналов (имена/роли/uplink — без PSK, 0.13.1): каналы
+    /// последнего полного config-дампа; pskKnown=false (восстановлены без
+    /// ключа до следующего дампа)
+    public var channelInfos: [ChannelInfo] = []
     /// Восстановленная ручная позиция (nil — не задавалась/сброшена)
     public var manualPosition: ManualPosition? = nil
     /// Восстановленная настройка показа позиционных рассылок каналов
@@ -110,6 +114,9 @@ public final class ChatStore {
     private var pendingArchive: ChatArchive?
     /// Ноды для отложенной записи (nil — таблицу nodes не трогать)
     private var pendingNodes: [MeshNode]?
+    /// Отложенная запись конфигурации каналов (nil — таблицу channels не
+    /// трогать; сессия передаёт только при configReady — см. save())
+    private var pendingChannelInfos: [ChannelInfo]?
     private var pendingWrite: DispatchWorkItem?
     private var db: OpaquePointer?
 
@@ -348,6 +355,18 @@ public final class ChatStore {
             """)
                 && dbExec("CREATE INDEX IF NOT EXISTS idx_telemetry_node ON telemetry_samples(node_num, ts)")
                 && dbExec("PRAGMA user_version = 3")
+            if !ok { return false }
+        }
+        if version < 4 {
+            // Конфигурация каналов без PSK (0.13.1): имена/роли для списка
+            // каналов до подключения (паттерн таблицы nodes, 0.11.0)
+            let ok = dbExec("""
+                CREATE TABLE IF NOT EXISTS channels (
+                    idx INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL DEFAULT '',
+                    role INTEGER NOT NULL DEFAULT 0,
+                    uplink INTEGER NOT NULL DEFAULT 1)
+            """) && dbExec("PRAGMA user_version = 4")
             if !ok { return false }
         }
         return true
@@ -847,7 +866,8 @@ public final class ChatStore {
                      knownNodes: Set<UInt32> = [],
                      notifyAboutNewNodes: Bool = true,
                      notHeardAlertEnabled: Bool = true,
-                     nodes: [MeshNode]? = nil) {
+                     nodes: [MeshNode]? = nil,
+                     channelInfos: [ChannelInfo]? = nil) {
         var archive = ChatArchive()
         archive.direct = Dictionary(uniqueKeysWithValues: direct.map { (String($0.key), $0.value) })
         archive.channels = Dictionary(uniqueKeysWithValues: channels.map { (String($0.key), $0.value) })
@@ -873,13 +893,17 @@ public final class ChatStore {
             self.pendingWrite?.cancel()
             self.pendingArchive = archive
             self.pendingNodes = nodes
+            self.pendingChannelInfos = channelInfos
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.pendingWrite = nil
                 self.pendingArchive = nil
                 let nodesSnapshot = self.pendingNodes
                 self.pendingNodes = nil
-                self.writeToDisk(archive, nodes: nodesSnapshot)
+                let channelInfosSnapshot = self.pendingChannelInfos
+                self.pendingChannelInfos = nil
+                self.writeToDisk(archive, nodes: nodesSnapshot,
+                                 channelInfos: channelInfosSnapshot)
             }
             self.pendingWrite = work
             self.queue.asyncAfter(deadline: .now() + Self.saveDebounceInterval, execute: work)
@@ -899,13 +923,16 @@ public final class ChatStore {
             pendingArchive = nil
             let nodesSnapshot = pendingNodes
             pendingNodes = nil
-            writeToDisk(archive, nodes: nodesSnapshot)
+            let channelInfosSnapshot = pendingChannelInfos
+            pendingChannelInfos = nil
+            writeToDisk(archive, nodes: nodesSnapshot, channelInfos: channelInfosSnapshot)
         }
     }
 
     /// Записать архив в SQLite (транзакционная полная замена); nodes —
     /// аналогично полной заменой таблицы nodes (nil — таблицу не трогать)
-    private func writeToDisk(_ archive: ChatArchive, nodes: [MeshNode]? = nil) {
+    private func writeToDisk(_ archive: ChatArchive, nodes: [MeshNode]? = nil,
+                             channelInfos: [ChannelInfo]? = nil) {
         if loadFailed {
             Diagnostics.log("ChatStore: запись пропущена — предыдущая load() упала, полная замена стёрла бы БД (защита от потери данных)")
             return
@@ -916,11 +943,30 @@ public final class ChatStore {
         if let nodes {
             ok = writeNodesLocked(nodes) && ok
         }
+        if let channelInfos {
+            ok = writeChannelInfosLocked(channelInfos) && ok
+        }
         if ok {
             dbExec("COMMIT")
         } else {
             dbExec("ROLLBACK")
         }
+    }
+
+    /// Полная замена конфигурации каналов (под транзакцией): idx/name/role/
+    /// uplink — БЕЗ PSK (0.13.1): ключи в БД не кладём; pskKnown при
+    /// восстановлении=false до следующего config-дампа
+    private func writeChannelInfosLocked(_ channelInfos: [ChannelInfo]) -> Bool {
+        var ok = dbExec("DELETE FROM channels")
+        for ch in channelInfos {
+            ok = dbRun("INSERT OR REPLACE INTO channels (idx, name, role, uplink) VALUES (?,?,?,?)") { stmt in
+                bindInt(stmt, 1, Int64(ch.index))
+                bindText(stmt, 2, ch.name)
+                bindInt(stmt, 3, Int64(ch.roleRaw))
+                bindInt(stmt, 4, ch.uplinkEnabled ? 1 : 0)
+            } && ok
+        }
+        return ok
     }
 
     /// Полная замена содержимого (вызывается под открытой транзакцией):
@@ -1075,6 +1121,18 @@ public final class ChatStore {
             node.longitude = colDouble(stmt, 4)
             node.altitude = colInt(stmt, 5).flatMap { Int32(exactly: $0) }
             loaded.nodes[n] = node
+        }
+        // Конфигурация каналов (0.13.1): имена/роли без PSK — список каналов
+        // доступен до подключения (паттерн nodes); pskKnown=false до
+        // следующего config-дампа (PSK-аудит по этим каналам молчит)
+        dbQuery("SELECT idx, name, role, uplink FROM channels ORDER BY idx") { stmt in
+            guard let idx = colInt(stmt, 0), let i = Int32(exactly: idx) else { return }
+            let ch = ChannelInfo(index: i,
+                                 name: colText(stmt, 1) ?? "",
+                                 uplinkEnabled: (colInt(stmt, 3) ?? 1) != 0,
+                                 roleRaw: Int32(colInt(stmt, 2) ?? 0),
+                                 pskSize: 0, psk: Data(), pskKnown: false)
+            loaded.channelInfos.append(ch)
         }
         return loaded
     }

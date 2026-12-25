@@ -3270,6 +3270,31 @@ func testChatStoreFtsAndTelemetry() throws {
     other.battery = 50
     store.addTelemetrySample(other)
     check(store.telemetrySamples(nodeNum: 8).count == 1, "telemetry: другие ноды не затронуты")
+
+    // Конфигурация каналов (0.13.1): имена/роли без PSK — round-trip
+    store.save(direct: [7: [msg(1, 7, "привет")]], channels: [:],
+               reactions: [:], unread: [:], prefs: NodePrefs(),
+               channelInfos: [
+                   ChannelInfo(index: 0, name: "LongFast", uplinkEnabled: true, roleRaw: 1),
+                   ChannelInfo(index: 1, name: "Samara", uplinkEnabled: true, roleRaw: 2,
+                               pskSize: 1, psk: Data([0x01])),
+               ])
+    store.flushNow()
+    let store2 = ChatStore(fileURL: tmpDir.appendingPathComponent("chats.json"))
+    let archive2 = store2.load()
+    check(archive2.channelInfos.count == 2, "channels: round-trip 2 записи")
+    let ch1 = archive2.channelInfos.first { $0.index == 1 }
+    check(ch1?.name == "Samara", "channels: имя восстановлено")
+    check(ch1?.roleRaw == 2, "channels: роль восстановлена")
+    check(ch1?.psk.isEmpty == true, "channels: PSK не персистится")
+    check(ch1?.pskKnown == false, "channels: pskKnown=false")
+    check(ch1?.pskWarning == nil, "channels: нет предупреждения при неизвестном PSK")
+    // save с channelInfos=nil не стирает таблицу (дамп/обрыв — таблицы не трогаем)
+    store.save(direct: [7: [msg(2, 7, "текст")]], channels: [:],
+               reactions: [:], unread: [:], prefs: NodePrefs())
+    store.flushNow()
+    let archive3 = ChatStore(fileURL: tmpDir.appendingPathComponent("chats.json")).load()
+    check(archive3.channelInfos.count == 2, "channels: nil не стирает таблицу")
 }
 runTest("ChatStore (0.13.0 §4/§5): FTS5-поиск + персист телеметрии — паритет с Android") {
     try testChatStoreFtsAndTelemetry()

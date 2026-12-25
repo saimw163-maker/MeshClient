@@ -300,4 +300,50 @@ class ChatStoreTest {
         store.addTelemetrySample(ChatStore.TelemetrySample(nodeNum = 8u, ts = 1u, kind = 1))
         assertEquals(1, store.telemetrySamples(8u).size)
     }
+
+    // ---- Конфигурация каналов (0.13.1): имена/роли без PSK ----
+
+    @Test
+    fun testChannelInfosRoundTrip() {
+        val file = File(tempDir.root, "chats.json")
+        val store = jdbcChatStore(file)
+        val archive = ChatStore.Archive()
+        archive.direct[7u] = mutableListOf(message(1u, "привет"))
+        archive.channelInfos = mapOf(
+            0 to ChannelInfo(index = 0, name = "LongFast", roleRaw = 1),
+            1 to ChannelInfo(index = 1, name = "Samara", roleRaw = 2,
+                pskSize = 1, psk = byteArrayOf(1)),
+        )
+        store.save(archive)
+
+        val loaded = jdbcChatStore(file).load()
+        val infos = loaded.channelInfos ?: emptyMap()
+        assertEquals(2, infos.size)
+        assertEquals("LongFast", infos[0]?.name)
+        assertEquals(1, infos[0]?.roleRaw)
+        assertEquals("Samara", infos[1]?.name)
+        // PSK не персистится (0.13.1): пусто + pskKnown=false
+        assertEquals(0, infos[1]?.psk?.size)
+        assertFalse(infos[1]?.pskKnown ?: true)
+        // Для канала с неизвестным PSK предупреждение молчит (без ложного
+        // «без шифрования»)
+        assertNull(infos[1]?.pskWarning())
+    }
+
+    @Test
+    fun testChannelInfosNullDoesNotEraseTable() {
+        val file = File(tempDir.root, "chats.json")
+        val store = jdbcChatStore(file)
+        val archive = ChatStore.Archive()
+        archive.channelInfos = mapOf(
+            0 to ChannelInfo(index = 0, name = "Samara", roleRaw = 1))
+        store.save(archive)
+        // save с channelInfos=null (во время дампа/после обрыва) не стирает
+        // таблицу — сохранённые записи переживают переподключение
+        val archive2 = ChatStore.Archive()
+        archive2.direct[7u] = mutableListOf(message(2u, "текст"))
+        store.save(archive2)
+        val loaded = jdbcChatStore(file).load()
+        assertEquals("Samara", loaded.channelInfos?.get(0)?.name)
+    }
 }

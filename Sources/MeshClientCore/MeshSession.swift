@@ -354,6 +354,10 @@ public final class MeshSession: ObservableObject {
         // Ноды с известными позициями из БД (таблица nodes) — доступны ещё
         // до подключения к рации; дамп node_info при подключении обновляет их
         nodes = archive.nodes
+        // Конфигурация каналов из БД (0.13.1): имена/роли без PSK — список
+        // каналов доступен до подключения; при подключении очищается (новый
+        // дамп — паритет с nodes: состояние другой рации не наследуем)
+        channels = Dictionary(uniqueKeysWithValues: archive.channelInfos.map { ($0.index, $0) })
 
         // Выделение в sidebar отдельно от правой панели:
         // .node → подсветить ноду; .map → сохранить подсветку ноды;
@@ -2051,6 +2055,10 @@ public final class MeshSession: ObservableObject {
             configPacketsReceived = 0
             nodeInfoCount = 0
             nodes.removeAll()
+            // Конфигурация каналов — сброс (паритет с nodes: дамп новой
+            // рации наполнит заново; восстановленные из БД записи — только
+            // до подключения, pskKnown=false)
+            channels.removeAll()
             deviceInfo = DeviceInfo(name: connectedDeviceName ?? "Meshtastic",
                                     connectedAt: Date())
             bluetoothInfo = nil
@@ -3649,7 +3657,11 @@ public final class MeshSession: ObservableObject {
                    knownNodes: knownNodes,
                    notifyAboutNewNodes: notifyAboutNewNodes,
                    notHeardAlertEnabled: notHeardAlertEnabled,
-                   nodes: Array(nodes.values))
+                   nodes: Array(nodes.values),
+                   // Конфигурация каналов — только при готовом конфиге
+                   // (во время дампа/после обрыва таблицу channels не трогаем:
+                   // сохранённые записи переживают переподключение, 0.13.1)
+                   channelInfos: configReady ? Array(channels.values) : nil)
     }
 
     // MARK: Непрочитанные

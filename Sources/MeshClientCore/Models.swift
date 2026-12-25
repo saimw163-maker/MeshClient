@@ -237,6 +237,10 @@ public struct ChannelInfo: Hashable {
     public let pskSize: Int
     /// Полный PSK канала (для редактирования)
     public let psk: Data
+    /// PSK известен (пришёл из config-дампа рации). false — канал восстановлен
+    /// из БД (имена/роли персистятся без PSK — 0.13.1): PSK-аудит молчит,
+    /// иначе ложное «без шифрования» для канала с неизвестным ключом
+    public let pskKnown: Bool
 
     public var isDisabled: Bool { roleRaw == 0 }
     public var isPrimary: Bool { roleRaw == 1 }
@@ -247,13 +251,14 @@ public struct ChannelInfo: Hashable {
     }
 
     public init(index: Int32, name: String, uplinkEnabled: Bool, roleRaw: Int32,
-                pskSize: Int = 0, psk: Data = Data()) {
+                pskSize: Int = 0, psk: Data = Data(), pskKnown: Bool = true) {
         self.index = index
         self.name = name
         self.uplinkEnabled = uplinkEnabled
         self.roleRaw = roleRaw
         self.pskSize = pskSize
         self.psk = psk
+        self.pskKnown = pskKnown
     }
 }
 
@@ -296,7 +301,9 @@ public extension ChannelInfo {
     /// Классификация PSK канала (0.13.0 §1)
     var pskAudit: PskAudit { PskAudit.audit(psk) }
     /// Предупреждение о типе ключа (nil — свой ключ)
-    var pskWarning: String? { PskAudit.warning(psk) }
+    /// Предупреждение о типе ключа; nil — свой ключ ИЛИ PSK неизвестен
+    /// (канал из БД без PSK — 0.13.1: ложное «без шифрования» недопустимо)
+    var pskWarning: String? { pskKnown ? PskAudit.warning(psk) : nil }
 }
 
 /// Вручную заданная позиция своей ноды.
