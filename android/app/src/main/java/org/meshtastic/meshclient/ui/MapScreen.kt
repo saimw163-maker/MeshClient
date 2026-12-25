@@ -343,53 +343,18 @@ fun MapScreen(
     }
 
     Column(Modifier.fillMaxSize()) {
-        // Сводка своей ноды + кнопки — ДВЕ СТРОКИ. Ручной тест 25.12: кнопка
-        // «📤 Позиции» в одном Row с текстовым Column(weight 1f) сжимала тот
-        // до ~65dp → текст переносился на ~30 строк → заголовок вытянулся на
-        // ~1950px → weight(1f) карты схлопывался в 0 — карта невидима
-        // (MapView 0,0-1080,0 в дампе views). Теперь текст на всю ширину
-        // (кнопки его не сжимают никогда), кнопки — отдельная строка.
+        // Кнопки — единая строка по правому краю; сводка своей ноды убрана
+        // по запросу (25.12) — карте достаётся больше места. Справочно:
+        // кнопка в Row с текстовым Column(weight 1f) сжимала текст до ~65dp
+        // → заголовок ~1950px → weight(1f) карты схлопывался в 0 (MapView
+        // 0,0-1080,0; ручной тест 25.12). Текстового соседа нет — сжимать
+        // нечего, высота заголовка компактна и стабильна.
         Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Text(
-                    "Моя нода: ${ownNode?.displayName ?: "—"}",
-                    fontSize = 13.sp,
-                )
-                if (ownNode != null && ownNode.hasValidPosition) {
-                    Text(
-                        String.format(
-                            java.util.Locale.US,
-                            "%.5f, %.5f",
-                            ownNode.latitude!!,
-                            ownNode.longitude!!,
-                        ),
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.secondary,
-                    )
-                }
-                Text(
-                    if (heardOnly) "Нод в эфире (за час): ${nodesWithGeo.size}"
-                    else "Нод с позицией: ${nodesWithGeo.size}",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.outline,
-                )
-                // Легенда маршрута трассировки (фича 2.4; паритет с
-                // overlay на macOS MapView): число hop-ов и сколько
-                // пропущено в геометрии (нет позиции)
-                traceRoute?.let {
-                    Text(
-                        TraceRoutePath.legend(it.hopCount, it.missingCount),
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.secondary,
-                    )
-                }
-                Spacer(Modifier.height(6.dp))
-                // Кнопки — отдельная строка (выравнивание по правому краю)
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 // Режим «В эфире» (паритет с macOS MapView: переключатель на
                 // карте — фильтр слышимых за час + зелёные трассы от своей ноды)
                 Button(
@@ -425,7 +390,6 @@ fun MapScreen(
                     enabled = nodesWithGeo.isNotEmpty(),
                 ) {
                     Text("📤 Позиции", fontSize = 13.sp)
-                }
                 }
             }
         }
