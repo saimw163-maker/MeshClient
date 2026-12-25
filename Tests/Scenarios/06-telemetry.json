@@ -1,0 +1,11 @@
+{
+  "name": "06-telemetry",
+  "description": "Входящая TELEMETRY_APP (device+env): метрики ноды в снапшоте",
+  "my_node_num": 3148439428,
+  "on_want_config": [
+    {"type": "my_info", "node_num": 3148439428, "reboot_count": 12, "device_id_hex": "aabbccdd", "nodedb_count": 2},
+    {"type": "node_info", "node_num": 999, "long_name": "Тест-нода", "short_name": "TN", "user_id": "!deadbeef", "lat": 53.24431, "lon": 50.18583, "alt": 150, "snr": 8.5, "battery": 87, "voltage": 4.05, "hops_away": 1, "channel": 0},
+    {"type": "config_complete", "id": "want_config"},
+    {"type": "packet", "from": 999, "to": "my", "channel": 0, "id": 61, "portnum": "telemetry", "tel_time": 2000, "tel_device": {"battery": 55, "voltage": 3.9, "uptime_seconds": 100}, "tel_env": {"temperature": 21.5, "humidity": 48.25}}
+  ]
+}

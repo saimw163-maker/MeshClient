@@ -1,0 +1,12 @@
+{
+  "name": "07-traceroute",
+  "description": "Входящий TRACEROUTE_APP: маршрут ноды [to, route..., from] в снапшоте",
+  "my_node_num": 3148439428,
+  "on_want_config": [
+    {"type": "my_info", "node_num": 3148439428, "reboot_count": 12, "device_id_hex": "aabbccdd", "nodedb_count": 2},
+    {"type": "node_info", "node_num": 999, "long_name": "Тест-нода", "short_name": "TN", "user_id": "!deadbeef", "lat": 53.24431, "lon": 50.18583, "alt": 150, "snr": 8.5, "battery": 87, "voltage": 4.05, "hops_away": 1, "channel": 0},
+    {"type": "node_info", "node_num": 555, "long_name": "Ретранслятор", "short_name": "RT", "user_id": "!cafe0001", "lat": 53.25, "lon": 50.2, "hops_away": 0},
+    {"type": "config_complete", "id": "want_config"},
+    {"type": "packet", "from": 999, "to": "my", "channel": 0, "id": 71, "portnum": "traceroute", "route": [555]}
+  ]
+}

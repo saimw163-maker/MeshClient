@@ -256,4 +256,40 @@ object MeshCBridge {
      * null — декодирование не удалось (логировать + hex-дамп байт).
      */
     @JvmStatic external fun nativeDecodeFromRadio(bytes: ByteArray): String?
+
+    // ---- Виртуальный radio-эмулятор (волна 1: паритет-харнесс без железа) ----
+    //
+    // ЗЕРКАЛО Sources/MeshC/JNI/MeshCBridge.kt (эталон для регенерации
+    // моста; рассинхрон ловит Scripts/check_jni_parity.sh). Ручка —
+    // opaque Long (указатель C-структуры MeshcEmul). Цикл раннера:
+    // load → nextEvent (доставка сессии) → feedToRadio (накопленный ToRadio
+    // сессии) → пока есть события/ToRadio → free. Ошибки — RuntimeException
+    // с текстом из C-слоя. Контракт: Sources/MeshCEmulator/include/mesh_emul.h.
+
+    /** Типы событий meshc_emul_next_event. */
+    object EmulEvent {
+        const val NONE = 0
+        const val BYTES = 1
+        const val DISCONNECT = 2
+        const val RECONNECT = 3
+    }
+
+    /** Загрузка сценария (JSON). IllegalArgumentException — невалидный сценарий. */
+    @JvmStatic external fun nativeEmulLoad(json: String): Long
+
+    /**
+     * Следующее событие (pop). BYTES — FromRadio записан в buf (ёмкость ≥ 4096).
+     * NONE — очередь пуста. Действия buf не используют.
+     */
+    @JvmStatic external fun nativeEmulNextEvent(handle: Long, buf: ByteArray): Int
+
+    /** Кормление ToRadio-байтами сессии (want_config → дамп; admin get → ответ). */
+    @JvmStatic external fun nativeEmulFeedToRadio(handle: Long, data: ByteArray): Boolean
+
+    /** Длина FromRadio последнего события (nextEvent с BYTES) — точная
+        длина для сессии/декодера. */
+    @JvmStatic external fun nativeEmulLastEventLen(handle: Long): Long
+
+    /** Освобождение ручной сценария. */
+    @JvmStatic external fun nativeEmulFree(handle: Long)
 }

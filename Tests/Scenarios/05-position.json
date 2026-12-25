@@ -1,0 +1,11 @@
+{
+  "name": "05-position",
+  "description": "Входящая POSITION_APP: сообщение-позиция в личном чате + позиция ноды",
+  "my_node_num": 3148439428,
+  "on_want_config": [
+    {"type": "my_info", "node_num": 3148439428, "reboot_count": 12, "device_id_hex": "aabbccdd", "nodedb_count": 2},
+    {"type": "node_info", "node_num": 999, "long_name": "Тест-нода", "short_name": "TN", "user_id": "!deadbeef", "lat": 53.24431, "lon": 50.18583, "alt": 150, "snr": 8.5, "battery": 87, "voltage": 4.05, "hops_away": 1, "channel": 0},
+    {"type": "config_complete", "id": "want_config"},
+    {"type": "packet", "from": 999, "to": "my", "channel": 0, "id": 51, "portnum": "position", "lat": 55.75234, "lon": 37.61567, "alt": 120, "time": 1000}
+  ]
+}

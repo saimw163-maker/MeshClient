@@ -363,6 +363,166 @@ class MeshSession(
         channelMessages.keys.sorted()
     }
 
+    // MARK: Паритет-снапшот (волна 1: docs/analysis/09 §3.1.3)
+
+    /** Детерминированный снапшот состояния сессии — паритет-харнесс
+        (зеркало MeshSession+Snapshot.swift, macOS; контракт — Tests/
+        Scenarios/README.md): без wall-clock-полей и локализованных строк;
+        координаты — целые lat_i/lon_i (единицы 1e-7); float — "%.6g";
+        статусы — lowercase. Раннер (ParityScenarioTest) сверяет со
+        золотым файлом Tests/Scenarios/expected/<имя>.json. */
+    fun snapshotJson(): String = synchronized(this) {
+        val sb = StringBuilder()
+        sb.append("{")
+        // channels (сортировка по индексу)
+        sb.append("\"channels\":[")
+        channels.values.sortedBy { it.index }.forEachIndexed { i, ch ->
+            if (i > 0) sb.append(",")
+            sb.append("{\"index\":${ch.index}")
+            sb.append(",\"name\":${jsonString(ch.name)}")
+            sb.append(",\"role\":${ch.roleRaw}")
+            sb.append(",\"psk_hex\":${jsonString(ch.psk.joinToString("") { "%02x".format(it) })}")
+            sb.append(",\"uplink\":${ch.uplinkEnabled}}")
+        }
+        sb.append("],")
+        // chats (ключи "node:<num>"/"chan:<idx>", сортировка; сообщения —
+        // в порядке поступления)
+        sb.append("\"chats\":{")
+        val chatKeys = mutableListOf<Pair<String, List<ChatMessage>>>()
+        conversations.forEach { (num, msgs) ->
+            if (msgs.isNotEmpty()) chatKeys.add("node:$num" to msgs)
+        }
+        channelMessages.forEach { (idx, msgs) ->
+            if (msgs.isNotEmpty()) chatKeys.add("chan:$idx" to msgs)
+        }
+        chatKeys.sortBy { it.first }
+        chatKeys.forEachIndexed { ci, (key, msgs) ->
+            if (ci > 0) sb.append(",")
+            sb.append("${jsonString(key)}:[${snapshotMessages(msgs)}]")
+        }
+        sb.append("},")
+        sb.append("\"connected\":$connected,")
+        sb.append("\"config_ready\":$configReady,")
+        sb.append("\"canned\":[${cannedMessages.joinToString(",") { jsonString(it) }}],")
+        sb.append("\"my_node_num\":$myNodeNum,")
+        // node_prefs (сортированные списки)
+        sb.append("\"node_prefs\":{\"favorites\":[${u32Sorted(favoriteNodes)}],")
+        sb.append("\"ignored\":[${u32Sorted(ignoredNodes)}],")
+        sb.append("\"muted\":[${u32Sorted(mutedNodes)}]},")
+        // nodes (сортировка по номеру)
+        sb.append("\"nodes\":[")
+        nodes.entries.sortedBy { it.key }.forEachIndexed { ni, (num, node) ->
+            if (ni > 0) sb.append(",")
+            sb.append(snapshotNode(num, node))
+        }
+        sb.append("],")
+        // reactions (ключи "node:<num>|<packetID>", сортировка; внутри —
+        // по packetID, затем fromNode)
+        sb.append("\"reactions\":{")
+        reactions.keys.sorted().forEachIndexed { ri, key ->
+            if (ri > 0) sb.append(",")
+            val list = (reactions[key] ?: emptyList()).sortedWith(
+                compareBy({ it.packetID }, { it.fromNode }, { it.emoji })
+            )
+            sb.append("${jsonString(key)}:[")
+            list.forEachIndexed { li, r ->
+                if (li > 0) sb.append(",")
+                sb.append("{\"emoji\":${jsonString(r.emoji)},\"from\":${r.fromNode},")
+                sb.append("\"status\":\"${r.status.name.lowercase()}\"}")
+            }
+            sb.append("]")
+        }
+        sb.append("},")
+        // unread (сортировка ключей)
+        sb.append("\"unread\":{")
+        unreadCounts.keys.sorted().forEachIndexed { ui, key ->
+            if (ui > 0) sb.append(",")
+            sb.append("${jsonString(key)}:${unreadCounts[key] ?: 0}")
+        }
+        sb.append("}")
+        sb.append("}")
+        return sb.toString()
+    }
+
+    private fun snapshotMessages(msgs: List<ChatMessage>): String {
+        val sb = StringBuilder()
+        msgs.forEachIndexed { i, m ->
+            if (i > 0) sb.append(",")
+            // Исходящие: packet_id сессии генерируется случайно — нормализован
+            // в 0 (контракт: Tests/Scenarios/README.md); корреляция ACK
+            // проверяется статусом сообщения.
+            sb.append("{\"packet_id\":${if (m.isIncoming) m.packetID else 0u},\"from\":${m.fromNode},")
+            sb.append("\"incoming\":${m.isIncoming},")
+            sb.append("\"text\":${jsonString(m.text)},")
+            sb.append("\"status\":\"${m.status.name.lowercase()}\",")
+            sb.append("\"channel\":${m.channelIndex},")
+            sb.append("\"reply_id\":${m.replyID?.toString() ?: "null"},")
+            if (m.latitude != null) {
+                sb.append("\"lat_i\":${Math.round(m.latitude!! * 1e7)},")
+                sb.append("\"lon_i\":${Math.round((m.longitude ?: 0.0) * 1e7)},")
+                sb.append("\"alt\":${m.altitude ?: "null"}}")
+            } else {
+                sb.append("\"lat_i\":null,\"lon_i\":null,\"alt\":null}")
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun snapshotNode(num: UInt, node: MeshNode): String {
+        val sb = StringBuilder()
+        sb.append("{\"num\":$num")
+        sb.append(",\"long_name\":${jsonString(node.longName)}")
+        sb.append(",\"short_name\":${jsonString(node.shortName)}")
+        sb.append(",\"user_id\":${jsonString(node.userID)}")
+        sb.append(",\"channel\":${node.channel}")
+        sb.append(",\"lat_i\":${node.latitude?.let { Math.round(it * 1e7) } ?: "null"}")
+        sb.append(",\"lon_i\":${node.longitude?.let { Math.round(it * 1e7) } ?: "null"}")
+        sb.append(",\"alt\":${node.altitude ?: "null"}")
+        sb.append(",\"snr\":${node.snr?.let { g6(it) } ?: "null"}")
+        sb.append(",\"hops_away\":${node.hopsAway ?: "null"}")
+        sb.append(",\"battery\":${node.batteryLevel ?: "null"}")
+        sb.append(",\"voltage\":${node.voltage?.let { g6(it) } ?: "null"}")
+        sb.append(",\"uptime_seconds\":${node.uptimeSeconds ?: "null"}")
+        sb.append(",\"via_mqtt\":${node.viaMqtt}")
+        sb.append(",\"traceroute_route\":${node.tracerouteRoute?.let { u32Sorted(it.toSet()) } ?: "null"}")
+        sb.append(",\"rx_snr\":${node.rxLevelSnr?.let { g6(it) } ?: "null"}")
+        sb.append(",\"rx_rssi\":${node.rxLevelRssi ?: "null"}}")
+        return sb.toString()
+    }
+
+    private fun u32Sorted(set: Set<UInt>): String = set.sorted().joinToString(",")
+
+    /** "%.6g" + усечение значимых нулей — паритет со Swift g6()
+        (Java %g держит хвостовые нули: 8.5 → "8.50000", Swift — "8.5";
+        контракт снапшота: Tests/Scenarios/README.md). Значения сценариев —
+        простые (без экспоненциальной нотации). */
+    private fun g6(f: Float): String {
+        var s = String.format(java.util.Locale.US, "%.6g", f.toDouble())
+        if (s.contains('.')) {
+            while (s.endsWith("0")) s = s.dropLast(1)
+            if (s.endsWith(".")) s = s.dropLast(1)
+        }
+        return s
+    }
+
+    /** JSON-экранирование строки (зеркало MeshSession+Snapshot.swift). */
+    private fun jsonString(s: String): String {
+        val sb = StringBuilder("\"")
+        for (ch in s) {
+            when {
+                ch == '"' -> sb.append("\\\"")
+                ch == '\\' -> sb.append("\\\\")
+                ch == '\n' -> sb.append("\\n")
+                ch == '\r' -> sb.append("\\r")
+                ch == '\t' -> sb.append("\\t")
+                ch.code < 0x20 -> sb.append("\\u%04x".format(ch.code))
+                else -> sb.append(ch)
+            }
+        }
+        sb.append("\"")
+        return sb.toString()
+    }
+
     /** Регистрация ошибки извне (скан BLE, геолокация и т.п.) — показывается
         в секции «Устройство и подключение»; сбрасывается на config_complete */
     fun reportExternalError(message: String) {

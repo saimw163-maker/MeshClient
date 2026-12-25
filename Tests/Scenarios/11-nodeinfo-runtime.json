@@ -1,0 +1,11 @@
+{
+  "name": "11-nodeinfo-runtime",
+  "description": "NODEINFO_APP в рантайме (S3): новая нода из mesh-пакета появляется в базе",
+  "my_node_num": 3148439428,
+  "on_want_config": [
+    {"type": "my_info", "node_num": 3148439428, "reboot_count": 12, "device_id_hex": "aabbccdd", "nodedb_count": 2},
+    {"type": "node_info", "node_num": 999, "long_name": "Тест-нода", "short_name": "TN", "user_id": "!deadbeef", "lat": 53.24431, "lon": 50.18583, "alt": 150, "snr": 8.5, "battery": 87, "voltage": 4.05, "hops_away": 1, "channel": 0},
+    {"type": "config_complete", "id": "want_config"},
+    {"type": "packet", "from": 777, "to": "broadcast", "channel": 0, "id": 81, "portnum": "nodeinfo", "user_id": "!000002d1", "long_name": "Новая нода", "short_name": "NN", "hw_model": 1, "role": 0}
+  ]
+}

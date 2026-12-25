@@ -10,7 +10,9 @@
  */
 #include <jni.h>
 #include <string.h>
+#include <stdint.h>
 #include "mesh_codec.h"
+#include "mesh_emul.h"
 
 /* ---- Хелперы ---- */
 
@@ -593,4 +595,84 @@ Java_org_meshtastic_meshc_MeshCBridge_nativeDecodeFromRadio(JNIEnv *env, jclass 
     (*env)->ReleaseByteArrayElements(env, bytes, data, JNI_ABORT);
     if (!ok || n == 0) return NULL;
     return (*env)->NewStringUTF(env, json);
+}
+
+/* ---- Виртуальный radio-эмулятор (волна 1: паритет-харнесс без железа) ----
+   Ручки — opaque-указатели (jlong). Ошибки — RuntimeException с текстом
+   из C-слоя (сценарий невалиден / буфер мал). */
+
+JNIEXPORT jlong JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEmulLoad(JNIEnv *env, jclass cls,
+                                                      jstring json) {
+    (void)cls;
+    const char *s = (*env)->GetStringUTFChars(env, json, NULL);
+    if (s == NULL) return 0;
+    char err[256];
+    MeshcEmul *e = NULL;
+    bool ok = meshc_emul_load(&e, s, err, sizeof(err));
+    (*env)->ReleaseStringUTFChars(env, json, s);
+    if (!ok) {
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalArgumentException"),
+                         err[0] ? err : "meshc_emul_load");
+        return 0;
+    }
+    return (jlong)(intptr_t)e;
+}
+
+JNIEXPORT jint JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEmulNextEvent(JNIEnv *env, jclass cls,
+                                                           jlong handle, jbyteArray buf) {
+    (void)cls;
+    MeshcEmul *e = (MeshcEmul *)(intptr_t)handle;
+    if (e == NULL) return MESHC_EMUL_NONE;
+    jsize cap = (*env)->GetArrayLength(env, buf);
+    jbyte *data = (*env)->GetByteArrayElements(env, buf, NULL);
+    if (data == NULL) return MESHC_EMUL_NONE;
+    char err[256];
+    err[0] = '\0';
+    int kind = meshc_emul_next_event(e, (uint8_t *)data, (size_t)cap, err, sizeof(err));
+    (*env)->ReleaseByteArrayElements(env, buf, data, 0);
+    if (kind == MESHC_EMUL_BYTES && err[0] != '\0') {
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalStateException"), err);
+        return MESHC_EMUL_NONE;
+    }
+    return (jint)kind;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEmulFeedToRadio(JNIEnv *env, jclass cls,
+                                                             jlong handle, jbyteArray data) {
+    (void)cls;
+    MeshcEmul *e = (MeshcEmul *)(intptr_t)handle;
+    if (e == NULL) return JNI_FALSE;
+    jsize len = (*env)->GetArrayLength(env, data);
+    jbyte *bytes = (*env)->GetByteArrayElements(env, data, NULL);
+    if (bytes == NULL) return JNI_FALSE;
+    char err[256];
+    err[0] = '\0';
+    bool ok = meshc_emul_feed_to_radio(e, (const uint8_t *)bytes, (size_t)len,
+                                       err, sizeof(err));
+    (*env)->ReleaseByteArrayElements(env, data, bytes, JNI_ABORT);
+    if (!ok) {
+        (*env)->ThrowNew(env, (*env)->FindClass(env, "java/lang/IllegalStateException"),
+                         err[0] ? err : "meshc_emul_feed_to_radio");
+        return JNI_FALSE;
+    }
+    return JNI_TRUE;
+}
+
+JNIEXPORT void JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEmulFree(JNIEnv *env, jclass cls,
+                                                      jlong handle) {
+    (void)env;
+    (void)cls;
+    meshc_emul_free((MeshcEmul *)(intptr_t)handle);
+}
+
+JNIEXPORT jlong JNICALL
+Java_org_meshtastic_meshc_MeshCBridge_nativeEmulLastEventLen(JNIEnv *env, jclass cls,
+                                                              jlong handle) {
+    (void)env;
+    (void)cls;
+    return (jlong)meshc_emul_last_event_len((MeshcEmul *)(intptr_t)handle);
 }

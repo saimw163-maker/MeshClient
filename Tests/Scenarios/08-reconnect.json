@@ -1,0 +1,15 @@
+{
+  "name": "08-reconnect",
+  "description": "Дамп → разрыв → реконнект (действия раннера) → повторный дамп (эхо нового want_config_id)",
+  "my_node_num": 3148439428,
+  "on_want_config": [
+    {"type": "my_info", "node_num": 3148439428, "reboot_count": 12, "device_id_hex": "aabbccdd", "nodedb_count": 2},
+    {"type": "node_info", "node_num": 999, "long_name": "Тест-нода", "short_name": "TN", "user_id": "!deadbeef", "lat": 53.24431, "lon": 50.18583, "alt": 150, "snr": 8.5, "battery": 87, "voltage": 4.05, "hops_away": 1, "channel": 0},
+    {"type": "channel", "index": 0, "role": 1, "name": "Default", "psk_hex": "01"},
+    {"type": "config_complete", "id": "want_config"}
+  ],
+  "actions": [
+    {"type": "disconnect"},
+    {"type": "reconnect"}
+  ]
+}

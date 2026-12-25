@@ -38,6 +38,16 @@ let package = Package(
             exclude: ["JNI"],
             publicHeadersPath: "include"
         ),
+        // Виртуальный radio-эмулятор (волна 1 системной рекомендации,
+        // docs/analysis/09 §3.1.2): детерминированный генератор FromRadio
+        // + петля ответов на ToRadio — пайплайн «сессия ↔ протокол» в CI
+        // без живого радио (паритет macOS FakeTransport ↔ Android JNI).
+        .target(
+            name: "MeshCEmulator",
+            dependencies: ["MeshC"],
+            path: "Sources/MeshCEmulator",
+            publicHeadersPath: "include"
+        ),
         .executableTarget(
             name: "MeshCTests",
             dependencies: [
@@ -53,6 +63,16 @@ let package = Package(
         .executableTarget(
             name: "MeshClient",
             dependencies: ["MeshClientCore"],
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        // Паритет-харнесс (волна 1: docs/analysis/09 §3.1.4): сценарии
+        // Tests/Scenarios → MeshSession.swift (FakeTransport) → снапшот vs
+        // золотые файлы Tests/Scenarios/expected. Запуск:
+        // swift run MeshCEmulatorTests [--update-golden]
+        .executableTarget(
+            name: "MeshCEmulatorTests",
+            dependencies: ["MeshC", "MeshCEmulator", "MeshClientCore"],
+            path: "Tests/MeshCEmulatorTests",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
     ]

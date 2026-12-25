@@ -1,0 +1,15 @@
+{
+  "name": "12-nak",
+  "description": "NAK на отправку (auto_ack_error=38 RATE_LIMIT_EXCEEDED) → статус failed",
+  "my_node_num": 3148439428,
+  "auto_ack": true,
+  "auto_ack_error": 38,
+  "on_want_config": [
+    {"type": "my_info", "node_num": 3148439428, "reboot_count": 12, "device_id_hex": "aabbccdd", "nodedb_count": 2},
+    {"type": "node_info", "node_num": 999, "long_name": "Тест-нода", "short_name": "TN", "user_id": "!deadbeef", "lat": 53.24431, "lon": 50.18583, "alt": 150, "snr": 8.5, "battery": 87, "voltage": 4.05, "hops_away": 1, "channel": 0},
+    {"type": "config_complete", "id": "want_config"}
+  ],
+  "actions": [
+    {"type": "send_text_node", "node": 999, "text": "не доставлено"}
+  ]
+}

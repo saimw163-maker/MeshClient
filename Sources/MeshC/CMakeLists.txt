@@ -21,6 +21,18 @@ add_library(meshc STATIC ${MESHC_SOURCES})
 target_include_directories(meshc PUBLIC include)
 target_compile_options(meshc PRIVATE -Wall -Wextra -O2)
 
+# ---- Виртуальный radio-эмулятор (волна 1: паритет-харнесс без железа) ----
+# Исходники живут в Sources/MeshCEmulator (тот же SPM-таргет); здесь —
+# статическая библиотека для JNI-моста и хост-сборки.
+add_library(meshc_emul STATIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../MeshCEmulator/src/mesh_emul.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../MeshCEmulator/src/emul_json.c
+)
+target_link_libraries(meshc_emul PUBLIC meshc)
+target_include_directories(meshc_emul PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../MeshCEmulator/include)
+target_compile_options(meshc_emul PRIVATE -Wall -Wextra -O2)
+
 # Pure-C тесты: собираются и на хосте, и на устройстве Android
 option(MESHCT_BUILD_TESTS "Build pure-C MeshC tests" ON)
 if(MESHCT_BUILD_TESTS)
@@ -30,6 +42,13 @@ if(MESHCT_BUILD_TESTS)
     target_link_libraries(meshc_ctests PRIVATE meshc)
     enable_testing()
     add_test(NAME meshc_ctests COMMAND meshc_ctests)
+
+    # Контракт-тесты виртуального radio-эмулятора (волна 1: паритет без железа)
+    add_executable(meshc_emul_ctests
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../Tests/MeshCEmulatorCTests/main.c
+    )
+    target_link_libraries(meshc_emul_ctests PRIVATE meshc_emul)
+    add_test(NAME meshc_emul_ctests COMMAND meshc_emul_ctests)
 endif()
 
 # ---- JNI-мост (этап 3 Android-порта) ----
@@ -44,7 +63,7 @@ if(MESHCT_BUILD_JNI)
         set(MESHCT_JNI_INCLUDES ${JNI_INCLUDE_DIRS})
     endif()
     add_library(meshc_jni SHARED JNI/mesh_jni.c)
-    target_link_libraries(meshc_jni PRIVATE meshc)
+    target_link_libraries(meshc_jni PRIVATE meshc meshc_emul)
     if(MESHCT_JNI_INCLUDES)
         target_include_directories(meshc_jni PRIVATE ${MESHCT_JNI_INCLUDES})
     endif()

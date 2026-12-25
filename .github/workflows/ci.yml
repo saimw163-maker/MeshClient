@@ -40,6 +40,8 @@ jobs:
           clang -c Sources/MeshC/src/mesh_proto.c -ISources/MeshC/include -o build-meshc/mesh_proto.x86_64.o
           nm build-meshc/mesh_proto.x86_64.o | grep varint
           echo "OK: asm-guard сработал (varint-символов в x86_64-объекте: 0), C-фолбэк на месте"
+      - name: "JNI-мост: проверка зеркал (tech-debt C1; мина регенерации моста)"
+        run: ./Scripts/check_jni_parity.sh
       - name: Санитайзеры (ASan+UBSan) — прогон C-тестов (находка G1/B3)
         # Fuzz повреждённого входа (test_corrupted_input_fuzz: 30000 мутаций
         # валидных событий + структурные коррапции) под ASan+UBSan — слепая
@@ -86,6 +88,8 @@ jobs:
         run: swift run MeshCTests
       - name: "Кросс-сборка MeshC на x86_64 (регресс P-S3)"
         run: swift build --target MeshC --triple x86_64-apple-macosx14.0
+      - name: "Паритет macOS (волна 1: сценарии → MeshSession → снапшот vs эталоны)"
+        run: swift run MeshCEmulatorTests
       - name: Сборка .app-бандла (make_app.sh)
         # CI-артефакты подписываем ad-hoc: самоподписанная идентичность
         # создаётся на машине разработчика (Scripts/sign_app.sh); на раннере

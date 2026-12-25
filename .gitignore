@@ -4,6 +4,7 @@
 # Артефакты сборки (SwiftPM / Xcode / упаковка)
 .build/
 build/
+build-meshc/
 dist/
 *.dSYM/
 

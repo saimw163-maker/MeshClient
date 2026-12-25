@@ -119,6 +119,8 @@ val buildHostJniLib = tasks.register<Exec>("buildHostJniLib") {
     inputs.files(
         fileTree("${projectRoot.absolutePath}/Sources/MeshC/src"),
         fileTree("${projectRoot.absolutePath}/Sources/MeshC/include"),
+        fileTree("${projectRoot.absolutePath}/Sources/MeshCEmulator/src"),
+        fileTree("${projectRoot.absolutePath}/Sources/MeshCEmulator/include"),
         file("${projectRoot.absolutePath}/Sources/MeshC/JNI/mesh_jni.c"),
     )
     doFirst { hostJniLib.get().asFile.parentFile.mkdirs() }
@@ -137,11 +139,14 @@ val buildHostJniLib = tasks.register<Exec>("buildHostJniLib") {
         listOf(
             "-std=c11", "-O1",
             "-I${projectRoot.absolutePath}/Sources/MeshC/include",
+            "-I${projectRoot.absolutePath}/Sources/MeshCEmulator/include",
             "-I$jniHome/include",
             "-I${if (isMac) "$jniHome/include/darwin" else "$jniHome/include/linux"}",
             "${projectRoot.absolutePath}/Sources/MeshC/JNI/mesh_jni.c",
             "${projectRoot.absolutePath}/Sources/MeshC/src/mesh_proto.c",
             "${projectRoot.absolutePath}/Sources/MeshC/src/mesh_codec.c",
+            "${projectRoot.absolutePath}/Sources/MeshCEmulator/src/mesh_emul.c",
+            "${projectRoot.absolutePath}/Sources/MeshCEmulator/src/emul_json.c",
         ) + asmSources +
         listOf("-o", hostJniLib.get().asFile.absolutePath)
     )

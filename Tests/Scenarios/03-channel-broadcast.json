@@ -1,0 +1,16 @@
+{
+  "name": "03-channel-broadcast",
+  "description": "Входящее сообщение канала + отправка в канал (broadcast) → auto-ACK",
+  "my_node_num": 3148439428,
+  "auto_ack": true,
+  "on_want_config": [
+    {"type": "my_info", "node_num": 3148439428, "reboot_count": 12, "device_id_hex": "aabbccdd", "nodedb_count": 2},
+    {"type": "node_info", "node_num": 555, "long_name": "Ретранслятор", "short_name": "RT", "user_id": "!cafe0001", "lat": 53.25, "lon": 50.2, "hops_away": 0},
+    {"type": "channel", "index": 0, "role": 1, "name": "Default", "psk_hex": "01"},
+    {"type": "config_complete", "id": "want_config"},
+    {"type": "packet", "from": 555, "to": "broadcast", "channel": 0, "id": 31, "portnum": "text", "text": "всем привет"}
+  ],
+  "actions": [
+    {"type": "send_text_channel", "channel": 0, "text": "и привет"}
+  ]
+}

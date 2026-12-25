@@ -1,0 +1,15 @@
+{
+  "name": "10-canned",
+  "description": "refresh_canned → admin get_canned → ответ рации → список в снапшоте",
+  "my_node_num": 3148439428,
+  "on_want_config": [
+    {"type": "my_info", "node_num": 3148439428, "reboot_count": 12, "device_id_hex": "aabbccdd", "nodedb_count": 2},
+    {"type": "config_complete", "id": "want_config"}
+  ],
+  "on_admin_get": {
+    "canned_messages": "Помощь|Статус"
+  },
+  "actions": [
+    {"type": "refresh_canned"}
+  ]
+}
