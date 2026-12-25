@@ -23,8 +23,19 @@ class MainActivity : ComponentActivity() {
         // Сохранённая тема (Настройки → Внешний вид) — до первой композиции
         AppThemeStore.load(this)
 
-        // Foreground-сервис: BLE + сессия + уведомления
-        startForegroundService(Intent(this, MeshtasticService::class.java))
+        // Foreground-сервис: BLE + сессия + уведомления.
+        // Android 14 (API 34): startForeground(connectedDevice) бросает
+        // SecurityException, если не выданы companion runtime-разрешения
+        // (BLUETOOTH_CONNECT/SCAN) — на свежей установке диалог разрешений
+        // появляется ПОСЛЕ старта сервиса, и тот падал в цикле
+        // (START_STICKY перезапускал; ручной тест 25.12, Samsung M55 /
+        // Android 14 — M32 / Android 13 проверки не делает, баг не
+        // проявлялся). Поэтому: сервис стартует только при выданных
+        // разрешениях; иначе — после выдачи (onRequestPermissionsResult
+        // или onResume: например, выдача из системных настроек).
+        if (blePermissionsGranted()) {
+            startForegroundService(Intent(this, MeshtasticService::class.java))
+        }
         requestNeededPermissions()
 
         setContent {
@@ -35,7 +46,31 @@ class MainActivity : ComponentActivity() {
         Diagnostics.log("MainActivity: onCreate (Compose UI)")
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Сервис мог не стартовать (разрешения выданы не были) или быть
+        // убитым — при выданных разрешениях запускаем (идемпотентно:
+        // повторный startForegroundService доставляет onStartCommand
+        // живому сервису, второй экземпляр не создаётся)
+        if (MeshtasticService.instance == null && blePermissionsGranted()) {
+            startForegroundService(Intent(this, MeshtasticService::class.java))
+        }
+    }
+
     // MARK: Разрешения
+
+    /**
+     * BLE-разрешения для foreground-сервиса: API 31+ — BLUETOOTH_SCAN +
+     * BLUETOOTH_CONNECT (runtime, без них FGS connectedDevice на Android 14+
+     * не запускается и BLE не работает); API ≤ 30 — runtime-BLE-разрешений
+     * нет (локация запрашивается отдельно в requestNeededPermissions).
+     */
+    private fun blePermissionsGranted(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        val granted = android.content.pm.PackageManager.PERMISSION_GRANTED
+        return checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) == granted &&
+            checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == granted
+    }
 
     private fun requestNeededPermissions() {
         // Уведомления (API 33+)
@@ -75,8 +110,15 @@ class MainActivity : ComponentActivity() {
                 grantResults.all { it == android.content.pm.PackageManager.PERMISSION_GRANTED }
             Diagnostics.log("MainActivity: BLE-разрешения: ${if (granted) "выданы" else "НЕ выданы"}")
             if (granted) {
-                // Сервис мог стартовать до выдачи разрешения — запускаем BLE заново
-                MeshtasticService.instance?.ble?.start()
+                if (MeshtasticService.instance == null) {
+                    // Свежая установка: сервис не стартовал (разрешений не
+                    // было) — запускаем теперь, BLE в его onCreate поднимется
+                    // уже с выданными разрешениями
+                    startForegroundService(Intent(this, MeshtasticService::class.java))
+                } else {
+                    // Сервис мог стартовать до выдачи разрешения — запускаем BLE заново
+                    MeshtasticService.instance?.ble?.start()
+                }
             }
         }
     }

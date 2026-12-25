@@ -304,13 +304,42 @@ class MeshtasticService : Service() {
     private fun startForegroundInternal() {
         val notification = buildServiceNotification("BLE-сервис Meshtastic запущен")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID_SERVICE, notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
-            )
+            // Подстраховка (основной барьер — MainActivity: сервис стартует
+            // только при выданных BLE-разрешениях). Android 14 (API 34):
+            // startForeground(connectedDevice) без companion runtime-разрешения
+            // (BLUETOOTH_CONNECT/SCAN) бросает SecurityException → crash-loop
+            // (START_STICKY перезапускал сервис; ручной тест 25.12, M55).
+            // Краевой случай — quick-reply из уведомления / отзыв разрешения:
+            // лучше мягко остановить сервис, чем ронять приложение.
+            if (!hasBlePermissionForFgs()) {
+                Diagnostics.log("FGS: BLE-разрешение не выдано — сервис остановлен")
+                stopSelf()
+                return
+            }
+            try {
+                startForeground(
+                    NOTIF_ID_SERVICE, notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+                )
+            } catch (e: SecurityException) {
+                Diagnostics.log("FGS: startForeground(connectedDevice) — SecurityException: ${e.message}")
+                stopSelf()
+            }
         } else {
             startForeground(NOTIF_ID_SERVICE, notification)
         }
+    }
+
+    /**
+     * Для FGS connectedDevice на API 31+ система (Android 14+) требует
+     * выданным хотя бы одно companion runtime-разрешение («any of» —
+     * BLUETOOTH_CONNECT/SCAN и другие); API ≤ 30 таких разрешений нет.
+     */
+    private fun hasBlePermissionForFgs(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return true
+        val granted = android.content.pm.PackageManager.PERMISSION_GRANTED
+        return checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == granted ||
+            checkSelfPermission(android.Manifest.permission.BLUETOOTH_SCAN) == granted
     }
 
     private fun buildServiceNotification(text: String): Notification {
