@@ -1,0 +1,15 @@
+{
+  "name": "14-canned-timeout",
+  "description": "get_canned без ответа рации: fire_timeouts фаерит таймаут (10 с) → busy снят; повторный запрос проходит (иначе «вечный busy»)",
+  "my_node_num": 3148439428,
+  "on_want_config": [
+    {"type": "my_info", "node_num": 3148439428, "reboot_count": 12, "device_id_hex": "aabbccdd", "nodedb_count": 2},
+    {"type": "config_complete", "id": "want_config"}
+  ],
+  "actions": [
+    {"type": "refresh_canned"},
+    {"type": "fire_timeouts"},
+    {"type": "refresh_canned"},
+    {"type": "fire_timeouts"}
+  ]
+}

@@ -169,7 +169,7 @@ lockdown, PKC); история — открытый JSON без пагинаци
 | 1.1 | Формат сценариев + ядро эмулятора (C, `Sources/MeshCEmulator`: JSON-парсер, эмиссия FromRadio всех типов шагов, петля want_config-эхо, admin get-ответы, auto-ACK/NAK, disconnect/reconnect) | ✅ + C-контракт-тесты `Tests/MeshCEmulatorCTests` (ctest, 184 проверки) |
 | 1.3 | Снапшоты состояния сессий (`MeshSession.debugSnapshotJSON()` / `snapshotJson()`) + контракт `Tests/Scenarios/README.md` | ✅ побайтовый паритет достигнут (float-формат `%.6g`+обрезка нулей — паритет Swift/Java) |
 | 1.4 | Паритет-харнесс: macOS `Tests/MeshCEmulatorTests` (FakeTransport B2) + Android `ParityScenarioTest` (JNI-конвейер); спайн 1.4a — ветка B (MeshSession.swift тянет AppKit/Combine — Linux-перенос не сделан; Android-часть блокирующая в CI, macOS — swift-джоба + `Scripts/run_parity.sh`) | ✅ |
-| 1.5 | Каталог сценариев: 12 из ≥15 (подключение/дамп, текст+ACK, канал, reply, позиция, телеметрия, трассировка, реконнект, tapback, canned, NODEINFO-S3, NAK); остальное — по мере надобности (таймауты — через шов SessionScheduler/ManualScheduler на macOS) | ✅ (12/15) |
+| 1.5 | Каталог сценариев: 12 в составе 0.12.0 (подключение/дамп, текст+ACK, канал, reply, позиция, телеметрия, трассировка, реконнект, tapback, canned, NODEINFO-S3, NAK) + 3 хвоста 25.12 (ACK-таймаут, canned-таймаут, pending при обрыве — `fire_timeouts`/ManualScheduler) | ✅ **15/15** — критерий «≥15» выполнен |
 | 1.6 | CI: проверка зеркал JNI в core-джобе; шаг паритета macOS в swift-джобе; Android-паритет в `:app:testDebugUnitTest` | ✅ |
 | 0.4 | `Scripts/check_jni_parity.sh` — три зеркала моста (C1), 26 методов синхронны | ✅ |
 
@@ -178,11 +178,43 @@ lockdown, PKC); история — открытый JSON без пагинаци
 
 ### Остаток волны 1 (перенос)
 
-- Спайн 1.4a (Linux-переносимость MeshSession.swift) — отложен: вынос
-  AppKit/Combine-слоя; после него parity-джоба переезжает на Linux.
-- Сценарии 13–15 (таймауты ACK/canned через ManualScheduler-шов macOS).
-- Волна 0 (пп. 0.1–0.3: release-скрипт из тега, разведка macOS-раннеров) —
-  не блокировала волну 1, выполняется перед публичным релизом.
+- ~~Сценарии 13–15~~ ✅ выполнено 25.12 (после релиза 0.12.0):
+  13-ack-timeout (ACK-таймаут 60 с → failed, S6/1.7), 14-canned-timeout
+  (таймаут get_canned 10 с → busy снят, повторный запрос проходит),
+  15-pending-disconnect (обрыв → failed, «⏳» не висит навсегда).
+  Действие сценариев `fire_timeouts` — ManualScheduler (macOS
+  SessionScheduler / Android DelayScheduler, шов B8); контракт снапшота
+  дополнен `canned_busy`. Каталог: **15/15 — критерий приёмки волны 1
+  «≥15 сценариев» выполнен**, обе платформы зелёные. Попутно найден и
+  исправлен паритет-баг: на Android отсутствовал failPendingOnDisconnect
+  (сообщения без ACK оставались «sending» после обрыва — найден
+  харнессом, сценарий 15).
+- Спайн 1.4a (Linux-переносимость MeshSession.swift) — вердикт 25.12:
+  **ветка B**. AppKit-связность мала (NSApp.isActive — 2 места,
+  инъектируемы), но ~50 ссылок на @Published/ObservableObject: сессия
+  глубоко связана с observable-слоем SwiftUI; headless-порт — рефакторинг
+  observable-шева (недели), не спайн. Parity остаётся: Android-часть
+  блокирующая в CI, macOS — swift-джоба + Scripts/run_parity.sh.
+  Возврат к вопросу — при миграции сессионной логики в C-ядро (§4.3:
+  state-machine в C, сессии — тонкие адаптеры).
+- Волна 0 (пп. 0.1–0.5) — статус 25.12:
+  - 0.1 ✅ `Scripts/release_from_tag.sh` (в составе 0.12.0): локальная
+    сборка .app+APK из checkout'а тега + gh release upload;
+  - гейт ✅ проверка CI-рана коммита тега в скрипт (публичный API):
+    красный core-c/android блокирует публикацию (инцидент 25.12: два
+    релиза вышли с красным CI — stack-use-after-return не был замечен);
+    отмена macOS-джобы не блокирует (известная проблема пула);
+  - 0.2 ✅ разведка (25.12): репо публичный; macOS-джоба всех 21 CI-рана —
+    `cancelled`, 0 шагов выполнено (раннер не предоставляется никогда);
+    блокирующие джобы (core-c/android) зелёные с 25.12. Причина на уровне
+    аккаунта (план/минуты/runner groups/spend limits) — **action item
+    владельца**: проверить billing GitHub + Settings → Actions → General
+    (runner groups); альтернатива — self-hosted Mac mini. До починки
+    публикация .app — через release_from_tag.sh;
+  - 0.3 — ожидает 0.2 (снять continue-on-error можно только с раннером);
+  - 0.4 ✅ check_jni_parity.sh (в составе 0.12.0);
+  - 0.5 ✅ уже закрыто в 0.10.1 (MeshtasticBLE.swift:303 — корректная
+    расшифровка CBManagerState + лог обрывов).
 
 ## 1.0.0 — «Платформа»
 

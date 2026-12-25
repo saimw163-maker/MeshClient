@@ -27,7 +27,28 @@ import java.io.File
  */
 class ParityScenarioTest {
 
-    private val noOpScheduler = DelayScheduler { _, _ -> {} }
+    /** Ручной планировщик (зеркало ManualScheduler macOS-харнесса и
+        SessionPipelineTest): задачи не фаерятся автоматически; fireAll()
+        фаерит все накопленные таймауты (действие сценария fire_timeouts —
+        ACK 60 с / canned 10 с / module 10 с; шов DelayScheduler, B8). */
+    private class ManualScheduler : DelayScheduler {
+        private class Task(val index: Int, val block: () -> Unit) { var cancelled = false }
+        private val pending = mutableListOf<Task>()
+        private var nextIndex = 0
+        override fun schedule(delayMs: Long, block: () -> Unit): () -> Unit {
+            val t = Task(nextIndex++, block)
+            pending.add(t)
+            return { t.cancelled = true; pending.remove(t) }
+        }
+
+        /** Фаерит все накопленные задачи; перепланированные внутри фаера
+            задачи ждут следующего вызова. */
+        fun fireAll() {
+            val toRun = pending.filter { !it.cancelled }.toList()
+            pending.removeAll(toRun)
+            toRun.forEach { it.block() }
+        }
+    }
 
     @Before
     fun setUp() {
@@ -65,10 +86,11 @@ class ParityScenarioTest {
         check(handle != 0L) { "meshc_emul_load вернул 0" }
         try {
             val sent = mutableListOf<ByteArray>()
+            val sched = ManualScheduler()
             val session = MeshSession(
                 transport = MeshSession.Transport { sent.add(it) },
                 store = null,
-                scheduler = noOpScheduler,
+                scheduler = sched,
                 // Часы rate-limiterа фиксированы: сценарии шлют по одному
                 // сообщению каждого portnum (окно прошивки не срабатывает)
                 rateClock = { 0L },
@@ -82,7 +104,7 @@ class ParityScenarioTest {
             // Действия (раннер-эквивалент UI-триггеров) → второй цикл
             val actions = JSONObject(scenarioJson).optJSONArray("actions") ?: JSONArray()
             for (i in 0 until actions.length()) {
-                runAction(actions.getJSONObject(i), session)
+                runAction(actions.getJSONObject(i), session, sched)
             }
             drainLoop(session, sent, handle)
 
@@ -144,8 +166,9 @@ class ParityScenarioTest {
     }
 
     /** Выполнение действия (зеркало runAction Swift; контракт — README). */
-    private fun runAction(action: JSONObject, session: MeshSession) {
+    private fun runAction(action: JSONObject, session: MeshSession, sched: ManualScheduler) {
         when (action.getString("type")) {
+            "fire_timeouts" -> sched.fireAll()
             "disconnect" -> session.handleConnectionChanged(false)
             "reconnect" -> session.handleConnectionChanged(true)
             "send_text_node" -> session.sendText(

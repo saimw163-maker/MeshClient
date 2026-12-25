@@ -404,6 +404,9 @@ class MeshSession(
         sb.append("\"connected\":$connected,")
         sb.append("\"config_ready\":$configReady,")
         sb.append("\"canned\":[${cannedMessages.joinToString(",") { jsonString(it) }}],")
+        // busy-флаг canned-цикла: доказывает, что таймаут get_canned фаерил
+        // (иначе busy висит true — сценарий 14-canned-timeout)
+        sb.append("\"canned_busy\":$cannedMessagesBusy,")
         sb.append("\"my_node_num\":$myNodeNum,")
         // node_prefs (сортированные списки)
         sb.append("\"node_prefs\":{\"favorites\":[${u32Sorted(favoriteNodes)}],")
@@ -628,12 +631,48 @@ class MeshSession(
                 rateLimitDrains.values.forEach { it?.invoke() }
                 rateLimitDrains.clear()
                 deferredSends.clear()
+                // Паритет с macOS failPendingOnDisconnect: пакеты, ждущие
+                // ACK/NAK и payload-ответов, уже не дождутся — failed
+                // («⏳» не висит навсегда — 1.7/S6; найдено паритет-
+                // харнессом, сценарий 15-pending-disconnect)
+                failPendingOnDisconnect()
                 refreshingNodes = false
                 configReady = false
                 statusText = "Отключено"
             }
         }
         notifyChanged()
+    }
+
+    /** Паритет с macOS failPendingOnDisconnect: при обрыве пакеты, ждущие
+     *  ACK/NAK и payload-ответов (canned/module/nodeOps), реестры
+     *  корреляции и таймеры ACK чистятся; сообщения/реакции в статусе
+     *  «отправляется» помечаются failed. Таймеры отложенных отправок и
+     *  pending canned/module снимаются вызывающей стороной (else-ветка
+     *  handleConnectionChanged). */
+    private fun failPendingOnDisconnect() {
+        synchronized(this) {
+            if (pendingAcks.isEmpty() && reactionPackets.isEmpty() &&
+                adminRequests.isEmpty() && nodeOps.isEmpty()) return
+            Diagnostics.log(
+                "MeshSession: обрыв — ${pendingAcks.size} ждут ACK, " +
+                    "${reactionPackets.size} реакций, ${adminRequests.size} admin, " +
+                    "${nodeOps.size} nodeOps → failed",
+            )
+            for ((packetID, nodeNum) in pendingAcks) {
+                updateMessageStatus(packetID, nodeNum, MessageStatus.Failed,
+                    "соединение разорвано до ACK")
+            }
+            pendingAcks.clear()
+            ackTimeouts.values.forEach { it?.invoke() }
+            ackTimeouts.clear()
+            for ((packetID, info) in reactionPackets) {
+                updateReactionStatus(info.first, info.second, packetID, MessageStatus.Failed)
+            }
+            reactionPackets.clear()
+            adminRequests.clear()
+            nodeOps.clear()
+        }
     }
 
     private fun requestConfig() {

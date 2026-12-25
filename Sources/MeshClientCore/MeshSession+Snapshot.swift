@@ -61,6 +61,9 @@ public extension MeshSession {
         out += "\"canned\":["
         out += cannedMessages.map { jsonString($0) }.joined(separator: ",")
         out += "],"
+        // busy-флаг canned-цикла: доказывает, что таймаут get_canned фаерил
+        // (иначе busy висит true — сценарий 14-canned-timeout)
+        out += "\"canned_busy\":\(cannedMessagesBusy ? "true" : "false"),"
         out += "\"my_node_num\":\(myNodeNum),"
 
         // node_prefs (сортированные списки)

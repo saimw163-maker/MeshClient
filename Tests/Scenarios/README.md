@@ -70,6 +70,7 @@ SPM для macOS, JNI-мост для Android).
 | `refresh_canned` | — | refreshCannedMessages() |
 | `disconnect` | — | обрыв соединения (macOS: transport.onConnectionChanged(false); Android: session.handleConnectionChanged(false)) |
 | `reconnect` | — | восстановление соединения (повторный want_config → дамп) |
+| `fire_timeouts` | — | фаерит все накопленные таймауты сессии (macOS: ManualScheduler.fireAll; Android: ManualScheduler.fireAll — шов SessionScheduler/DelayScheduler, B8): ACK 60 с, canned 10 с, module 10 с. Сценарии 13/14 |
 
 ## Контракт снапшота (`expected/<имя>.json`)
 
@@ -77,7 +78,9 @@ SPM для macOS, JNI-мост для Android).
 `MeshSession.snapshotJson()` (Android) — **должен совпадать побайтово**:
 
 - ключи и порядок: channels, chats, connected, config_ready, canned,
-  my_node_num, node_prefs, nodes, reactions, unread;
+  canned_busy, my_node_num, node_prefs, nodes, reactions, unread;
+  (`canned_busy` — busy-флаг canned-цикла: доказывает, что таймаут
+  get_canned фаерил — сценарий 14);
 - БЕЗ wall-clock-полей (lastHeard/даты) и локализованных строк;
 - координаты — целые `lat_i`/`lon_i` (единицы 1e-7 градуса, round);
 - float (snr/voltage/rx_snr) — формат `%.6g` (значения сценариев подобраны

@@ -40,6 +40,48 @@ func pumpMain(_ seconds: Double = 0.05) {
     RunLoop.current.run(until: Date().addingTimeInterval(seconds))
 }
 
+/// Ручной планировщик (зеркало Tests/MeshCTests ManualScheduler и Android
+/// ManualScheduler): задачи не фаерятся автоматически; fireNewerThan(mark)
+/// фаерит незаcancelled-задачи с индексом >= mark. Действие сценария
+/// fire_timeouts фаерит все накопленные таймауты (ACK 60 с / canned 10 с /
+/// module 10 с — шов SessionScheduler B8).
+@MainActor
+final class ManualScheduler: SessionScheduler {
+    private final class Item {
+        let index: Int
+        let block: @MainActor () -> Void
+        var cancelled = false
+        init(index: Int, block: @escaping @MainActor () -> Void) {
+            self.index = index
+            self.block = block
+        }
+    }
+    private var pending: [Item] = []
+    private var nextIndex = 0
+
+    func mark() -> Int { nextIndex }
+
+    func schedule(after seconds: TimeInterval,
+                  _ block: @escaping @MainActor () -> Void) -> @MainActor () -> Void {
+        let item = Item(index: nextIndex, block: block)
+        nextIndex += 1
+        pending.append(item)
+        return { [weak self] in
+            guard let self else { return }
+            item.cancelled = true
+            self.pending.removeAll { $0 === item }
+        }
+    }
+
+    /// Фаерит все накопленные задачи (fire_timeouts); перепланированные
+    /// внутри фаера задачи ждут следующего вызова.
+    func fireAll() {
+        let toRun = pending.filter { !$0.cancelled && $0.index >= 0 }
+        pending.removeAll { item in toRun.contains { $0 === item } }
+        for item in toRun { item.block() }
+    }
+}
+
 // MARK: Прогон сценария
 
 struct ScenarioResult {
@@ -65,7 +107,8 @@ func runScenario(_ scenarioJSON: String) throws -> ScenarioResult {
     defer { try? FileManager.default.removeItem(at: tmpDir) }
     let store = ChatStore(fileURL: tmpDir.appendingPathComponent("chats.json"))
     let ble = FakeTransport()
-    let session = MeshSession(store: store, ble: ble)
+    let sched = ManualScheduler()
+    let session = MeshSession(store: store, ble: ble, scheduler: sched)
     pumpMain()
 
     // Подключение: state + соединение (сессия шлёт want_config_id)
@@ -136,7 +179,7 @@ func runScenario(_ scenarioJSON: String) throws -> ScenarioResult {
     // вторым drainLoop (авто-ACK сценария).
     if let actions = try scenarioActions(scenarioJSON), !actions.isEmpty {
         for action in actions {
-            try runAction(action, session: session, ble: ble)
+            try runAction(action, session: session, ble: ble, sched: sched)
             pumpMain()
         }
         try drainLoop("after-actions")
@@ -159,20 +202,30 @@ func scenarioActions(_ json: String) throws -> [[String: Any]]? {
 
 /// Выполнение действия сессии (зеркало ParityScenarioTest.kt runAction).
 @MainActor
-func runAction(_ action: [String: Any], session: MeshSession, ble: FakeTransport) throws {
+func runAction(_ action: [String: Any], session: MeshSession, ble: FakeTransport,
+               sched: ManualScheduler) throws {
     guard let type = action["type"] as? String else {
         throw NSError(domain: "action", code: 1, userInfo: [
             NSLocalizedDescriptionKey: "действие без type",
         ])
     }
     switch type {
+    case "fire_timeouts":
+        // Фаер всех накопленных таймаутов сессии (ACK/canned/module —
+        // шов SessionScheduler B8): сценарии 13/14
+        sched.fireAll()
     case "disconnect":
-        // Уровень транспорта: обрыв соединения (сессия: handleConnectionChanged(false))
+        // Уровень транспорта: обрыв соединения. Паритет с MeshtasticBLE:
+        // peripheralDidDisconnect → onConnectionChanged(false) + state
+        // = .disconnected (иначе снапшот connected расходился бы с Android,
+        // где handleConnectionChanged(false) ставит connected=false сам)
         ble.emitConnection(false)
+        ble.emitState(.disconnected)
     case "reconnect":
         // Уровень транспорта: восстановление (сессия: handleConnectionChanged(true)
         // → nodes.removeAll + want_config → повторный дамп эмулятора)
         ble.emitConnection(true)
+        ble.emitState(.connected)
     case "send_text_node":
         guard let node = action["node"] as? UInt32, let text = action["text"] as? String else {
             throw NSError(domain: "action", code: 2, userInfo: [
