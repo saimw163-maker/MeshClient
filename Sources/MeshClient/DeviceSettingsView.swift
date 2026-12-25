@@ -167,9 +167,11 @@ struct DeviceSettingsView: View {
                     }
                 }
                 if cannedDraft.isEmpty && !session.cannedMessagesBusy {
-                    Text(session.cannedMessages.isEmpty
-                         ? "Заготовки не заданы — рация отвечает на кнопки быстрого ответа без сообщений"
-                         : "Пустой список сохранить нельзя: рация оставит текущий (прошивка игнорирует пустую строку)")
+                    Text(session.state != .connected
+                         ? "Подключитесь к рации — список быстрых сообщений загрузится автоматически"
+                         : session.cannedMessages.isEmpty
+                             ? "Заготовки не заданы — рация отвечает на кнопки быстрого ответа без сообщений"
+                             : "Пустой список сохранить нельзя: рация оставит текущий (прошивка игнорирует пустую строку)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -424,6 +426,25 @@ struct DeviceSettingsView: View {
         .navigationTitle("Настройки устройства")
         .frame(minWidth: 540, minHeight: 640)
         .onAppear(perform: prefill)
+        .onChange(of: session.state) { _, newState in
+            // Авто-подключение могло завершиться уже ПОСЛЕ открытия экрана
+            // настроек — тогда prefill() пропускал запрос (state != .connected)
+            // и список не загружался до ручного «Обновить с рации». Запросим
+            // список, как только подключение появится (паритет с Android).
+            if newState == .connected, session.myNodeNum != 0,
+               session.cannedMessages.isEmpty, !session.cannedMessagesBusy {
+                session.refreshCannedMessages()
+            }
+        }
+        .onChange(of: session.myNodeNum) { _, _ in
+            // myNodeNum приходит ПОСЛЕ перехода в .connected (событие my_info
+            // в потоке конфигурации), а refreshCannedMessages требует его != 0 —
+            // повторяем попытку и на этом изменении (паритет с Android).
+            if session.state == .connected, session.myNodeNum != 0,
+               session.cannedMessages.isEmpty, !session.cannedMessagesBusy {
+                session.refreshCannedMessages()
+            }
+        }
         .onChange(of: session.cannedMessages) { loaded in
             // Синхронизация черновика с сессией: загрузка с рации (get) или
             // подтверждение сохранения (ACK) — список приходит из сессии
@@ -704,10 +725,13 @@ struct DeviceSettingsView: View {
             hopLimitValue = Int(lora.hopLimit)
         }
         // Быстрые сообщения: черновик из кэша сессии; если кэш пуст —
-        // запрашиваем список с рации при открытии экрана настроек
+        // запрашиваем список с рации при открытии экрана настроек.
+        // myNodeNum != 0: до прихода my_info refreshCannedMessages выставит
+        // ложный lastError «Рация не подключена» (соединение есть, номер ноды
+        // ещё не пришёл) — Android-аналог гейтит (ревью 0.11.0, finding 11).
         cannedDraft = session.cannedMessages
         if session.cannedMessages.isEmpty, !session.cannedMessagesBusy,
-           session.state == .connected {
+           session.state == .connected, session.myNodeNum != 0 {
             session.refreshCannedMessages()
         }
         // Конфиги модулей: черновики из кэшей сессии (positionConfig обычно

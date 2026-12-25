@@ -468,10 +468,18 @@ private fun CannedMessagesSection(
     LaunchedEffect(session.cannedMessages) {
         draft = session.cannedMessages
     }
-    // Запрос списка при открытии экрана, если кэш пуст
-    // (порт prefill DeviceSettingsView macOS)
-    LaunchedEffect(Unit) {
-        if (session.cannedMessages.isEmpty() && !session.cannedMessagesBusy) {
+    // Запрос списка при открытии экрана И после готовности сессии.
+    // LaunchedEffect(Unit) был одноразовым: если экран открылся раньше,
+    // чем завершилось авто-подключение, guard в refreshCannedMessages
+    // отменял запрос (!connected || myNodeNum == 0), и список не
+    // загружался вовсе. myNodeNum приходит ПОСЛЕ connected (событие
+    // my_info в потоке конфигурации), поэтому ключ эффекта включает
+    // оба условия — он перезапускается на каждом их изменении
+    // (секция перерисовывается тином сервиса).
+    LaunchedEffect(session.connected, session.myNodeNum) {
+        if (session.connected && session.myNodeNum != 0u &&
+            session.cannedMessages.isEmpty() && !session.cannedMessagesBusy
+        ) {
             session.refreshCannedMessages()
         }
     }
@@ -512,23 +520,29 @@ private fun CannedMessagesSection(
         }
         if (draft.isEmpty() && !session.cannedMessagesBusy) {
             Text(
-                if (session.cannedMessages.isEmpty())
-                    "Заготовки не заданы — рация отвечает на кнопку быстрого ответа без сообщений"
-                else
-                    "Пустой список сохранить нельзя: рация оставит текущий (прошивка игнорирует пустую строку)",
+                when {
+                    !session.connected ->
+                        "Подключитесь к рации — список быстрых сообщений загрузится автоматически"
+                    session.cannedMessages.isEmpty() ->
+                        "Заготовки не заданы — рация отвечает на кнопку быстрого ответа без сообщений"
+                    else ->
+                        "Пустой список сохранить нельзя: рация оставит текущий (прошивка игнорирует пустую строку)"
+                },
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.outline,
             )
         }
         Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Кнопки столбиком во всю ширину: weight(1f) в Row сжимал кнопки,
+        // и подписи переносились на две строки на узких экранах
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { draft = draft + "" },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxWidth(),
             ) { Text("Добавить") }
             OutlinedButton(
                 onClick = { session.refreshCannedMessages() },
                 enabled = !session.cannedMessagesBusy,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxWidth(),
             ) { Text("Обновить") }
             Button(
                 onClick = {
@@ -540,7 +554,7 @@ private fun CannedMessagesSection(
                 // пустую строку — P1.1), слишком длинный — сессия отклонит (P1.2)
                 enabled = !session.cannedMessagesBusy && !cannedEmpty &&
                     joinedLength <= CANNED_LIMIT,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxWidth(),
             ) { Text("Сохранить") }
         }
         if (joinedLength > CANNED_LIMIT) {
@@ -584,16 +598,18 @@ private fun ModuleSectionBody(
             color = MaterialTheme.colorScheme.outline)
     }
     Spacer(Modifier.height(8.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    // Кнопки столбиком во всю ширину: в Row с weight(1f) на узких экранах
+    // подписи «Обновить с рации»/«Сохранить на рации» переносились на 2 строки
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         OutlinedButton(
             onClick = onRefresh,
             enabled = !busy,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.fillMaxWidth(),
         ) { Text("Обновить с рации") }
         Button(
             onClick = onSave,
             enabled = !busy && loaded,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.fillMaxWidth(),
         ) { Text("Сохранить на рации") }
     }
 }
@@ -1017,22 +1033,24 @@ private fun BluetoothSection(
                 color = MaterialTheme.colorScheme.outline)
         }
         Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Кнопки столбиком во всю ширину: weight(1f) в Row сжимал кнопки,
+        // и подписи переносились на две строки на узких экранах
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { session.setBluetoothPairing(0, 0u) },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxWidth(),
             ) { Text("Random PIN") }
             OutlinedButton(
                 onClick = {
                     val pin = fixedPin.toUIntOrNull()
                     if (pin != null) session.setBluetoothPairing(1, pin)
                 },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxWidth(),
                 enabled = fixedPin.toUIntOrNull() != null,
             ) { Text("Fixed PIN") }
             OutlinedButton(
                 onClick = { session.setBluetoothPairing(2, 0u) },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.fillMaxWidth(),
             ) { Text("No PIN") }
         }
         OutlinedTextField(
