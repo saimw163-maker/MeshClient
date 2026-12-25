@@ -86,6 +86,7 @@ import org.meshtastic.meshclient.MeshtasticService
 import org.meshtastic.meshclient.MessageStatus
 import org.meshtastic.meshclient.MeshNode
 import org.meshtastic.meshclient.MeshSession
+import org.meshtastic.meshclient.pskWarning
 import org.meshtastic.meshclient.ReactionChip
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -214,6 +215,8 @@ fun GroupChatScreen(
         buildExportSnapshot = { msgs -> channelExportSnapshot(session, channelIndex, msgs) },
         isChannelMuted = session.isChannelMuted(channelIndex),
         onToggleChannelMute = { session.toggleChannelMuted(channelIndex) },
+        // PSK-аудит канала (0.13.0 §1): баннер публичного/слабого ключа
+        headerWarning = channel?.pskWarning(),
         onBack = onBack,
         session = session,
         forwardDestinations = buildForwardDestinations(session),
@@ -267,6 +270,9 @@ private fun ChatScreenScaffold(
         только групповой чат (в личном чате — null у onToggleChannelMute) */
     isChannelMuted: Boolean = false,
     onToggleChannelMute: (() -> Unit)? = null,
+    /** PSK-аудит канала (0.13.0 §1): баннер под шапкой о публичном/слабом
+        ключе; null — свой ключ или личный чат (порт иконки GroupChatView) */
+    headerWarning: String? = null,
     session: MeshSession,
     forwardDestinations: List<ForwardDest>,
     onForwardSend: (ForwardDest, String) -> Unit,
@@ -400,6 +406,19 @@ private fun ChatScreenScaffold(
                 .background(bgBase)
                 .drawBehind { drawTelegramPattern(motifColor) },
         ) {
+            // PSK-аудит (0.13.0 §1): баннер публичного/слабого ключа канала
+            // (порт иконки GroupChatView macOS); только групповой чат канала
+            if (headerWarning != null) {
+                Text(
+                    "⚠️ $headerWarning",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.errorContainer)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
             // Личный чат с нодой — две вкладки: «Информация» (панель о ноде
             // и удобные кнопки) и «Чат» (лента + ввод). Групповой канал
             // (nodeInfo == null) — без вкладок, привычный единый экран

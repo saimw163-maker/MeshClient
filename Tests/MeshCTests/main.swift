@@ -3112,6 +3112,38 @@ runTest("B8: отмена ACK-таймаута при обрыве (failPendingO
     testDisconnectCancelsAckTimeout()
 }
 
+// ---- 0.13.0 §1: PSK-аудит — векторы паритета с Android PskAuditTest ----
+func testPskAudit() {
+    func vector(_ psk: Data, _ expected: PskAudit, _ expectWarning: Bool, _ what: String) {
+        expectEqual(PskAudit.audit(psk), expected, "psk audit: \(what)")
+        let w = PskAudit.warning(psk)
+        if expectWarning { check(w != nil, "psk audit: \(what) — предупреждение есть") }
+        else { check(w == nil, "psk audit: \(what) — предупреждения нет") }
+    }
+    vector(Data(), .none, true, "пустой — без шифрования")
+    vector(Data([0x01]), .defaultKey, true, "0x01 — дефолтный публичный")
+    vector(Data([0x02]), .weak, true, "0x02 — слабый (1 байт)")
+    vector(Data([0x00, 0x00]), .weak, true, "нули — слабый")
+    vector(Data([0x01, 0x02]), .ok, false, "свой 2 байта — ok")
+    vector(Data(repeating: 0x01, count: 16), .ok, false, "16×0x01 — свой")
+    vector(Data(repeating: 0x00, count: 32), .weak, true, "32 нуля — слабый")
+    vector(Data([0x01, 0x00]), .ok, false, "0x01+0x00 — свой")
+
+    // Тексты предупреждений — паритет побайтово с Android PskAuditTest
+    check(PskAudit.warning(Data()) ==
+              "Канал без шифрования — любой в сети прочтёт трафик. Задайте PSK.",
+          "psk audit: текст none")
+    check(PskAudit.warning(Data([0x01])) ==
+              "Публичный дефолтный ключ (AQ==) — любой может читать и писать в канал. Задайте свой PSK (16 или 32 байта).",
+          "psk audit: текст default")
+    check(PskAudit.warning(Data([0x02])) ==
+              "Слабый ключ (1 байт или нули) — задайте случайный PSK 16 или 32 байта.",
+          "psk audit: текст weak")
+}
+runTest("PSK-аудит (0.13.0 §1): классификация и тексты — векторы паритета с Android") {
+    testPskAudit()
+}
+
 print("")
 print("Проверок выполнено: \(checksRun)")
 if failures.isEmpty {

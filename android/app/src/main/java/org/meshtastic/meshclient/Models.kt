@@ -202,6 +202,37 @@ data class ChannelInfo(
     override fun hashCode(): Int = 31 * (31 * index + name.hashCode()) + roleRaw
 }
 
+/** PSK-аудит канала (0.13.0 §1) — паритет с macOS PskAudit: классификация
+ *  публичных/слабых ключей. Векторы и тексты предупреждений — общие
+ *  (контракт: Tests/Scenarios/README.md «Аудит PSK»). */
+enum class PskAudit { NONE, DEFAULT_KEY, WEAK, OK }
+
+/** Паритет с macOS PskAudit.audit/warning (MeshClientCore/Models.swift). */
+object PskAuditCheck {
+    fun audit(psk: ByteArray): PskAudit {
+        if (psk.isEmpty()) return PskAudit.NONE
+        if (psk.size == 1) {
+            return if (psk[0] == 0x01.toByte()) PskAudit.DEFAULT_KEY else PskAudit.WEAK
+        }
+        if (psk.all { it == 0.toByte() }) return PskAudit.WEAK
+        return PskAudit.OK
+    }
+
+    /** Текст предупреждения (null — свой ключ, предупреждения нет). */
+    fun warning(psk: ByteArray): String? = when (audit(psk)) {
+        PskAudit.NONE ->
+            "Канал без шифрования — любой в сети прочтёт трафик. Задайте PSK."
+        PskAudit.DEFAULT_KEY ->
+            "Публичный дефолтный ключ (AQ==) — любой может читать и писать в канал. Задайте свой PSK (16 или 32 байта)."
+        PskAudit.WEAK ->
+            "Слабый ключ (1 байт или нули) — задайте случайный PSK 16 или 32 байта."
+        PskAudit.OK -> null
+    }
+}
+
+/** Предупреждение о типе ключа канала (порт ChannelInfo.pskWarning macOS). */
+fun ChannelInfo.pskWarning(): String? = PskAuditCheck.warning(psk)
+
 /** Tapback-реакция (порт Reaction) */
 data class Reaction(
     val emoji: String,

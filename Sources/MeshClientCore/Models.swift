@@ -257,6 +257,48 @@ public struct ChannelInfo: Hashable {
     }
 }
 
+/// PSK-аудит канала (0.13.0 §1): классификация ключа — публичные/дефолтные
+/// ключи читаемы и письменны любым участником сети (дефолтный ключ Meshtastic
+/// 0x01, base64 "AQ==", лежит в исходниках прошивки). Паритет с Android
+/// PskAuditCheck: тексты предупреждений и векторы классификации — общие
+/// (контракт: Tests/Scenarios/README.md «Аудит PSK»).
+public enum PskAudit: String {
+    case none       // Без шифрования
+    case defaultKey // Дефолтный ключ Meshtastic (0x01) — публичный
+    case weak       // Слабый ключ (1 байт, весь нулевой)
+    case ok         // Свой ключ
+
+    public static func audit(_ psk: Data) -> PskAudit {
+        if psk.isEmpty { return .none }
+        if psk.count == 1 {
+            return psk[psk.startIndex] == 0x01 ? .defaultKey : .weak
+        }
+        if psk.allSatisfy({ $0 == 0 }) { return .weak }
+        return .ok
+    }
+
+    /// Текст предупреждения (nil — свой ключ, предупреждения нет).
+    public static func warning(_ psk: Data) -> String? {
+        switch audit(psk) {
+        case .none:
+            return "Канал без шифрования — любой в сети прочтёт трафик. Задайте PSK."
+        case .defaultKey:
+            return "Публичный дефолтный ключ (AQ==) — любой может читать и писать в канал. Задайте свой PSK (16 или 32 байта)."
+        case .weak:
+            return "Слабый ключ (1 байт или нули) — задайте случайный PSK 16 или 32 байта."
+        case .ok:
+            return nil
+        }
+    }
+}
+
+public extension ChannelInfo {
+    /// Классификация PSK канала (0.13.0 §1)
+    var pskAudit: PskAudit { PskAudit.audit(psk) }
+    /// Предупреждение о типе ключа (nil — свой ключ)
+    var pskWarning: String? { PskAudit.warning(psk) }
+}
+
 /// Вручную заданная позиция своей ноды.
 /// Пока не сброшена (removeFixedPosition), имеет жёсткий приоритет:
 /// входящие nodeinfo/POSITION_APP не переопределяют её на карте.

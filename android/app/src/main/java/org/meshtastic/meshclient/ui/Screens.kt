@@ -52,6 +52,7 @@ import org.meshtastic.meshclient.ChannelInfo
 import org.meshtastic.meshclient.ChannelRole
 import org.meshtastic.meshclient.MeshtasticService
 import org.meshtastic.meshclient.MeshNode
+import org.meshtastic.meshclient.pskWarning
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -690,6 +691,14 @@ private fun ChannelEditorDialog(
                 )
                 keyHint?.let {
                     Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
+                }
+                // PSK-аудит (0.13.0 §1): предупреждение о публичном/слабом
+                // ключе канала (порт ChannelEditorView macOS)
+                if (isEdit) {
+                    initial?.pskWarning()?.let { w ->
+                        Text("⚠️ $w", fontSize = 12.sp,
+                             color = MaterialTheme.colorScheme.error)
+                    }
                 }
                 if (isEdit) {
                     // Роль редактируется (в режиме создания канал всегда

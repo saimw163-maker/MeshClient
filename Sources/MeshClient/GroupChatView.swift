@@ -127,6 +127,14 @@ struct GroupChatView: View {
         .navigationSubtitle("Групповой чат · все участники канала \(channelIndex)")
         .onAppear { inputFocused = true }
         .toolbar {
+            // PSK-аудит (0.13.0 §1): предупреждение о публичном/слабом ключе
+            // канала — порт Android ChatScreen.kt (баннер под шапкой)
+            if let pskWarn = channelInfo.pskWarning {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
+                    .help(pskWarn)
+                    .accessibilityLabel(pskWarn)
+            }
             Button {
                 showSearch.toggle()
                 if !showSearch { searchText = "" }

@@ -48,6 +48,14 @@ struct ChannelEditorView: View {
                     .accessibilityLabel(showPSK ? "Скрыть PSK" : "Показать PSK")
                 }
 
+                // PSK-аудит (0.13.0 §1): предупреждение о публичном/слабом
+                // ключе — порт Android Screens.kt (диалог канала)
+                if let auditWarning = pskAuditWarning {
+                    Text("⚠️ \(auditWarning)")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
                 Picker("Роль", selection: $role) {
                     ForEach(ChannelRole.allCases) { r in
                         Text(r.label).tag(r)
@@ -103,6 +111,46 @@ struct ChannelEditorView: View {
         }
     }
 
+    /// Live-аудит PSK (0.13.0 §1): режим редактирования — сохранённый ключ
+    /// канала; режим создания — разбор текущего ввода (nil — ввод пуст или
+    /// не декодируется: аудит молчит). Порт Android Screens.kt.
+    private var pskAuditWarning: String? {
+        switch mode {
+        case .edit(let info):
+            return PskAudit.warning(info.psk)
+        case .create:
+            let trimmed = pskText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { return nil }
+            guard let decoded = Self.decodePSK(trimmed) else { return nil }
+            return PskAudit.warning(decoded)
+        }
+    }
+
+    /// Декодирование PSK (base64/hex, приоритет стандартного размера
+    /// 16/32/1 байт) — общий для save() и live-аудита. nil — ошибка
+    /// декодирования; пустой ввод — nil (аудит молчит, save не трогает ключ).
+    private static func decodePSK(_ input: String) -> Data? {
+        let pskInput = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if pskInput.isEmpty { return nil }
+        // Приоритет — интерпретация стандартного размера (16/32/1 байт).
+        // Hex-строка (32/64 символа) валидна и как base64 (даёт 24/48
+        // байт), поэтому наивный «base64 первым» сохранял hex-ключ
+        // неверной длины. Base64 — канонический формат (prefill его),
+        // но стандартный размер важнее: сначала base64→стандартный,
+        // затем hex→стандартный, затем «как есть» с предупреждением.
+        let asBase64 = Data(base64Encoded: pskInput)
+        let asHex = Self.dataFromHex(pskInput)
+        func isStandardSize(_ d: Data?) -> Bool {
+            guard let d else { return false }
+            return d.count == 16 || d.count == 32 || d.count == 1
+        }
+        if let decoded = asBase64, isStandardSize(decoded) { return decoded }
+        if let decoded = asHex, isStandardSize(decoded) { return decoded }
+        if let decoded = asBase64 { return decoded }
+        if let decoded = asHex { return decoded }
+        return nil
+    }
+
     private func prefill() {
         if case .edit(let info) = mode {
             name = info.name.hasPrefix("channel ") ? "" : info.name
@@ -120,30 +168,15 @@ struct ChannelEditorView: View {
         let pskInput = pskText.trimmingCharacters(in: .whitespacesAndNewlines)
         var psk = Data()
         if !pskInput.isEmpty {
-            // Приоритет — интерпретация стандартного размера (16/32/1 байт).
-            // Hex-строка (32/64 символа) валидна и как base64 (даёт 24/48
-            // байт), поэтому наивный «base64 первым» сохранял hex-ключ
-            // неверной длины. Base64 — канонический формат (prefill его),
-            // но стандартный размер важнее: сначала base64→стандартный,
-            // затем hex→стандартный, затем «как есть» с предупреждением.
-            let asBase64 = Data(base64Encoded: pskInput)
-            let asHex = Self.dataFromHex(pskInput)
-            func isStandardSize(_ d: Data?) -> Bool {
-                guard let d else { return false }
-                return d.count == 16 || d.count == 32 || d.count == 1
-            }
-            if let decoded = asBase64, isStandardSize(decoded) {
-                psk = decoded
-            } else if let decoded = asHex, isStandardSize(decoded) {
-                psk = decoded
-            } else if let decoded = asBase64 {
-                psk = decoded
-            } else if let decoded = asHex {
-                psk = decoded
-            } else {
+            // Приоритет — интерпретация стандартного размера (16/32/1 байт):
+            // hex-строка валидна и как base64 (даёт неверную длину), поэтому
+            // base64→стандартный, затем hex→стандартный, затем «как есть».
+            // Общий декодер — live-аудит ниже (0.13.0 §1).
+            guard let decoded = Self.decodePSK(pskInput) else {
                 errorMsg = "Не удалось декодировать PSK — ожидается base64 или hex"
                 return
             }
+            psk = decoded
             if psk.count != 16 && psk.count != 32 && psk.count != 1 {
                 warningMsg = "Нестандартный размер ключа (\(psk.count) байт) — сохранено, но проверьте ключ"
             }
