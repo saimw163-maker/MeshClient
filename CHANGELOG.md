@@ -3,6 +3,60 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 проект следует [семантическому версионированию](https://semver.org/lang/ru/).
 
+## [0.12.0] — 2026-12-25
+
+### Добавлено
+- **Виртуальный radio-эмулятор (волна 1, docs/analysis/09 §3.1.2)**: новый
+  C-таргет `Sources/MeshCEmulator` — детерминированный генератор
+  FromRadio-потока + замкнутая петля ответов на ToRadio сессии:
+  want_config_id-эхо (полный дамп on_want_config), admin get-ответы
+  (canned/module_config/config; отсутствие настройки — тишина «рация не
+  ответила»),
+  auto-ACK/NAK want_ack-пакетов (`auto_ack`/`auto_ack_error`),
+  fail-fast валидация сценария при загрузке. Контракт-тесты
+  `Tests/MeshCEmulatorCTests` (ctest-таргет meshc_emul_ctests):
+  round-trip «эмулятор → байты → meshc_dec_from_radio» для всех типов
+  шагов, 184 проверки — зелёные.
+- **Паритет-харнесс (волна 1, §3.1.4)**: каталог сценариев
+  `Tests/Scenarios/*.json` (12 сценариев: подключение/дамп, текст+ACK,
+  канал+broadcast, ответ (reply_id), позиция, телеметрия, трассировка,
+  реконнект (обрыв→повторный дамп), tapback+ACK, canned-цикл, NODEINFO в
+  рантайме (S3), NAK→failed) + золотые снапшоты `expected/*.json` +
+  контракт `README.md`. macOS-раннер `Tests/MeshCEmulatorTests`
+  (FakeTransport-шов B2) и Android-раннер `ParityScenarioTest`
+  (JNI-конвейер байты→C→JSON→сессия) проигрывают одинаковые сценарии и
+  сверяют снапшоты побайтово — обе платформы зелёные (12/12).
+- **Снапшоты состояния сессий (волна 1, §3.1.3)**:
+  `MeshSession.debugSnapshotJSON()` (macOS) / `MeshSession.snapshotJson()`
+  (Android) — детерминированный JSON состояния (ноды/каналы/чаты/статусы/
+  непрочитанные/реакции/canned): без wall-clock-полей и локализованных
+  строк; координаты — целые lat_i/lon_i (1e-7); float — `%.6g` + усечение
+  значимых нулей (паритет форматтеров Swift/Java); packet_id исходящих
+  нормализован в 0 (id сессии случайны; корреляция ACK — по статусу).
+- **JNI-мост эмулятора**: 5 native-методов (nativeEmulLoad/NextEvent/
+  FeedToRadio/LastEventLen/Free) + типы EmulEvent; зеркала
+  `Sources/MeshC/JNI/MeshCBridge.kt` (эталон) и копия приложения;
+  CMake-таргет `meshc_emul`; host-JNI gradle-задача включает исходники
+  эмулятора (инпуты + флаги компиляции).
+- **Проверка зеркал JNI-моста (тех долг C1)**: `Scripts/check_jni_parity.sh`
+  — три зеркала (mesh_jni.c ↔ эталон ↔ копия приложения), рассинхрон =
+  exit 1; шаг CI в core-джобе (Linux-раннер исполняется всегда).
+- **`Scripts/run_parity.sh`** — локальный прогон паритета обеих платформ
+  + C-тесты ядра/эмулятора + проверка зеркал.
+- CI: шаг паритета macOS в swift-джобе (исполнится при возврате пула
+  macOS-раннеров); Android-паритет входит в существующий
+  `:app:testDebugUnitTest`.
+
+### Исправлено
+- Эмулятор: id `config_complete` — int64-сентинел: случайный
+  want_config_id > INT32_MAX трактовался как «подстановки нет» →
+  fail-fast сценариев примерно в половине прогонов (найден паритет-прогоном
+  25.12; C-тесты + каталог закрепляют регрессию).
+
+### Изменено
+- `MeshCEmulatorTests` — исполняемый SPM-таргет:
+  `swift run MeshCEmulatorTests [--update-golden] [имена]`.
+
 ## [0.11.0] — 2026-12-25
 
 ### Добавлено

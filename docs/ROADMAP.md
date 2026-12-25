@@ -43,6 +43,12 @@ lockdown, PKC); история — открытый JSON без пагинаци
   ModuleConfig, self-signed подпись macOS-бандла, сборка x86_64 (P-S3),
   фиксы P1 по итогам ревью кода (см. CHANGELOG и
   `docs/analysis/06-code-review-2026-12-22.md`). Остаток плана — в 0.10.1.
+- **0.11.0** (2026-12-25) — SQLite ChatStore обеих платформ + миграция
+  chats.json, таблица nodes, режим «В эфире» на карте (см. CHANGELOG).
+- **0.12.0** (2026-12-25) — волна 1 системной рекомендации
+  (`docs/analysis/09`): виртуальный radio-эмулятор + паритет-харнесс
+  обеих платформ (12 сценариев, золотые снапшоты), проверка зеркал
+  JNI-моста (см. CHANGELOG и `docs/analysis/10`).
 
 ---
 
@@ -148,6 +154,35 @@ lockdown, PKC); история — открытый JSON без пагинаци
 | 1.8 | **Валидация длины сообщения — явная ошибка до отправки** (новый долг из UI-сессии Фазы 0; подтверждено живьём: oversized-пакет >~215 байт прошивка игнорирует молча) ✅ выполнено 2026-12-23 (блокировка >200 байт UTF-8 до отправки + явная ошибка lastError; Android — счётчик байт у поля ввода + disabled кнопки при превышении; macOS — ошибка в статус-баре; порт maxTextBytes macOS / MAX_TEXT_BYTES Android; тест: Android pipeline testOversizedTextRejected — 107/107) | S |
 | 3.2 | **Дистрибуция**: стабильная сборка APK в релизный конвейер (релизный ключ проекта) ✅ APK-конвейер работает (release.yml; у v0.10.1 есть MeshClient.apk — проверено через GitHub API 23.12); ⚠️ macOS.zip в Releases отсутствует с v0.8.0 — macOS-джоба отменяется платформой через ~15 мин в очереди, не выполнив ни одного шага (пул macOS-раннеров недоступен; инфраструктурный вопрос: минуты/лимиты плана GitHub или self-hosted раннер — см. комментарий в ci.yml и добавок в 08-tech-debt) | S |
 | Р | Хвост P2/P3 ревью ✅ выполнено 2026-12-23 (часть): зеркала MeshCBridge.kt (P2.1), видимые ошибки openssl в sign_app.sh (P2.2), MESHC_SIGN_IDENTITY в release.yml (P2.3), блокирующая x86_64-гарантия в core-c + reality-check комментарий continue-on-error (P2.4), x86_64 compile-only в run_ctests.sh (P2.5), прокрутка диалога canned (P2.6), сброс canned-кэша при connect (P2.7), логи обрывов + подписи состояний CBManagerState (Фаза 0/E4); остаток: таймауты set-операций, гейт ADMIN_APP по packet_id, P3-полировка | S |
+
+## 0.12.0 — «Эмулятор + паритет» (выпущен 2026-12-25)
+
+Волна 1 системной рекомендации (`docs/analysis/09-systemic-recommendation-
+2026-12-25.md`; план — `docs/analysis/10-implementation-plan-2026-12-25.md`,
+эпик 1). Цель: сценарии сессии проигрываются в CI без устройства, паритет
+1:1 держится диффом снапшотов, а не ручного ревью.
+
+### Выполнено
+
+| # | Пункт плана | Статус |
+|---|---|---|
+| 1.1 | Формат сценариев + ядро эмулятора (C, `Sources/MeshCEmulator`: JSON-парсер, эмиссия FromRadio всех типов шагов, петля want_config-эхо, admin get-ответы, auto-ACK/NAK, disconnect/reconnect) | ✅ + C-контракт-тесты `Tests/MeshCEmulatorCTests` (ctest, 184 проверки) |
+| 1.3 | Снапшоты состояния сессий (`MeshSession.debugSnapshotJSON()` / `snapshotJson()`) + контракт `Tests/Scenarios/README.md` | ✅ побайтовый паритет достигнут (float-формат `%.6g`+обрезка нулей — паритет Swift/Java) |
+| 1.4 | Паритет-харнесс: macOS `Tests/MeshCEmulatorTests` (FakeTransport B2) + Android `ParityScenarioTest` (JNI-конвейер); спайн 1.4a — ветка B (MeshSession.swift тянет AppKit/Combine — Linux-перенос не сделан; Android-часть блокирующая в CI, macOS — swift-джоба + `Scripts/run_parity.sh`) | ✅ |
+| 1.5 | Каталог сценариев: 12 из ≥15 (подключение/дамп, текст+ACK, канал, reply, позиция, телеметрия, трассировка, реконнект, tapback, canned, NODEINFO-S3, NAK); остальное — по мере надобности (таймауты — через шов SessionScheduler/ManualScheduler на macOS) | ✅ (12/15) |
+| 1.6 | CI: проверка зеркал JNI в core-джобе; шаг паритета macOS в swift-джобе; Android-паритет в `:app:testDebugUnitTest` | ✅ |
+| 0.4 | `Scripts/check_jni_parity.sh` — три зеркала моста (C1), 26 методов синхронны | ✅ |
+
+Тесты: C-ядро 800k+ / эмулятор 184 / MeshCTests 1 200 724 / Android 116
+(включая ParityScenarioTest 12/12) — все зелёные 25.12.
+
+### Остаток волны 1 (перенос)
+
+- Спайн 1.4a (Linux-переносимость MeshSession.swift) — отложен: вынос
+  AppKit/Combine-слоя; после него parity-джоба переезжает на Linux.
+- Сценарии 13–15 (таймауты ACK/canned через ManualScheduler-шов macOS).
+- Волна 0 (пп. 0.1–0.3: release-скрипт из тега, разведка macOS-раннеров) —
+  не блокировала волну 1, выполняется перед публичным релизом.
 
 ## 1.0.0 — «Платформа»
 
