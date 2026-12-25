@@ -3039,10 +3039,49 @@ public final class MeshSession: ObservableObject {
         }
         node.telemetry = tel
         nodes[nodeNum] = node
+        // Персист телеметрии (0.13.0 §5): образец на пакет — для графиков/
+        // трендов (telemetry_samples, user_version=3); ретенция per-node
+        persistTelemetrySample(evt, nodeNum: nodeNum)
         // Телеметрия смержена и закоммичена — проверить алерты батареи
         evaluateNodeAlerts()
         Diagnostics.log(String(format: "telemetry: %@ kind=%d [MeshC]",
                                String(format: "!%08x", nodeNum), evt.tel_kind))
+    }
+
+    /// Пакет телеметрии → образец ChatStore (0.13.0 §5). ts: tel_time
+    /// пакета или время приёма; поля — только переданные в пакете.
+    private func persistTelemetrySample(_ evt: MeshcFromRadioEvent, nodeNum: UInt32) {
+        var s = ChatStore.TelemetrySample(
+            nodeNum: nodeNum,
+            ts: evt.tel_time != 0 ? evt.tel_time : UInt32(Date().timeIntervalSince1970),
+            kind: evt.tel_kind)
+        if evt.has_device_metrics {
+            if evt.battery_level != UInt32.max { s.battery = evt.battery_level }
+            if !evt.voltage.isNaN { s.voltage = Double(evt.voltage) }
+            if !evt.channel_utilization.isNaN { s.channelUtilization = Double(evt.channel_utilization) }
+            if !evt.air_util_tx.isNaN { s.airUtilTx = Double(evt.air_util_tx) }
+        }
+        if evt.has_uptime_seconds { s.uptimeSeconds = evt.uptime_seconds }
+        if evt.has_tel_temperature { s.temperature = Double(evt.tel_temperature) }
+        if evt.has_tel_humidity { s.humidity = Double(evt.tel_humidity) }
+        if evt.has_tel_pressure { s.pressure = Double(evt.tel_pressure) }
+        if evt.has_tel_gas_resistance { s.gasResistance = Double(evt.tel_gas_resistance) }
+        if evt.has_tel_env_voltage { s.envVoltage = Double(evt.tel_env_voltage) }
+        if evt.has_tel_current { s.current = Double(evt.tel_current) }
+        if evt.has_tel_iaq { s.iaq = evt.tel_iaq }
+        if !evt.tel_ch1_voltage.isNaN { s.ch1Voltage = Double(evt.tel_ch1_voltage) }
+        if !evt.tel_ch1_current.isNaN { s.ch1Current = Double(evt.tel_ch1_current) }
+        if !evt.tel_ch2_voltage.isNaN { s.ch2Voltage = Double(evt.tel_ch2_voltage) }
+        if !evt.tel_ch2_current.isNaN { s.ch2Current = Double(evt.tel_ch2_current) }
+        if !evt.tel_ch3_voltage.isNaN { s.ch3Voltage = Double(evt.tel_ch3_voltage) }
+        if !evt.tel_ch3_current.isNaN { s.ch3Current = Double(evt.tel_ch3_current) }
+        store.addTelemetrySample(s)
+    }
+
+    /// Глобальный поиск по всем чатам и каналам (0.13.0 §4): перенаправление
+    /// в ChatStore (FTS5; без FTS5 — LIKE). UI: поле поиска sidebar.
+    public func searchMessages(_ query: String, limit: Int = 50) -> [ChatStore.SearchHit] {
+        store.search(query, limit: limit)
     }
 
     /// Таймаут traceroute масштабируется размером сети: база 30 с (малая

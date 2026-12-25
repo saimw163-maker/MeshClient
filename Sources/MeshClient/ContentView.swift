@@ -153,6 +153,9 @@ struct SidebarView: View {
     @State private var showChannelCreator = false
     /// Строка поиска: фильтрует узлы (имя/сокращение/ID/номер) и каналы (имя)
     @State private var searchText = ""
+    /// Глобальный поиск по сообщениям (0.13.0 §4): FTS5/LIKE в ChatStore;
+    /// секция «Сообщения» видна при непустом результате
+    @State private var messageHits: [ChatStore.SearchHit] = []
     /// Быстрый фильтр списка нод: все / избранное / слышимые за час
     @State private var nodeFilter: NodeFilter = .all
     /// Сортировка списка нод по расстоянию от нашей позиции (переключается
@@ -188,6 +191,28 @@ struct SidebarView: View {
                 .disabled(session.state != .connected)
             } header: {
                 Text("Каналы (\(filteredChannels.count))")
+            }
+
+            // Результаты глобального поиска сообщений (0.13.0 §4) — над
+            // списком нод; тап открывает чат (порт Android NodesScreen)
+            if !messageHits.isEmpty {
+                Section("Сообщения (\(messageHits.count))") {
+                    ForEach(Array(messageHits.enumerated()), id: \.offset) { _, hit in
+                        Button {
+                            session.selection = selectionForHit(hit)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(messageHitTitle(hit))
+                                    .font(.caption.weight(.medium))
+                                Text(hit.snippet)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
 
             Section(isExpanded: $nodesExpanded) {
@@ -253,7 +278,13 @@ struct SidebarView: View {
             }
         }
         .listStyle(.sidebar)
-        .searchable(text: $searchText, placement: .sidebar, prompt: "Поиск нод и каналов")
+        .searchable(text: $searchText, placement: .sidebar,
+                    prompt: "Поиск нод, каналов и сообщений")
+        .onChange(of: searchText) { _, newValue in
+            // Глобальный поиск сообщений (0.13.0 §4): синхронный FTS5/LIKE-
+            // запрос к локальной SQLite (очередь store) — дебаунс не нужен
+            messageHits = newValue.isEmpty ? [] : session.searchMessages(newValue, limit: 30)
+        }
         .safeAreaInset(edge: .bottom) {
             StatusFooter()
         }
@@ -264,12 +295,31 @@ struct SidebarView: View {
     }
 
     private var emptyChannelsText: String {
-        if !searchText.isEmpty {
+        if !searchText.isEmpty && messageHits.isEmpty {
             return "Ничего не найдено по запросу «\(searchText)»"
         }
         return session.state == .connected || session.state == .connecting
             ? "Каналы появятся после загрузки конфигурации"
             : "Нет подключения к рации"
+    }
+
+    /// Открыть чат из результата поиска сообщений (0.13.0 §4):
+    /// conv_key «node:N» → личный чат, «chan:I» → групповой
+    private func selectionForHit(_ hit: ChatStore.SearchHit) -> ChatSelection {
+        if hit.convKey.hasPrefix("node:") {
+            return .node(UInt32(String(hit.convKey.dropFirst(5))) ?? 0)
+        }
+        return .channel(Int32(String(hit.convKey.dropFirst(5))) ?? 0)
+    }
+
+    /// Заголовок чата для результата поиска: имя ноды/канала или !hex
+    private func messageHitTitle(_ hit: ChatStore.SearchHit) -> String {
+        if hit.convKey.hasPrefix("node:") {
+            let num = UInt32(String(hit.convKey.dropFirst(5))) ?? 0
+            return session.nodes[num]?.displayName ?? String(format: "!%08x", num)
+        }
+        let idx = Int32(String(hit.convKey.dropFirst(5))) ?? 0
+        return session.channels[idx]?.name ?? "Канал \(idx)"
     }
 
     /// Текст пустого списка нод: учитывает активный быстрый фильтр и поиск
@@ -280,8 +330,8 @@ struct SidebarView: View {
                 ? base
                 : "\(base) — и по запросу «\(searchText)» тоже"
         }
-        return searchText.isEmpty ? configStatusText
-                                 : "Ничего не найдено по запросу «\(searchText)»"
+        return searchText.isEmpty || !messageHits.isEmpty ? configStatusText
+             : "Ничего не найдено по запросу «\(searchText)»"
     }
 
     /// Узлы, отфильтрованные быстрым фильтром (избранное / слышимые за час)

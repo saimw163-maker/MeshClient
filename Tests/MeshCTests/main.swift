@@ -3210,6 +3210,71 @@ runTest("Экспорт позиций (0.13.0 §3): GPX/KML — векторы 
     testNodePositionsExport()
 }
 
+// ---- 0.13.0 §4/§5: ChatStore — FTS5-поиск и персист телеметрии ----
+// Паритет с ChatStoreTest.kt (Android): testFtsSearchFindsMessages /
+// testFtsSearchPrefixAndDeleteSync / testTelemetryPersistenceAndRetention
+func testChatStoreFtsAndTelemetry() throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("meshctests-store-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let store = ChatStore(fileURL: tmpDir.appendingPathComponent("chats.json"))
+
+    func msg(_ id: UInt32, _ from: UInt32, _ text: String,
+             incoming: Bool = false) -> ChatMessage {
+        ChatMessage(packetID: id, fromNode: from, text: text, date: Date(),
+                    isIncoming: incoming, status: .delivered, channelIndex: 0)
+    }
+    store.save(direct: [7: [msg(1, 7, "привет mesh"), msg(2, 7, "совсем другой текст")]],
+               channels: [0: [msg(3, 9, "канал mesh-сообщение", incoming: true)]],
+               reactions: [:], unread: [:], prefs: NodePrefs())
+    store.flushNow()
+
+    let hits = store.search("mesh")
+    check(hits.contains { $0.convKey == "node:7" && $0.packetID == 1 },
+          "fts: личный чат найден")
+    check(hits.contains { $0.convKey == "chan:0" && $0.packetID == 3 },
+          "fts: канал найден")
+    check(!hits.contains { $0.packetID == 2 }, "fts: нерелевантное исключено")
+    check(store.search("xyzнет").isEmpty, "fts: пустой результат")
+    store.search("\"- OR (") // спецсимволы FTS5 экранируются — без исключения
+
+    // Удаление (полная замена) — FTS синхронизируется триггером
+    store.save(direct: [7: [msg(2, 7, "другой")]], channels: [:],
+               reactions: [:], unread: [:], prefs: NodePrefs())
+    store.flushNow()
+    check(store.search("mesh").isEmpty, "fts: удаление синхронизировано")
+
+    // Телеметрия: round-trip + ретенция per-node
+    var s = ChatStore.TelemetrySample(nodeNum: 7, ts: 1000, kind: 1)
+    s.battery = 87
+    s.voltage = 4.05
+    s.temperature = 21.5
+    s.ch1Voltage = 4.1
+    store.addTelemetrySample(s)
+    let samples = store.telemetrySamples(nodeNum: 7)
+    check(samples.count == 1, "telemetry: один образец")
+    check(samples.first?.battery == 87, "telemetry: battery")
+    check(samples.first?.voltage == 4.05, "telemetry: voltage")
+    check(samples.first?.temperature == 21.5, "telemetry: temperature")
+    check(samples.first?.ch1Voltage == 4.1, "telemetry: ch1Voltage")
+    for i in 0..<600 {
+        var t = ChatStore.TelemetrySample(nodeNum: 7, ts: UInt32(2000 + i), kind: 1)
+        t.battery = UInt32(i % 100)
+        store.addTelemetrySample(t)
+    }
+    let kept = store.telemetrySamples(nodeNum: 7)
+    check(kept.count == 500, "telemetry: ретенция 500 на ноду")
+    check(kept.first?.ts == 2599, "telemetry: свежие первыми")
+    var other = ChatStore.TelemetrySample(nodeNum: 8, ts: 1, kind: 1)
+    other.battery = 50
+    store.addTelemetrySample(other)
+    check(store.telemetrySamples(nodeNum: 8).count == 1, "telemetry: другие ноды не затронуты")
+}
+runTest("ChatStore (0.13.0 §4/§5): FTS5-поиск + персист телеметрии — паритет с Android") {
+    try testChatStoreFtsAndTelemetry()
+}
+
 print("")
 print("Проверок выполнено: \(checksRun)")
 if failures.isEmpty {

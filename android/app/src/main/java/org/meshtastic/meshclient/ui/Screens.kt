@@ -48,10 +48,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.meshtastic.meshclient.ChatMessage
+import org.meshtastic.meshclient.ChatStore
 import org.meshtastic.meshclient.ChannelInfo
 import org.meshtastic.meshclient.ChannelRole
 import org.meshtastic.meshclient.MeshtasticService
 import org.meshtastic.meshclient.MeshNode
+import org.meshtastic.meshclient.MeshSession
 import org.meshtastic.meshclient.pskWarning
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -75,7 +77,7 @@ internal fun EmptyPlaceholder(text: String) {
 // ---- Экран узлов ----
 
 @Composable
-fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
+fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit, onOpenChannel: (Int) -> Unit) {
     // Прямая подписка на тик сервиса в своём scope (чтение uiTick): экран
     // гарантированно перерисовывается на каждое обновление сервиса. Параметр
     // version от родителя scope надёжно не инвалидирует (content-lambda
@@ -96,6 +98,13 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
     // filterNodesForList (юнит-тест NodeFilterTest)
     var nodeFilter by remember { mutableStateOf(NodeFilter.All) }
     var searchQuery by remember { mutableStateOf("") }
+    // Глобальный поиск по всем чатам (0.13.0 §4; порт SidebarView macOS):
+    // ChatStore FTS5/LIKE — синхронный запрос к локальной SQLite; пересчёт
+    // на смену запроса (результаты зависят только от БД и запроса)
+    val messageHits = remember(searchQuery) {
+        if (searchQuery.isBlank()) emptyList()
+        else session.searchMessages(searchQuery, 30)
+    }
     /// Сортировка списка по расстоянию от нашей позиции (переключается
     /// чипом в строке фильтров; порт sortNearby macOS)
     var sortNearby by remember { mutableStateOf(false) }
@@ -229,6 +238,29 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit) {
             }
         } else {
             LazyColumn(Modifier.weight(1f)) {
+                // Результаты глобального поиска сообщений (0.13.0 §4) —
+                // над списком нод; тап открывает чат (нода/канал)
+                if (messageHits.isNotEmpty()) {
+                    item {
+                        Text(
+                            "Сообщения (${messageHits.size})",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        )
+                    }
+                    items(messageHits) { hit ->
+                        MessageHitRow(hit = hit, session = session) {
+                            if (hit.convKey.startsWith("node:")) {
+                                hit.convKey.removePrefix("node:").toUIntOrNull()
+                                    ?.let(onOpenChat)
+                            } else {
+                                hit.convKey.removePrefix("chan:").toIntOrNull()
+                                    ?.let(onOpenChannel)
+                            }
+                        }
+                    }
+                }
                 items(sortedNodes, key = { it.num.toLong() }) { node ->
                     NodeRow(
                         node = node,
@@ -834,5 +866,36 @@ internal fun filterNodesForList(
             node.num.toString().contains(q) ||
             node.hwModelText?.lowercase()?.contains(q) == true ||
             node.roleText?.lowercase()?.contains(q) == true
+    }
+}
+
+/**
+ * Строка результата глобального поиска сообщений (0.13.0 §4; порт секции
+ * «Сообщения» SidebarView macOS): заголовок чата (имя ноды/канала или !hex)
+ * + сниппет сообщения; тап открывает чат.
+ */
+@Composable
+private fun MessageHitRow(hit: ChatStore.SearchHit, session: MeshSession, onOpen: () -> Unit) {
+    val title = if (hit.convKey.startsWith("node:")) {
+        val num = hit.convKey.removePrefix("node:").toUIntOrNull() ?: 0u
+        session.node(num)?.displayName ?: "!%08x".format(num.toLong())
+    } else {
+        val idx = hit.convKey.removePrefix("chan:").toIntOrNull() ?: 0
+        session.channelsSnapshot().firstOrNull { it.index == idx }?.name ?: "Канал $idx"
+    }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onOpen)
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+    ) {
+        Text(title, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+        Text(
+            hit.snippet,
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.secondary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }

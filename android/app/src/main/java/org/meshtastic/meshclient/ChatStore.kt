@@ -100,8 +100,10 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
     private var schemaInstalled = false
 
     /** Версия схемы — якорь для будущих ALTER TABLE-миграций
-     *  (PRAGMA user_version; ревью 0.11.0, finding 5). */
-    private val schemaVersion = 1
+     *  (PRAGMA user_version; ревью 0.11.0, finding 5).
+     *  v2 — FTS5-глобальный поиск (0.13.0 §4); v3 — персист телеметрии
+     *  (0.13.0 §5). */
+    private val schemaVersion = 3
 
     private fun ensureSchema() {
         if (schemaInstalled) return
@@ -134,9 +136,218 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
                 "short_name TEXT NOT NULL DEFAULT '', latitude REAL, longitude REAL, " +
                 "alt INTEGER, last_heard TEXT)")
         installSchemaDocs()
-        // Якорь версии для будущих миграций (ревью 0.11.0, finding 5)
-        backend.exec("PRAGMA user_version = $schemaVersion")
+        migrateIfNeeded()
         schemaInstalled = true
+    }
+
+    /** FTS5 доступна (проба при каждом старте: minSdk 26 — на Android 8.0
+     *  FTS5 может не быть; недоступна — глобальный поиск на LIKE). */
+    private var ftsAvailable = false
+
+    private fun readUserVersion(): Int {
+        var v = 0
+        try {
+            backend.query("PRAGMA user_version", emptyList()) { row ->
+                v = (row[0] as? Long)?.toInt() ?: (row[0] as? Int)?.toInt() ?: 0
+            }
+        } catch (_: Exception) {
+            v = 0
+        }
+        return v
+    }
+
+    /** Инкрементальные миграции v1→v2 (FTS5, 0.13.0 §4), v2→v3 (телеметрия,
+     *  0.13.0 §5) — зеркало macOS ChatStore.migrateIfNeeded. Идемпотентно:
+     *  DDL — IF NOT EXISTS; rebuild FTS защищён версией (на больших БД
+     *  дорогой — только при реальном переходе v1→v2). */
+    private fun migrateIfNeeded() {
+        // Проба FTS5 при каждом старте (доступность статична для устройства)
+        ftsAvailable = try {
+            backend.exec("CREATE VIRTUAL TABLE temp.fts5_probe USING fts5(x)")
+            backend.exec("DROP TABLE temp.fts5_probe")
+            true
+        } catch (_: Exception) {
+            Diagnostics.log("ChatStore: FTS5 недоступна — глобальный поиск на LIKE")
+            false
+        }
+        if (readUserVersion() < 2 && ftsAvailable) {
+            backend.exec(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(" +
+                    "text, conv_key UNINDEXED, packet_id UNINDEXED, " +
+                    "content='messages', content_rowid='id')")
+            // Триггеры: запись — полная замена DELETE+INSERT (UPDATE текста нет)
+            backend.exec(
+                "CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN " +
+                    "INSERT INTO messages_fts(rowid, text, conv_key, packet_id) " +
+                    "VALUES (new.id, new.text, new.conv_key, new.packet_id); END")
+            backend.exec(
+                "CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN " +
+                    "INSERT INTO messages_fts(messages_fts, rowid, text, conv_key, packet_id) " +
+                    "VALUES ('delete', old.id, old.text, old.conv_key, old.packet_id); END")
+            // Наполнение существующих БД (свежая — пустая, rebuild no-op)
+            backend.exec("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
+        }
+        if (readUserVersion() < 3) {
+            backend.exec(
+                "CREATE TABLE IF NOT EXISTS telemetry_samples (" +
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                    "node_num INTEGER NOT NULL, ts INTEGER NOT NULL, kind INTEGER NOT NULL, " +
+                    "battery INTEGER, voltage REAL, env_voltage REAL, " +
+                    "channel_utilization REAL, air_util_tx REAL, uptime_seconds INTEGER, " +
+                    "temperature REAL, humidity REAL, pressure REAL, " +
+                    "gas_resistance REAL, current REAL, iaq INTEGER, " +
+                    "ch1_voltage REAL, ch1_current REAL, ch2_voltage REAL, " +
+                    "ch2_current REAL, ch3_voltage REAL, ch3_current REAL)")
+            backend.exec(
+                "CREATE INDEX IF NOT EXISTS idx_telemetry_node ON telemetry_samples(node_num, ts)")
+            // Якорь версии для будущих миграций (ревью 0.11.0, finding 5)
+            backend.exec("PRAGMA user_version = $schemaVersion")
+        }
+    }
+
+    // ---- Глобальный поиск по всем чатам (0.13.0 §4) ----
+
+    /** Результат поиска (паритет с macOS ChatStore.SearchHit). */
+    data class SearchHit(
+        val convKey: String,
+        val packetID: UInt,
+        val text: String,
+        val snippet: String,
+    )
+
+    /** Поиск по всем чатам и каналам (FTS5; без FTS5 — LIKE, паритет с
+     *  macOS). Запрос: токены кавычкируются и трактуются как префиксы. */
+    fun search(query: String, limit: Int = 50): List<SearchHit> {
+        ensureSchema()
+        val tokens = query.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return emptyList()
+        val hits = mutableListOf<SearchHit>()
+        if (ftsAvailable) {
+            val match = tokens.joinToString(" ") {
+                "\"" + it.replace("\"", "\"\"") + "\"*"
+            }
+            backend.query(
+                "SELECT m.conv_key, m.packet_id, m.text, " +
+                    "snippet(messages_fts, 0, '', '', '…', 12) " +
+                    "FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid " +
+                    "WHERE messages_fts MATCH ? ORDER BY rank LIMIT ?",
+                listOf(match, limit.toLong())) { row ->
+                val key = row[0] as? String ?: return@query
+                val pid = (row[1] as? Long)?.toUInt() ?: 0u
+                val text = row[2] as? String ?: ""
+                hits.add(SearchHit(key, pid, text, row[3] as? String ?: text))
+            }
+        } else {
+            val pattern = "%" + tokens.joinToString("%") + "%"
+            backend.query(
+                "SELECT conv_key, packet_id, text FROM messages WHERE text LIKE ? " +
+                    "ORDER BY id DESC LIMIT ?",
+                listOf(pattern, limit.toLong())) { row ->
+                val key = row[0] as? String ?: return@query
+                val pid = (row[1] as? Long)?.toUInt() ?: 0u
+                val text = row[2] as? String ?: ""
+                hits.add(SearchHit(key, pid, text, text))
+            }
+        }
+        return hits
+    }
+
+    // ---- Персист телеметрии (0.13.0 §5) ----
+
+    /** Образец телеметрии ноды (паритет с macOS ChatStore.TelemetrySample).
+     *  kind — TEL_DEVICE/TEL_ENVIRONMENT/TEL_POWER (MeshEventParser). */
+    data class TelemetrySample(
+        val nodeNum: UInt,
+        val ts: UInt,
+        val kind: Int,
+        var battery: UInt? = null,
+        var voltage: Double? = null,
+        /** EnvironmentMetrics.voltage — отдельно от device voltage */
+        var envVoltage: Double? = null,
+        var channelUtilization: Double? = null,
+        var airUtilTx: Double? = null,
+        var uptimeSeconds: UInt? = null,
+        var temperature: Double? = null,
+        var humidity: Double? = null,
+        var pressure: Double? = null,
+        var gasResistance: Double? = null,
+        var current: Double? = null,
+        var iaq: UInt? = null,
+        var ch1Voltage: Double? = null,
+        var ch1Current: Double? = null,
+        var ch2Voltage: Double? = null,
+        var ch2Current: Double? = null,
+        var ch3Voltage: Double? = null,
+        var ch3Current: Double? = null,
+    )
+
+    /** Хранить samples на ноду (ретенция: DELETE лишних при вставке) */
+    val telemetryRetentionPerNode = 500
+
+    /** Вставка образца телеметрии (ретенция per-node — самые свежие N). */
+    fun addTelemetrySample(s: TelemetrySample) {
+        ensureSchema()
+        backend.run(
+            "INSERT INTO telemetry_samples (node_num, ts, kind, battery, voltage, " +
+                "env_voltage, channel_utilization, air_util_tx, uptime_seconds, " +
+                "temperature, humidity, pressure, gas_resistance, current, iaq, " +
+                "ch1_voltage, ch1_current, ch2_voltage, ch2_current, ch3_voltage, " +
+                "ch3_current) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            listOf(
+                s.nodeNum.toLong(), s.ts.toLong(), s.kind.toLong(),
+                s.battery?.toLong(), s.voltage, s.envVoltage,
+                s.channelUtilization, s.airUtilTx, s.uptimeSeconds?.toLong(),
+                s.temperature, s.humidity, s.pressure, s.gasResistance, s.current,
+                s.iaq?.toLong(), s.ch1Voltage, s.ch1Current, s.ch2Voltage,
+                s.ch2Current, s.ch3Voltage, s.ch3Current,
+            ))
+        // Ретенция per-node: самые свежие telemetryRetentionPerNode
+        backend.run(
+            "DELETE FROM telemetry_samples WHERE node_num = ? AND id NOT IN (" +
+                "SELECT id FROM telemetry_samples WHERE node_num = ? " +
+                "ORDER BY ts DESC, id DESC LIMIT ?)",
+            listOf(s.nodeNum.toLong(), s.nodeNum.toLong(),
+                telemetryRetentionPerNode.toLong()))
+    }
+
+    /** Samples ноды (свежие первыми) — для графиков (0.14?) и тестов. */
+    fun telemetrySamples(nodeNum: UInt, limit: Int = 500): List<TelemetrySample> {
+        ensureSchema()
+        val out = mutableListOf<TelemetrySample>()
+        backend.query(
+            "SELECT node_num, ts, kind, battery, voltage, env_voltage, " +
+                "channel_utilization, air_util_tx, uptime_seconds, temperature, " +
+                "humidity, pressure, gas_resistance, current, iaq, ch1_voltage, " +
+                "ch1_current, ch2_voltage, ch2_current, ch3_voltage, ch3_current " +
+                "FROM telemetry_samples WHERE node_num = ? " +
+                "ORDER BY ts DESC, id DESC LIMIT ?",
+            listOf(nodeNum.toLong(), limit.toLong())) { row ->
+                val num = (row[0] as? Long)?.toUInt() ?: return@query
+                val ts = (row[1] as? Long)?.toUInt() ?: return@query
+                val kind = (row[2] as? Long)?.toInt() ?: return@query
+                out.add(TelemetrySample(
+                    nodeNum = num, ts = ts, kind = kind,
+                    battery = (row[3] as? Long)?.toUInt(),
+                    voltage = row[4] as? Double,
+                    envVoltage = row[5] as? Double,
+                    channelUtilization = row[6] as? Double,
+                    airUtilTx = row[7] as? Double,
+                    uptimeSeconds = (row[8] as? Long)?.toUInt(),
+                    temperature = row[9] as? Double,
+                    humidity = row[10] as? Double,
+                    pressure = row[11] as? Double,
+                    gasResistance = row[12] as? Double,
+                    current = row[13] as? Double,
+                    iaq = (row[14] as? Long)?.toUInt(),
+                    ch1Voltage = row[15] as? Double,
+                    ch1Current = row[16] as? Double,
+                    ch2Voltage = row[17] as? Double,
+                    ch2Current = row[18] as? Double,
+                    ch3Voltage = row[19] as? Double,
+                    ch3Current = row[20] as? Double,
+                ))
+            }
+        return out
     }
 
     // ---- Дискрипторы схемы (на русском; зеркало macOS ChatStore) ----

@@ -279,8 +279,280 @@ public final class ChatStore {
             "PRAGMA user_version = 1",
         ]
         for sql in schema where !dbExec(sql) { return false }
+        guard migrateIfNeeded() else { return false }
         installSchemaDocs()
         return true
+    }
+
+    // MARK: - Миграции схемы (якорь user_version; ревью 0.11.0 finding 5)
+
+    /// FTS5 доступна (macOS: системный libsqlite3 — да; флаг для паритета
+    /// с Android-пробой). Недоступна — глобальный поиск падает на LIKE.
+    private var ftsAvailable = true
+
+    /// Инкрементальные миграции: v1→v2 (FTS5-глобальный поиск, 0.13.0 §4),
+    /// v2→v3 (персист телеметрии, 0.13.0 §5). Идемпотентно: DDL — IF NOT
+    /// EXISTS; rebuild FTS защищён версией (на больших БД дорогой — только
+    /// при реальном переходе v1→v2).
+    private func migrateIfNeeded() -> Bool {
+        var version = 0
+        dbQuery("PRAGMA user_version") { stmt in
+            version = Int(colInt(stmt, 0) ?? 0)
+        }
+        if version < 2 {
+            ftsAvailable = dbExec("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+                    text, conv_key UNINDEXED, packet_id UNINDEXED,
+                    content='messages', content_rowid='id')
+            """)
+            if ftsAvailable {
+                // Триггеры синхронизируют FTS с messages (запись — полная
+                // замена DELETE+INSERT под транзакцией; UPDATE текста нет)
+                let triggers = [
+                    """
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+                      INSERT INTO messages_fts(rowid, text, conv_key, packet_id)
+                      VALUES (new.id, new.text, new.conv_key, new.packet_id);
+                    END
+                    """,
+                    """
+                    CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+                      INSERT INTO messages_fts(messages_fts, rowid, text, conv_key, packet_id)
+                      VALUES ('delete', old.id, old.text, old.conv_key, old.packet_id);
+                    END
+                    """,
+                ]
+                for sql in triggers where !dbExec(sql) { return false }
+                // Наполнение существующих БД (свежая — пустая, rebuild no-op)
+                if !dbExec("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')") {
+                    return false
+                }
+            } else {
+                Diagnostics.log("ChatStore: FTS5 недоступна — глобальный поиск на LIKE")
+            }
+            if !dbExec("PRAGMA user_version = 2") { return false }
+            version = 2
+        }
+        if version < 3 {
+            let ok = dbExec("""
+                CREATE TABLE IF NOT EXISTS telemetry_samples (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    node_num INTEGER NOT NULL, ts INTEGER NOT NULL, kind INTEGER NOT NULL,
+                    battery INTEGER, voltage REAL, env_voltage REAL,
+                    channel_utilization REAL,
+                    air_util_tx REAL, uptime_seconds INTEGER,
+                    temperature REAL, humidity REAL, pressure REAL,
+                    gas_resistance REAL, current REAL, iaq INTEGER,
+                    ch1_voltage REAL, ch1_current REAL, ch2_voltage REAL,
+                    ch2_current REAL, ch3_voltage REAL, ch3_current REAL)
+            """)
+                && dbExec("CREATE INDEX IF NOT EXISTS idx_telemetry_node ON telemetry_samples(node_num, ts)")
+                && dbExec("PRAGMA user_version = 3")
+            if !ok { return false }
+        }
+        return true
+    }
+
+    // MARK: - Глобальный поиск по всем чатам (0.13.0 §4)
+
+    /// Результат поиска: чат (conv_key «node:N»/«chan:N»), id пакета,
+    /// полный текст и сниппет (FTS5 snippet; LIKE-путь — текст целиком).
+    public struct SearchHit {
+        public let convKey: String
+        public let packetID: UInt32
+        public let text: String
+        public let snippet: String
+
+        public init(convKey: String, packetID: UInt32, text: String, snippet: String) {
+            self.convKey = convKey
+            self.packetID = packetID
+            self.text = text
+            self.snippet = snippet
+        }
+    }
+
+    /// Поиск по всем чатам и каналам (FTS5; без FTS5 — LIKE, паритет с
+    /// Android). Запрос: токены кавычкируются и трактуются как префиксы
+    /// ("tok1"* "tok2"*) — спецсимволы FTS5 экранируются кавычками.
+    public func search(_ query: String, limit: Int = 50) -> [SearchHit] {
+        queue.sync {
+            guard ensureDB() else { return [] }
+            let tokens = query.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            guard !tokens.isEmpty else { return [] }
+            var hits: [SearchHit] = []
+            if ftsAvailable {
+                let match = tokens.map {
+                    "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"*"
+                }.joined(separator: " ")
+                dbQuery("""
+                    SELECT m.conv_key, m.packet_id, m.text,
+                           snippet(messages_fts, 0, '', '', '…', 12)
+                    FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
+                    WHERE messages_fts MATCH ?
+                    ORDER BY rank LIMIT ?
+                    """, { stmt in
+                    bindText(stmt, 1, match)
+                    bindInt(stmt, 2, Int64(limit))
+                }, { stmt in
+                    guard let key = colText(stmt, 0),
+                          let pid = colInt(stmt, 1), let id = UInt32(exactly: pid),
+                          let text = colText(stmt, 2) else { return }
+                    hits.append(SearchHit(convKey: key, packetID: id, text: text,
+                                          snippet: colText(stmt, 3) ?? text))
+                })
+            } else {
+                // LIKE-фолбэк (нет FTS5): contains по токенам, свежие первыми
+                let pattern = "%" + tokens.joined(separator: "%") + "%"
+                dbQuery("""
+                    SELECT conv_key, packet_id, text FROM messages
+                    WHERE text LIKE ? ORDER BY id DESC LIMIT ?
+                    """, { stmt in
+                    bindText(stmt, 1, pattern)
+                    bindInt(stmt, 2, Int64(limit))
+                }, { stmt in
+                    guard let key = colText(stmt, 0),
+                          let pid = colInt(stmt, 1), let id = UInt32(exactly: pid),
+                          let text = colText(stmt, 2) else { return }
+                    hits.append(SearchHit(convKey: key, packetID: id, text: text, snippet: text))
+                })
+            }
+            return hits
+        }
+    }
+
+    // MARK: - Персист телеметрии (0.13.0 §5)
+
+    /// Образец телеметрии ноды (TELEMETRY_APP): поля по вариантам —
+    /// отсутствующие NULL. kind — MESHC_TEL_* (1 device, 2 env, 3 power).
+    public struct TelemetrySample {
+        public var nodeNum: UInt32
+        public var ts: UInt32          // epoch-секунды (tel_time пакета или приём)
+        public var kind: Int32
+        public var battery: UInt32?
+        public var voltage: Double?
+        /// EnvironmentMetrics.voltage (отдельно от device voltage — один
+        /// пакет может нести оба варианта)
+        public var envVoltage: Double?
+        public var channelUtilization: Double?
+        public var airUtilTx: Double?
+        public var uptimeSeconds: UInt32?
+        public var temperature: Double?
+        public var humidity: Double?
+        public var pressure: Double?
+        public var gasResistance: Double?
+        public var current: Double?
+        public var iaq: UInt32?
+        public var ch1Voltage: Double?
+        public var ch1Current: Double?
+        public var ch2Voltage: Double?
+        public var ch2Current: Double?
+        public var ch3Voltage: Double?
+        public var ch3Current: Double?
+
+        public init(nodeNum: UInt32, ts: UInt32, kind: Int32) {
+            self.nodeNum = nodeNum
+            self.ts = ts
+            self.kind = kind
+        }
+    }
+
+    /// Хранить samples на ноду (ретенция: DELETE лишних при вставке)
+    public static let telemetryRetentionPerNode = 500
+
+    /// Вставка образца (очередь store; ретенция per-node — самые свежие N)
+    public func addTelemetrySample(_ s: TelemetrySample) {
+        queue.async { [weak self] in
+            guard let self, self.ensureDB() else { return }
+            self.insertTelemetryLocked(s)
+        }
+    }
+
+    /// Samples ноды (свежие первыми) — для графиков (0.14?) и тестов
+    public func telemetrySamples(nodeNum: UInt32, limit: Int = 500) -> [TelemetrySample] {
+        queue.sync {
+            guard ensureDB() else { return [] }
+            var out: [TelemetrySample] = []
+            dbQuery("""
+                SELECT node_num, ts, kind, battery, voltage, env_voltage,
+                       channel_utilization, air_util_tx, uptime_seconds, temperature,
+                       humidity, pressure, gas_resistance, current, iaq, ch1_voltage,
+                       ch1_current, ch2_voltage, ch2_current, ch3_voltage, ch3_current
+                FROM telemetry_samples WHERE node_num = ?
+                ORDER BY ts DESC, id DESC LIMIT ?
+                """, { stmt in
+                bindInt(stmt, 1, Int64(nodeNum))
+                bindInt(stmt, 2, Int64(limit))
+            }, { stmt in
+                guard let num = colInt(stmt, 0), let n = UInt32(exactly: num),
+                      let ts = colInt(stmt, 1), let t = UInt32(exactly: ts),
+                      let kind = colInt(stmt, 2) else { return }
+                var s = TelemetrySample(nodeNum: n, ts: t, kind: Int32(kind))
+                s.battery = colInt(stmt, 3).flatMap { UInt32(exactly: $0) }
+                s.voltage = colDouble(stmt, 4)
+                s.envVoltage = colDouble(stmt, 5)
+                s.channelUtilization = colDouble(stmt, 6)
+                s.airUtilTx = colDouble(stmt, 7)
+                s.uptimeSeconds = colInt(stmt, 8).flatMap { UInt32(exactly: $0) }
+                s.temperature = colDouble(stmt, 9)
+                s.humidity = colDouble(stmt, 10)
+                s.pressure = colDouble(stmt, 11)
+                s.gasResistance = colDouble(stmt, 12)
+                s.current = colDouble(stmt, 13)
+                s.iaq = colInt(stmt, 14).flatMap { UInt32(exactly: $0) }
+                s.ch1Voltage = colDouble(stmt, 15)
+                s.ch1Current = colDouble(stmt, 16)
+                s.ch2Voltage = colDouble(stmt, 17)
+                s.ch2Current = colDouble(stmt, 18)
+                s.ch3Voltage = colDouble(stmt, 19)
+                s.ch3Current = colDouble(stmt, 20)
+                out.append(s)
+            })
+            return out
+        }
+    }
+
+    private func insertTelemetryLocked(_ s: TelemetrySample) {
+        let ok = dbRun("""
+            INSERT INTO telemetry_samples (node_num, ts, kind, battery, voltage,
+                env_voltage, channel_utilization, air_util_tx, uptime_seconds,
+                temperature, humidity, pressure, gas_resistance, current, iaq,
+                ch1_voltage, ch1_current, ch2_voltage, ch2_current, ch3_voltage,
+                ch3_current)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """) { stmt in
+            bindInt(stmt, 1, Int64(s.nodeNum))
+            bindInt(stmt, 2, Int64(s.ts))
+            bindInt(stmt, 3, Int64(s.kind))
+            bindInt(stmt, 4, s.battery.map(Int64.init))
+            bindDouble(stmt, 5, s.voltage)
+            bindDouble(stmt, 6, s.envVoltage)
+            bindDouble(stmt, 7, s.channelUtilization)
+            bindDouble(stmt, 8, s.airUtilTx)
+            bindInt(stmt, 9, s.uptimeSeconds.map(Int64.init))
+            bindDouble(stmt, 10, s.temperature)
+            bindDouble(stmt, 11, s.humidity)
+            bindDouble(stmt, 12, s.pressure)
+            bindDouble(stmt, 13, s.gasResistance)
+            bindDouble(stmt, 14, s.current)
+            bindInt(stmt, 15, s.iaq.map(Int64.init))
+            bindDouble(stmt, 16, s.ch1Voltage)
+            bindDouble(stmt, 17, s.ch1Current)
+            bindDouble(stmt, 18, s.ch2Voltage)
+            bindDouble(stmt, 19, s.ch2Current)
+            bindDouble(stmt, 20, s.ch3Voltage)
+            bindDouble(stmt, 21, s.ch3Current)
+        }
+        guard ok else { return }
+        // Ретенция per-node: самые свежие Self.telemetryRetentionPerNode
+        dbRun("""
+            DELETE FROM telemetry_samples WHERE node_num = ? AND id NOT IN (
+                SELECT id FROM telemetry_samples WHERE node_num = ?
+                ORDER BY ts DESC, id DESC LIMIT ?)
+            """) { stmt in
+            bindInt(stmt, 1, Int64(s.nodeNum))
+            bindInt(stmt, 2, Int64(s.nodeNum))
+            bindInt(stmt, 3, Int64(Self.telemetryRetentionPerNode))
+        }
     }
 
     // MARK: - Дискрипторы схемы (на русском)

@@ -229,4 +229,75 @@ class ChatStoreTest {
         val again = jdbcChatStore(file).load()
         assertEquals(0, again.direct.values.sumOf { it.size })
     }
+
+    // ---- Глобальный поиск (0.13.0 §4): FTS5 (sqlite-jdbc 3.47 — FTS5 есть) ----
+
+    @Test
+    fun testFtsSearchFindsMessages() {
+        val file = File(tempDir.root, "chats.json")
+        val store = jdbcChatStore(file)
+        val archive = ChatStore.Archive()
+        archive.direct[7u] = mutableListOf(
+            message(1u, "привет mesh"), message(2u, "совсем другой текст"))
+        archive.channels[0] = mutableListOf(
+            ChatMessage(packetID = 3u, fromNode = 9u, text = "канал mesh-сообщение",
+                isIncoming = true))
+        store.save(archive)
+
+        val hits = store.search("mesh")
+        assertTrue(hits.any { it.convKey == "node:7" && it.packetID == 1u })
+        assertTrue(hits.any { it.convKey == "chan:0" && it.packetID == 3u })
+        assertTrue(store.search("xyzнет").isEmpty())
+        // Спецсимволы FTS5 экранируются кавычками — не бросают исключение
+        store.search("\"- OR (")
+    }
+
+    @Test
+    fun testFtsSearchPrefixAndDeleteSync() {
+        val file = File(tempDir.root, "chats.json")
+        val store = jdbcChatStore(file)
+        val archive = ChatStore.Archive()
+        archive.direct[7u] = mutableListOf(
+            message(1u, "привет mesh"), message(2u, "другой"))
+        store.save(archive)
+        // Префиксное сопоставление: "mesh" находит "mesh-сообщение"-подобные токены
+        val archive2 = ChatStore.Archive()
+        archive2.direct[7u] = mutableListOf(
+            message(1u, "привет mesh-сеть"), message(2u, "другой"))
+        store.save(archive2)
+        assertTrue(store.search("mesh").any { it.text.contains("mesh-сеть") })
+        // Удаление сообщения (полная замена) — FTS синхронизируется триггером
+        val archive3 = ChatStore.Archive()
+        archive3.direct[7u] = mutableListOf(message(2u, "другой"))
+        store.save(archive3)
+        assertTrue(store.search("mesh-сеть").isEmpty())
+    }
+
+    // ---- Персист телеметрии (0.13.0 §5) ----
+
+    @Test
+    fun testTelemetryPersistenceAndRetention() {
+        val store = jdbcChatStore(File(tempDir.root, "chats.json"))
+        store.addTelemetrySample(ChatStore.TelemetrySample(
+            nodeNum = 7u, ts = 1000u, kind = 1, battery = 87u,
+            voltage = 4.05, temperature = 21.5, ch1Voltage = 4.1))
+        val samples = store.telemetrySamples(7u)
+        assertEquals(1, samples.size)
+        assertEquals(87u, samples[0].battery)
+        assertEquals(4.05, samples[0].voltage!!, 1e-9)
+        assertEquals(21.5, samples[0].temperature!!, 1e-9)
+        assertEquals(4.1, samples[0].ch1Voltage!!, 1e-9)
+        // Ретенция per-node: 600 образцов → свежие 500
+        repeat(600) { i ->
+            store.addTelemetrySample(ChatStore.TelemetrySample(
+                nodeNum = 7u, ts = (2000 + i).toUInt(), kind = 1,
+                battery = (i % 100).toUInt()))
+        }
+        val kept = store.telemetrySamples(7u)
+        assertEquals(500, kept.size)
+        assertEquals(2599u, kept[0].ts) // свежие первыми
+        // Другие ноды не затронуты
+        store.addTelemetrySample(ChatStore.TelemetrySample(nodeNum = 8u, ts = 1u, kind = 1))
+        assertEquals(1, store.telemetrySamples(8u).size)
+    }
 }

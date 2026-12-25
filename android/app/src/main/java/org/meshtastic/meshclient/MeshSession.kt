@@ -1450,6 +1450,9 @@ class MeshSession(
         }
         node.telemetry = tel
         nodes[nodeNum] = node
+        // Персист телеметрии (0.13.0 §5): образец на пакет — для графиков/
+        // трендов (telemetry_samples, user_version=3); ретенция per-node
+        persistTelemetrySample(pkt, nodeNum)
         // Телеметрия смержена и закоммичена — проверить алерты батареи
         evaluateNodeAlerts()
         // Диагностика масштаба телеметрии: сырые значения из пакета (прошивка
@@ -1460,6 +1463,40 @@ class MeshSession(
                 "chUtil=${pkt.telChannelUtilization} airTx=${pkt.telAirUtilTx} [MeshC]")
                 .format(nodeNum.toLong())
         )
+    }
+
+    /** Пакет телеметрии → образец ChatStore (0.13.0 §5; порт macOS
+        persistTelemetrySample). ts: tel_time пакета или время приёма. */
+    private fun persistTelemetrySample(pkt: MeshEvent.MeshPacketEvent, nodeNum: UInt) {
+        store?.addTelemetrySample(ChatStore.TelemetrySample(
+            nodeNum = nodeNum,
+            ts = pkt.telTime ?: (System.currentTimeMillis() / 1000).toUInt(),
+            kind = pkt.telKind ?: return,
+            battery = pkt.telBatteryLevel,
+            voltage = pkt.telVoltage?.toDouble(),
+            envVoltage = pkt.telEnvVoltage?.toDouble(),
+            channelUtilization = pkt.telChannelUtilization?.toDouble(),
+            airUtilTx = pkt.telAirUtilTx?.toDouble(),
+            uptimeSeconds = pkt.telUptimeSeconds,
+            temperature = pkt.telTemperature?.toDouble(),
+            humidity = pkt.telHumidity?.toDouble(),
+            pressure = pkt.telPressure?.toDouble(),
+            gasResistance = pkt.telGasResistance?.toDouble(),
+            current = pkt.telCurrent?.toDouble(),
+            iaq = pkt.telIaq,
+            ch1Voltage = pkt.telCh1Voltage?.toDouble(),
+            ch1Current = pkt.telCh1Current?.toDouble(),
+            ch2Voltage = pkt.telCh2Voltage?.toDouble(),
+            ch2Current = pkt.telCh2Current?.toDouble(),
+            ch3Voltage = pkt.telCh3Voltage?.toDouble(),
+            ch3Current = pkt.telCh3Current?.toDouble(),
+        ))
+    }
+
+    /** Глобальный поиск по всем чатам и каналам (0.13.0 §4; порт macOS
+        searchMessages). UI: поле поиска на главном экране. */
+    fun searchMessages(query: String, limit: Int = 50): List<ChatStore.SearchHit> {
+        return store?.search(query, limit) ?: emptyList()
     }
 
     /** Подсказка свежести цели трассировки (порт macOS): null — нода в

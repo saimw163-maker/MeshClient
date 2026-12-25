@@ -239,9 +239,17 @@ fun MeshClientApp() {
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             when (tab) {
-                Tab.Nodes -> NodesScreen(version) { nodeNum ->
-                    chatStack = chatStack + ChatScreen.Personal(nodeNum)
-                }
+                Tab.Nodes -> NodesScreen(
+                    version = version,
+                    onOpenChat = { nodeNum ->
+                        chatStack = chatStack + ChatScreen.Personal(nodeNum)
+                    },
+                    // Глобальный поиск сообщений (0.13.0 §4): hit канала
+                    // открывает групповой чат (как вкладка «Каналы»)
+                    onOpenChannel = { channelIndex ->
+                        chatStack = chatStack + ChatScreen.Group(channelIndex)
+                    },
+                )
                 Tab.Channels -> ChannelsScreen(version) { channelIndex ->
                     chatStack = chatStack + ChatScreen.Group(channelIndex)
                 }
