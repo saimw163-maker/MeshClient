@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -41,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -357,12 +359,15 @@ fun MapScreen(
     }
 
     Column(Modifier.fillMaxSize()) {
-        // Кнопки — единая строка по правому краю; сводка своей ноды убрана
-        // по запросу (25.12) — карте достаётся больше места. Справочно:
-        // кнопка в Row с текстовым Column(weight 1f) сжимала текст до ~65dp
-        // → заголовок ~1950px → weight(1f) карты схлопывался в 0 (MapView
-        // 0,0-1080,0; ручной тест 25.12). Текстового соседа нет — сжимать
-        // нечего, высота заголовка компактна и стабильна.
+        // Кнопки — ОДИНАКОВОГО размера: weight(1f) делит ширину строки
+        // поровну между тремя кнопками (разная ширина «В эфире» / «Показать
+        // все» / «📤 Позиции» по содержимому бросалась в глаза — 25.12).
+        // Подписи уменьшены 13→11 sp, горизонтальный padding 24→12 dp
+        // (HEADER_BUTTON_PADDING), чтобы «Показать все» уверенно помещалось
+        // в равную долю (~121 dp на 411-dp экране, ~104 dp на 360-dp);
+        // maxLines=1 + Ellipsis — страховка от переноса строк (двухстрочный
+        // заголовок ломал раскладку, коммит b73747e). Сводка своей ноды
+        // убрана по запросу (25.12) — карте достаётся больше места.
         Surface(color = MaterialTheme.colorScheme.surfaceVariant) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
@@ -377,6 +382,8 @@ fun MapScreen(
                 // Активность — только цветом контейнера/текста/иконки.
                 Button(
                     onClick = { heardOnly = !heardOnly },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = HEADER_BUTTON_PADDING,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = if (heardOnly) COLOR_HEARD_ONLY_BTN
                         else MaterialTheme.colorScheme.secondaryContainer,
@@ -385,17 +392,21 @@ fun MapScreen(
                     ),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        RadioWaveIcon(Modifier.size(13.dp))
+                        RadioWaveIcon(Modifier.size(12.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text("В эфире", fontSize = 13.sp)
+                        Text("В эфире", fontSize = 11.sp,
+                             maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 Spacer(Modifier.width(8.dp))
                 Button(
                     onClick = { fitAllNodes(mapView, nodesWithGeo) },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = HEADER_BUTTON_PADDING,
                     enabled = nodesWithGeo.isNotEmpty(),
                 ) {
-                    Text("Показать все", fontSize = 13.sp)
+                    Text("Показать все", fontSize = 11.sp,
+                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Spacer(Modifier.width(8.dp))
                 // Экспорт позиций (0.13.0 §3; паритет с macOS MapView-меню)
@@ -409,9 +420,12 @@ fun MapScreen(
                         }
                         showPositionExportFormat = true
                     },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = HEADER_BUTTON_PADDING,
                     enabled = nodesWithGeo.isNotEmpty(),
                 ) {
-                    Text("📤 Позиции", fontSize = 13.sp)
+                    Text("📤 Позиции", fontSize = 11.sp,
+                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -495,6 +509,14 @@ private val COLOR_HEARD_TRACE = 0xFF4CAF50.toInt()
     (ArrayIndexOutOfBoundsException при отрисовке фона кнопки) */
 private val COLOR_HEARD_ONLY_BTN = androidx.compose.ui.graphics.Color(
     red = 0x4C / 255f, green = 0xAF / 255f, blue = 0x50 / 255f)
+
+/**
+ * Padding кнопок заголовка карты: горизонтальный уменьшен (дефолт Material3
+ * Button — 24 dp) под подписи 11 sp, чтобы три одинаковые кнопки (weight 1f)
+ * помещались даже на 360-dp экранах; вертикальный — дефолтный Material3
+ * (8 dp, ButtonDefaults.ButtonVerticalPadding), высота кнопок не меняется.
+ */
+private val HEADER_BUTTON_PADDING = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
 
 /**
  * Иконка «в эфире» — точка + лучи по бокам (паритет с macOS MapView Toggle:
