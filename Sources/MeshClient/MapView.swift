@@ -18,6 +18,8 @@ struct MapView: View {
     /// Размер карты в пунктах — для расчёта span региона под zoom 17
     /// (при простом открытии; захватывается GeometryReader из background)
     @State private var mapViewSize: CGSize = .zero
+    /// Ошибка экспорта позиций (alert; порт Toast Android MapScreen)
+    @State private var exportError: String?
 
     private struct PositionedNode: Identifiable {
         /// id включает координаты — аннотация пересоздаётся при смене позиции
@@ -48,6 +50,25 @@ struct MapView: View {
                                   isMine: node.num == session.myNodeNum,
                                   isSelected: node.num == session.highlightedNodeNum,
                                   hopBadge: badge)
+        }
+    }
+
+    /// Все ноды с позицией (без фильтра «В эфире») — для экспорта позиций
+    /// (0.13.0 §3): «(0,0) = не задана» — та же семантика, что у positionedNodes
+    private var allPositionedNodes: [MeshNode] {
+        session.nodes.values.filter { $0.hasValidPosition }.sorted { $0.num < $1.num }
+    }
+
+    /// Экспорт позиций (0.13.0 §3): точки из нод с позицией →
+    /// NodePositionsSave (NSSavePanel). Паритет с Android MapScreen.
+    private func exportPositions(_ format: NodePositionsExport.Format) {
+        let points: [NodePositionsExport.Point] = allPositionedNodes.map { node in
+            NodePositionsExport.Point(num: node.num, name: node.displayName,
+                                      latitude: node.latitude!, longitude: node.longitude!,
+                                      altitude: node.altitude)
+        }
+        NodePositionsSave.save(points: points, format: format) { msg in
+            exportError = msg
         }
     }
 
@@ -196,6 +217,26 @@ struct MapView: View {
                 .help("Вписать все узлы с позициями в вид")
                 .disabled(positionedNodes.isEmpty)
             }
+            // Экспорт позиций нод (0.13.0 §3): GPX/KML для полевых сценариев
+            // (порт Android MapScreen «📤 Позиции»)
+            ToolbarItem {
+                Menu {
+                    Button("GPX (маршрутные точки)") { exportPositions(.gpx) }
+                    Button("KML (Google Earth)") { exportPositions(.kml) }
+                } label: {
+                    Label("Экспорт позиций", systemImage: "square.and.arrow.up")
+                }
+                .help("Экспорт позиций нод с координатами (GPX/KML)")
+                .disabled(allPositionedNodes.isEmpty)
+            }
+        }
+        .alert("Ошибка экспорта", isPresented: Binding(
+            get: { exportError != nil },
+            set: { if !$0 { exportError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(exportError ?? "")
         }
         .overlay(alignment: .topTrailing) {
             // Режим «В эфире»: фильтр карты по слышимости за последний час

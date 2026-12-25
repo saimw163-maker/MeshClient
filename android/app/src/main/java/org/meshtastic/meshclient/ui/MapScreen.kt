@@ -29,6 +29,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -43,12 +44,21 @@ import org.meshtastic.meshclient.Diagnostics
 import org.meshtastic.meshclient.MeshNode
 import org.meshtastic.meshclient.MeshSession
 import org.meshtastic.meshclient.MeshtasticService
+import org.meshtastic.meshclient.NodePositionsExport
 import org.meshtastic.meshclient.R
 import org.meshtastic.meshclient.TraceRoutePath
 import org.osmdroid.views.overlay.infowindow.MarkerInfoWindow
 import android.view.View
 import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
 import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.BoundingBox
@@ -102,6 +112,39 @@ fun MapScreen(
         .filter { it.hasValidPosition }
         .filter { !heardOnly || it.isRecentlyHeard() } // режим «В эфире»
         .distinctBy { it.num }
+
+    // Экспорт позиций (0.13.0 §3; паритет с macOS MapView «Экспорт позиций…»):
+    // диалог формата → SAF-ланчер → запись байтов (порт паттерна экспорта
+    // ChatScreen; построители — чистый NodePositionsExport)
+    val exportScope = rememberCoroutineScope()
+    var positionExportPoints by remember {
+        mutableStateOf<List<NodePositionsExport.Point>>(emptyList())
+    }
+    var showPositionExportFormat by remember { mutableStateOf(false) }
+    val exportGpxLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/gpx+xml")
+    ) { uri ->
+        val pts = positionExportPoints
+        exportScope.launch {
+            writePositionBytes(
+                context, uri,
+                NodePositionsExport.bytes(pts, NodePositionsExport.Format.GPX),
+                NodePositionsExport.suggestedFilename(NodePositionsExport.Format.GPX),
+            )
+        }
+    }
+    val exportKmlLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/vnd.google-earth.kml+xml")
+    ) { uri ->
+        val pts = positionExportPoints
+        exportScope.launch {
+            writePositionBytes(
+                context, uri,
+                NodePositionsExport.bytes(pts, NodePositionsExport.Format.KML),
+                NodePositionsExport.suggestedFilename(NodePositionsExport.Format.KML),
+            )
+        }
+    }
 
     val mapView = remember {
         MapView(context).apply {
@@ -360,6 +403,21 @@ fun MapScreen(
                 ) {
                     Text("Показать все", fontSize = 13.sp)
                 }
+                // Экспорт позиций (0.13.0 §3; паритет с macOS MapView-меню)
+                Button(
+                    onClick = {
+                        positionExportPoints = nodesWithGeo.mapNotNull { node ->
+                            val lat = node.latitude ?: return@mapNotNull null
+                            val lon = node.longitude ?: return@mapNotNull null
+                            NodePositionsExport.Point(
+                                node.num, node.displayName, lat, lon, node.altitude)
+                        }
+                        showPositionExportFormat = true
+                    },
+                    enabled = nodesWithGeo.isNotEmpty(),
+                ) {
+                    Text("📤 Позиции", fontSize = 13.sp)
+                }
             }
         }
         Spacer(Modifier.height(4.dp))
@@ -367,6 +425,52 @@ fun MapScreen(
             factory = { mapView },
             modifier = Modifier.weight(1f).fillMaxWidth(),
         )
+    }
+
+    // Экспорт позиций (0.13.0 §3): диалог выбора формата (порт меню macOS
+    // MapView «Экспорт позиций…»)
+    if (showPositionExportFormat) {
+        AlertDialog(
+            onDismissRequest = { showPositionExportFormat = false },
+            title = { Text("Экспорт позиций") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("GPX — маршрутные точки (Garmin, ручные карты). " +
+                         "KML — Google Earth.")
+                    TextButton(onClick = {
+                        showPositionExportFormat = false
+                        exportGpxLauncher.launch(
+                            NodePositionsExport.suggestedFilename(NodePositionsExport.Format.GPX))
+                    }) { Text("GPX") }
+                    TextButton(onClick = {
+                        showPositionExportFormat = false
+                        exportKmlLauncher.launch(
+                            NodePositionsExport.suggestedFilename(NodePositionsExport.Format.KML))
+                    }) { Text("KML") }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPositionExportFormat = false }) { Text("Отмена") }
+            },
+        )
+    }
+}
+
+/** Запись экспорта позиций (0.13.0 §3; порт writeExportBytes — данные уже
+    построены, на IO; Toast — на main). */
+private suspend fun writePositionBytes(context: Context, uri: android.net.Uri?,
+                                       bytes: ByteArray, fileName: String) {
+    if (uri == null) return // пользователь отменил выбор файла
+    try {
+        withContext(Dispatchers.IO) {
+            context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+        }
+        Diagnostics.log("Экспорт позиций: $fileName (${bytes.size} байт)")
+        Toast.makeText(context, "Позиции экспортированы: $fileName", Toast.LENGTH_SHORT).show()
+    } catch (e: Exception) {
+        Diagnostics.log("Ошибка экспорта позиций: $fileName — ${e.message}")
+        Toast.makeText(context, "Ошибка экспорта: ${e.message ?: "неизвестная"}",
+                       Toast.LENGTH_LONG).show()
     }
 }
 

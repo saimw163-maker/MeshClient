@@ -154,3 +154,38 @@ enum ChatExportUI {
         }
     }
 }
+
+/// Экспорт позиций нод (0.13.0 §3): формат → NSSavePanel → запись
+/// (порт Android MapScreen «📤 Позиции»). Построители — чистый
+/// NodePositionsExport (MeshClientCore; паритет с Android).
+enum NodePositionsSave {
+    @MainActor
+    static func save(points: [NodePositionsExport.Point],
+                     format: NodePositionsExport.Format,
+                     onError: @escaping (String) -> Void) {
+        let panel = NSSavePanel()
+        panel.title = "Экспорт позиций"
+        panel.prompt = "Сохранить"
+        // gpx/kml — расширенные типы; нет в системе — без ограничения
+        if let ext = UTType(filenameExtension: format.rawValue) {
+            panel.allowedContentTypes = [ext]
+        }
+        panel.nameFieldStringValue = NodePositionsExport.suggestedFilename(format)
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            // Построение и запись — на фоновой очереди (паттерн ChatExportUI.save)
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let data = NodePositionsExport.data(points, format: format)
+                    try data.write(to: url, options: .atomic)
+                    Diagnostics.log("Экспорт позиций: \(url.path) (\(format.rawValue), \(data.count) байт)")
+                } catch {
+                    Diagnostics.log("Ошибка экспорта позиций: \(error.localizedDescription)")
+                    DispatchQueue.main.async {
+                        onError("Не удалось сохранить файл: \(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+    }
+}

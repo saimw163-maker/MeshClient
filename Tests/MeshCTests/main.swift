@@ -3144,6 +3144,72 @@ runTest("PSK-аудит (0.13.0 §1): классификация и тексты
     testPskAudit()
 }
 
+// ---- 0.13.0 §3: экспорт позиций — векторы паритета с Android ----
+// NodePositionsExportTest.kt (Android) содержит те же векторы
+func testNodePositionsExport() {
+    // Фикстура: 999 с высотой, 555 без — вход перепутан (проверка сортировки)
+    let pts = [
+        NodePositionsExport.Point(num: 999, name: "Тест-нода (!000003e7)",
+                                  latitude: 53.24431, longitude: 50.18583, altitude: 150),
+        NodePositionsExport.Point(num: 555, name: "Ретранслятор (!0000022b)",
+                                  latitude: 53.25, longitude: 50.2),
+    ]
+    let gpxExpected = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <gpx version="1.1" creator="MeshClient" xmlns="http://www.topografix.com/GPX/1/1">
+      <wpt lat="53.2500000" lon="50.2000000">
+        <name>Ретранслятор (!0000022b)</name>
+      </wpt>
+      <wpt lat="53.2443100" lon="50.1858300">
+        <ele>150</ele>
+        <name>Тест-нода (!000003e7)</name>
+      </wpt>
+    </gpx>
+
+    """
+    let gpx = String(decoding: NodePositionsExport.gpx(points: pts), as: UTF8.self)
+    expectEqual(gpx, gpxExpected, "gpx: точное совпадение (сортировка по num, ele, name)")
+    let gpxFromSorted = String(decoding: NodePositionsExport.gpx(points: [pts[1], pts[0]]),
+                               as: UTF8.self)
+    expectEqual(gpxFromSorted, gpxExpected, "gpx: порядок входа не важен (сортировка)")
+
+    let kmlExpected = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <kml xmlns="http://www.opengis.net/kml/2.2">
+      <Document>
+        <name>MeshClient — позиции нод</name>
+        <Placemark>
+          <name>Ретранслятор (!0000022b)</name>
+          <Point><coordinates>50.2000000,53.2500000</coordinates></Point>
+        </Placemark>
+        <Placemark>
+          <name>Тест-нода (!000003e7)</name>
+          <Point><coordinates>50.1858300,53.2443100,150</coordinates></Point>
+        </Placemark>
+      </Document>
+    </kml>
+
+    """
+    let kml = String(decoding: NodePositionsExport.kml(points: pts), as: UTF8.self)
+    expectEqual(kml, kmlExpected, "kml: точное совпадение (lon,lat[,alt])")
+
+    // Экранирование XML в name
+    let esc = String(decoding: NodePositionsExport.gpx(points: [
+        NodePositionsExport.Point(num: 1, name: "a&b<c>\"d", latitude: 0, longitude: 0),
+    ]), as: UTF8.self)
+    check(esc.contains("<name>a&amp;b&lt;c&gt;&quot;d</name>"), "gpx: xml-экранирование name")
+
+    // Имя файла и !hex8
+    expectEqual(NodePositionsExport.suggestedFilename(.gpx), "meshclient-positions.gpx",
+                "suggestedFilename gpx")
+    expectEqual(NodePositionsExport.suggestedFilename(.kml), "meshclient-positions.kml",
+                "suggestedFilename kml")
+    expectEqual(NodePositionsExport.nodeIDString(999), "!000003e7", "nodeIDString")
+}
+runTest("Экспорт позиций (0.13.0 §3): GPX/KML — векторы паритета с Android") {
+    testNodePositionsExport()
+}
+
 print("")
 print("Проверок выполнено: \(checksRun)")
 if failures.isEmpty {

@@ -121,3 +121,16 @@ Android `PskAuditCheck.audit/warning` в Models.kt). Тесты с одинак�
 | 16×`0x01` | ok | нет |
 | 32×`0x00` | weak | то же |
 | `[0x01, 0x00]` | ok | нет |
+
+## Экспорт позиций нод (0.13.0 §3) — паритет
+
+Построители GPX 1.1 / KML 2.2 общие для обеих платформ (macOS
+`NodePositionsExport.swift` ↔ Android `NodePositionsExport.kt`). Тесты с
+одинаковыми векторами: MeshCTests `testNodePositionsExport` ↔
+`NodePositionsExportTest.kt` (точные строки — внутри тестов). Правила:
+
+- ноды сортируются по `num`; ноды без позиции отсеивает вызывающий
+  ((0,0) = позиция не задана);
+- время НЕ экспортируется (детерминированность и паритет);
+- координаты — `%.7f` (7 знаков); KML — порядок `lon,lat[,alt]`;
+- `name` экранируется XML (`& < > "`).
