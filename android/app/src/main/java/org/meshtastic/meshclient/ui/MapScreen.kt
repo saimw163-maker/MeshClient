@@ -17,7 +17,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -63,8 +65,10 @@ import kotlin.math.roundToInt
  * macOS MapView: выбранная (фокус) — красная и крупнее, своя — зелёная,
  * остальные — синие); тап по маркеру подсвечивает ноду и открывает личный
  * чат; масштаб камеры: свой узел (открытие карты) и фокус-нода (переход
- * из карточки «На карте») — в центре при zoom=16 (запрос пользователя),
- * bounding box ×1.4 для «Показать все».
+ * из карточки «На карте») — в центре при zoom=17 (паритет с дефолтом
+ * macOS MapView), bounding box ×1.4 для «Показать все».
+ * Режим «В эфире»: фильтр по слышимости за час + зелёные трассы от своей
+ * ноды к каждой слышимой ноде (паритет с macOS MapView).
  *
  * focusPoint — точка геопозиции (тап по пузырю сообщения POSITION_APP
  * в чате): имеет приоритет над фокус-нодой — карта центрируется на ней
@@ -89,8 +93,14 @@ fun MapScreen(
     // её исключает, поэтому добавляем явно. (0,0) = GPS без фикса / позиция
     // не задана — не маркер (паритет с MapView macOS: «нулевая позиция =
     // не задана»)
+    // Режим «В эфире»: показывать только ноды, слышанные за последний час
+    // (тот же критерий, что у фильтра «Слышимые» в списке нод —
+    // isRecentlyHeard) + зелёные трассы от своей ноды к каждой слышимой
+    var heardOnly by remember { mutableStateOf(false) }
+
     val nodesWithGeo = (session.nodesSnapshot() + listOfNotNull(ownNode))
         .filter { it.hasValidPosition }
+        .filter { !heardOnly || it.isRecentlyHeard() } // режим «В эфире»
         .distinctBy { it.num }
 
     val mapView = remember {
@@ -169,10 +179,17 @@ fun MapScreen(
         }
     }
 
-    LaunchedEffect(markersKey, session.myNodeNum, focusNodeNum, focusPoint, traceRoute) {
+    LaunchedEffect(markersKey, session.myNodeNum, focusNodeNum, focusPoint, traceRoute,
+                   heardOnly) {
         mapView.overlays.clear()
         // Трасса между своей нодой и выбранной (фокусной) — под маркерами
         addRouteLine(mapView, session, context, focusNodeNum, traceRoute)
+        // Режим «В эфире»: зелёные трассы от своей ноды к каждой слышимой
+        // ноде с позицией (паритет с macOS MapView.heardTraces)
+        if (heardOnly) {
+            addHeardTraces(mapView, session, nodesWithGeo,
+                           context.resources.displayMetrics.density)
+        }
         // Балун с информацией о ноде — один экземпляр на все маркеры:
         // showInfoWindow передаёт маркер в onOpen, NodeMarker несёт nodeNum
         val balloonWindow = NodeBalloonInfoWindow(session, onOpenChat, mapView)
@@ -241,8 +258,8 @@ fun MapScreen(
     }
 
     // Центр карты: 1) фокус-нода — переход из карточки ноды («На карте»,
-    // тап по маркеру): нода в центре карты при zoom=16 по её координатам
-    // (запрос пользователя); 2) своя нода — в центре при zoom=16;
+    // тап по маркеру): нода в центре карты при zoom=17 по её координатам;
+    // 2) своя нода — в центре при zoom=17;
     // повторное центрирование при смене её позиции ＞~1 км (задал новые
     // координаты в настройках — карта следует за своей нодой); 3) ни
     // фокуса, ни своей позиции нет — «Показать все» при первом появлении
@@ -307,7 +324,8 @@ fun MapScreen(
                         )
                     }
                     Text(
-                        "Нод с позицией: ${nodesWithGeo.size}",
+                        if (heardOnly) "Нод в эфире (за час): ${nodesWithGeo.size}"
+                        else "Нод с позицией: ${nodesWithGeo.size}",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.outline,
                     )
@@ -322,6 +340,20 @@ fun MapScreen(
                         )
                     }
                 }
+                // Режим «В эфире» (паритет с macOS MapView: переключатель на
+                // карте — фильтр слышимых за час + зелёные трассы от своей ноды)
+                Button(
+                    onClick = { heardOnly = !heardOnly },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (heardOnly) COLOR_HEARD_ONLY_BTN
+                        else MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = if (heardOnly) androidx.compose.ui.graphics.Color.White
+                        else MaterialTheme.colorScheme.onSecondaryContainer,
+                    ),
+                ) {
+                    Text(if (heardOnly) "✓ В эфире" else "В эфире", fontSize = 13.sp)
+                }
+                Spacer(Modifier.width(8.dp))
                 Button(
                     onClick = { fitAllNodes(mapView, nodesWithGeo) },
                     enabled = nodesWithGeo.isNotEmpty(),
@@ -352,17 +384,31 @@ private val COLOR_ROUTE_LINE = 0xFFFF6D00.toInt()
     прямой «своя—целевая») и номерных бейджей hop-ов */
 private val COLOR_TRACE_ROUTE = 0xFF9C27B0.toInt()
 
+/** Цвет зелёных трасс «своя нода → слышимые ноды» (режим «В эфире»;
+    паритет с macOS MapView: .green пунктир; совпадает с цветом маркера
+    своей ноды — своя нода и её трассы — одна зелёная ветка) */
+private val COLOR_HEARD_TRACE = 0xFF4CAF50.toInt()
+
+/** Compose-цвет кнопки «В эфире» во включённом состоянии (#4CAF50 — цвет
+    маркера своей ноды и трасс; Int-константы COLOR_* выше — для osmdroid-канвы).
+    ВАЖНО: float-конструктор RGB — Color(ULong) с «сырым» 0xAARRGGBB в новом
+    Compose интерпретируется как упакованный цвет с ID цветового пространства
+    (ArrayIndexOutOfBoundsException при отрисовке фона кнопки) */
+private val COLOR_HEARD_ONLY_BTN = androidx.compose.ui.graphics.Color(
+    red = 0x4C / 255f, green = 0xAF / 255f, blue = 0x50 / 255f)
+
 /**
  * Зум вида «нода в центре» — своя нода при открытии карты и фокус-нода
- * при переходе из карточки («На карте»): по запросу пользователя zoom=16
- * (≈1.5×4.5 км на экране). «Показать все» — bounding box ×1.4.
+ * при переходе из карточки («На карте»): zoom=17 (уличный уровень;
+ * паритет с дефолтом macOS MapView — было 16). «Показать все» —
+ * bounding box ×1.4.
  */
-private const val NODE_ZOOM = 16.0
+private const val NODE_ZOOM = 17.0
 
 /**
  * Центрирование на точку с фиксированным зумом (виды «нода в центре»:
- * своя нода при открытии карты и фокус-нода из карточки — zoom=16 по
- * запросу пользователя). setCenter+setZoom не зависят от размера view
+ * своя нода при открытии карты и фокус-нода из карточки — zoom=17,
+ * паритет с дефолтом macOS MapView). setCenter+setZoom не зависят от размера view
  * (в отличие от zoomToBoundingBox, вычисляющего зум из размеров
  * вьюпорта) — надёжны через post даже до первого layout; setCenter
  * центрирует проекцию ровно на координатах точки — нода точно в центре
@@ -442,6 +488,29 @@ private fun addRouteLine(
     line.outlinePaint.strokeWidth = 2.5f * d
     line.outlinePaint.pathEffect = DashPathEffect(floatArrayOf(8f * d, 5f * d), 0f)
     mapView.overlays.add(line)
+}
+
+/**
+ * Зелёные трассы «своя нода → слышимые ноды» (режим «В эфире»; паритет с
+ * macOS MapView.heardTraces): от позиции своей ноды к каждой переданной
+ * ноде с позицией (своя нода не подключается к себе). Рисуется под
+ * маркерами. Нет позиции своей ноды — трассы не рисуются (не от чего).
+ */
+private fun addHeardTraces(mapView: MapView, session: MeshSession,
+                           nodes: List<MeshNode>, density: Float) {
+    val ownNum = session.myNodeNum
+    if (ownNum == 0u) return
+    val own = session.node(ownNum) ?: return
+    if (!own.hasValidPosition) return
+    val ownPoint = GeoPoint(own.latitude!!, own.longitude!!)
+    nodes.filter { it.num != ownNum }.forEach { node ->
+        val line = Polyline(mapView)
+        line.setPoints(listOf(ownPoint, GeoPoint(node.latitude!!, node.longitude!!)))
+        line.outlinePaint.color = COLOR_HEARD_TRACE
+        line.outlinePaint.strokeWidth = 1.8f * density
+        line.outlinePaint.pathEffect = DashPathEffect(floatArrayOf(4f * density, 3f * density), 0f)
+        mapView.overlays.add(line)
+    }
 }
 
 /**

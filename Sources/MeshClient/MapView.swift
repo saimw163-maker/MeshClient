@@ -12,6 +12,12 @@ struct MapView: View {
     /// Клик по точке больше не открывает чат напрямую — чат открывается
     /// кнопкой в балуне (запрос пользователя)
     @State private var balloonNodeNum: UInt32?
+    /// Режим «В эфире»: показывать только ноды, слышанные за последний час
+    /// (тот же критерий, что у фильтра «Слышимые» в списке нод)
+    @State private var heardOnly = false
+    /// Размер карты в пунктах — для расчёта span региона под zoom 17
+    /// (при простом открытии; захватывается GeometryReader из background)
+    @State private var mapViewSize: CGSize = .zero
 
     private struct PositionedNode: Identifiable {
         /// id включает координаты — аннотация пересоздаётся при смене позиции
@@ -32,6 +38,7 @@ struct MapView: View {
         return session.nodes.values.compactMap { node in
             guard let lat = node.latitude, let lon = node.longitude else { return nil }
             if lat == 0 && lon == 0 { return nil } // нулевая позиция = не задана
+            if heardOnly, !node.isRecentlyHeard() { return nil } // режим «В эфире»
             let badge = badges[node.num]
             return PositionedNode(id: "\(node.num)-\(Int((lat * 1e5).rounded()))-\(Int((lon * 1e5).rounded()))-\(node.num == session.highlightedNodeNum ? 1 : 0)-\(badge ?? 0)",
                                   nodeNum: node.num,
@@ -52,6 +59,20 @@ struct MapView: View {
             result[num] = (node.latitude!, node.longitude!)
         }
         return result
+    }
+
+    /// Зелёные трассы «своя нода → слышимые ноды» (режим «В эфире»): от
+    /// позиции своей ноды к каждой слышимой ноде с позицией (своя нода
+    /// не подключается к себе). Пусто — режим выключен или нет позиции
+    /// своей ноды (линии рисовать не от чего).
+    private var heardTraces: [(nodeNum: UInt32, from: CLLocationCoordinate2D, to: CLLocationCoordinate2D)] {
+        guard heardOnly,
+              let own = session.nodes[session.myNodeNum],
+              own.hasValidPosition else { return [] }
+        let ownCoord = CLLocationCoordinate2D(latitude: own.latitude!, longitude: own.longitude!)
+        return positionedNodes
+            .filter { $0.nodeNum != session.myNodeNum }
+            .map { (nodeNum: $0.nodeNum, from: ownCoord, to: $0.coordinate) }
     }
 
     /// Маршрут трассировки фокусной (выбранной) ноды (фича 2.4): полилайн
@@ -126,6 +147,12 @@ struct MapView: View {
                 MapPolyline(coordinates: route)
                     .stroke(.orange, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
             }
+            // Режим «В эфире»: зелёные трассы от своей ноды к каждой
+            // слышимой ноде с позицией
+            ForEach(heardTraces, id: \.nodeNum) { trace in
+                MapPolyline(coordinates: [trace.from, trace.to])
+                    .stroke(.green, style: StrokeStyle(lineWidth: 1.8, dash: [4, 3]))
+            }
             ForEach(positionedNodes) { node in
                 Annotation(node.name, coordinate: node.coordinate) {
                     annotationView(node)
@@ -154,9 +181,11 @@ struct MapView: View {
         }
         .mapStyle(.standard(elevation: .flat))
         .navigationTitle("Карта")
-        .navigationSubtitle(positionedNodes.isEmpty
-                            ? "Нет узлов с позицией"
-                            : "Узлов с позицией: \(positionedNodes.count)")
+        .navigationSubtitle(heardOnly
+                            ? "Нод в эфире (за час): \(positionedNodes.count)"
+                            : (positionedNodes.isEmpty
+                               ? "Нет узлов с позицией"
+                               : "Узлов с позицией: \(positionedNodes.count)"))
         .toolbar {
             ToolbarItem {
                 Button {
@@ -168,11 +197,23 @@ struct MapView: View {
                 .disabled(positionedNodes.isEmpty)
             }
         }
+        .overlay(alignment: .topTrailing) {
+            // Режим «В эфире»: фильтр карты по слышимости за последний час
+            Toggle(isOn: $heardOnly) {
+                Label("В эфире", systemImage: "dot.radiowaves.left.and.right")
+                    .font(.caption.weight(.medium))
+            }
+            .toggleStyle(.button)
+            .help("Показывать на карте только ноды, слышанные за последний час; зелёные трассы — от своей ноды к каждой слышимой")
+            .padding(10)
+        }
         .overlay(alignment: .topLeading) {
             if positionedNodes.isEmpty {
-                Text(session.state == .connected || session.state == .connecting
-                     ? "Узлы появятся здесь, как только рация услышит ноды с GPS-позицией"
-                     : "Подключитесь к рации — карта заполнится позициями узлов")
+                Text(heardOnly
+                     ? "Нет нод, слышанных за последний час"
+                     : (session.state == .connected || session.state == .connecting
+                        ? "Узлы появятся здесь, как только рация услышит ноды с GPS-позицией"
+                        : "Подключитесь к рации — карта заполнится позициями узлов"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .padding(10)
@@ -193,10 +234,22 @@ struct MapView: View {
                     .padding(12)
             }
         }
+        .background(GeometryReader { geo in
+            Color.clear
+                .onAppear { mapViewSize = geo.size }
+                .onChange(of: geo.size) { newValue in mapViewSize = newValue }
+        })
         .onAppear {
             if !hasCentered {
                 hasCentered = true
-                centerOnFocus()
+                // Простой переход на карту (без фокуса-ноды/точки) — дефолтный
+                // вид zoom 17 (уличный уровень) по своей ноде; при заданном
+                // фокусе — прежнее поведение centerOnFocus
+                if session.mapFocusPoint == nil, session.mapFocusNodeNum == nil {
+                    centerOnDefault()
+                } else {
+                    centerOnFocus()
+                }
             }
         }
         .onChange(of: session.mapFocusNodeNum) {
@@ -319,6 +372,37 @@ struct MapView: View {
     }
 
     // MARK: - Камера
+
+    /// Дефолтный вид при простом открытии карты: zoom 17 (уличный уровень),
+    /// центр — своя нода; если у своей нет позиции — первая нода с позицией.
+    /// Нет ни одной ноды с позицией — прежний дефолт (centerOnAll).
+    private func centerOnDefault() {
+        let center: CLLocationCoordinate2D?
+        if let own = session.nodes[session.myNodeNum], own.hasValidPosition {
+            center = CLLocationCoordinate2D(latitude: own.latitude!, longitude: own.longitude!)
+        } else {
+            center = positionedNodes.first?.coordinate
+        }
+        guard let c = center else {
+            centerOnAll()
+            return
+        }
+        cameraPosition = .region(MKCoordinateRegion(center: c, span: zoom17Span(around: c)))
+    }
+
+    /// Span региона, соответствующий zoom 17 при текущем размере карты
+    /// (Web Mercator: 1.40625° на пиксель на zoom 0; широта — с cos-поправкой).
+    /// Размер ещё неизвестен — фолбэк-спаны ≈ zoom 17 для типичной панели.
+    private func zoom17Span(around center: CLLocationCoordinate2D) -> MKCoordinateSpan {
+        let degPerPx = 1.40625 / pow(2.0, 17)
+        guard mapViewSize.width > 1, mapViewSize.height > 1 else {
+            return MKCoordinateSpan(latitudeDelta: 0.006, longitudeDelta: 0.006)
+        }
+        let lonDelta = mapViewSize.width * degPerPx
+        let latDelta = mapViewSize.height * degPerPx * cos(center.latitude * .pi / 180)
+        return MKCoordinateSpan(latitudeDelta: max(latDelta, 0.001),
+                                longitudeDelta: max(lonDelta, 0.001))
+    }
 
     private func centerOnFocus() {
         // Точка геопозиции (из чата) имеет приоритет над фокусом-нодой
