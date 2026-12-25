@@ -147,6 +147,8 @@ val buildHostJniLib = tasks.register<Exec>("buildHostJniLib") {
             "${projectRoot.absolutePath}/Sources/MeshC/src/mesh_codec.c",
             "${projectRoot.absolutePath}/Sources/MeshCEmulator/src/mesh_emul.c",
             "${projectRoot.absolutePath}/Sources/MeshCEmulator/src/emul_json.c",
+            // libm: llround в deg_to_i (Linux-хост CI; на macOS — no-op стаб)
+            "-lm",
         ) + asmSources +
         listOf("-o", hostJniLib.get().asFile.absolutePath)
     )

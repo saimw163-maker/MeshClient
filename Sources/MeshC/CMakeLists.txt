@@ -28,7 +28,9 @@ add_library(meshc_emul STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../MeshCEmulator/src/mesh_emul.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../MeshCEmulator/src/emul_json.c
 )
-target_link_libraries(meshc_emul PUBLIC meshc)
+# libm: llround в deg_to_i (mesh_emul.c) — на macOS libm часть libSystem,
+# на Linux явная линковка (link-ошибка CI 25.12: undefined reference llround)
+target_link_libraries(meshc_emul PUBLIC meshc m)
 target_include_directories(meshc_emul PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../MeshCEmulator/include)
 target_compile_options(meshc_emul PRIVATE -Wall -Wextra -O2)

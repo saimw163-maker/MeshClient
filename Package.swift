@@ -46,7 +46,10 @@ let package = Package(
             name: "MeshCEmulator",
             dependencies: ["MeshC"],
             path: "Sources/MeshCEmulator",
-            publicHeadersPath: "include"
+            publicHeadersPath: "include",
+            // libm: llround в deg_to_i (mesh_emul.c) — на Linux явная
+            // линковка (на macOS libm часть libSystem)
+            linkerSettings: [.linkedLibrary("m")]
         ),
         .executableTarget(
             name: "MeshCTests",
