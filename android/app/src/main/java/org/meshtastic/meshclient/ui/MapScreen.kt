@@ -9,6 +9,7 @@ import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,12 +18,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -198,7 +204,15 @@ fun MapScreen(
     // обновления (setFixedPosition, nodeinfo) мутируют экземпляры на месте —
     // список ссылок «равен» сам себе по значению, и LaunchedEffect с
     // ссылками не перезапустился бы при смене позиции ноды
-    val markersKey = nodesWithGeo.map { Triple(it.num, it.latitude, it.longitude) }
+    // Ключ маркеров — КВАНТОВАННАЯ позиция (~1 м, 1e-5 градуса): при живом
+    // эфире (250+ нод, обновления nodeinfo/позиций) точные координаты
+    // меняются постоянно → эффект маркеров перезапускался на каждый апдейт
+    // (clear + re-add всех маркеров + invalidate) → мерцание/«плавание»
+    // маркеров и осиротевший балун (ручной тест 25.12). Квант <1 м не
+    // пропускает заметных перемещений, но отсекает дрейф/шум.
+    val markersKey = nodesWithGeo.map {
+        Triple(it.num, (it.latitude!! * 1e5).roundToInt(), (it.longitude!! * 1e5).roundToInt())
+    }
 
     // Маршрут трассировки фокусной ноды (фича 2.4): полилайн по hop-нодам
     // с бейджами (паритет с macOS MapView.traceRoute). nil — нет данных
@@ -355,8 +369,12 @@ fun MapScreen(
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // Режим «В эфире» (паритет с macOS MapView: переключатель на
-                // карте — фильтр слышимых за час + зелёные трассы от своей ноды)
+                // Режим «В эфире» (паритет с macOS MapView: Toggle(isOn) +
+                // Label("В эфире", systemImage: "dot.radiowaves.left.and.right")).
+                // Метка и иконка ПОСТОЯННЫЕ (всегда видны, фиксированный размер):
+                // «✓ В эфире» меняло ширину кнопки → Row(Arrangement.End) сдвигал
+                // все кнопки при переключении («плавание» — ручной тест 25.12).
+                // Активность — только цветом контейнера/текста/иконки.
                 Button(
                     onClick = { heardOnly = !heardOnly },
                     colors = ButtonDefaults.buttonColors(
@@ -366,7 +384,11 @@ fun MapScreen(
                         else MaterialTheme.colorScheme.onSecondaryContainer,
                     ),
                 ) {
-                    Text(if (heardOnly) "✓ В эфире" else "В эфире", fontSize = 13.sp)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RadioWaveIcon(Modifier.size(13.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("В эфире", fontSize = 13.sp)
+                    }
                 }
                 Spacer(Modifier.width(8.dp))
                 Button(
@@ -473,6 +495,35 @@ private val COLOR_HEARD_TRACE = 0xFF4CAF50.toInt()
     (ArrayIndexOutOfBoundsException при отрисовке фона кнопки) */
 private val COLOR_HEARD_ONLY_BTN = androidx.compose.ui.graphics.Color(
     red = 0x4C / 255f, green = 0xAF / 255f, blue = 0x50 / 255f)
+
+/**
+ * Иконка «в эфире» — точка + лучи по бокам (паритет с macOS MapView Toggle:
+ * systemImage "dot.radiowaves.left.and.right"). Размер ВСЕГДА фиксированный:
+ * иконка не появляется/исчезает при переключении (меняется только цвет —
+ * LocalContentColor вместе с текстом кнопки), поэтому ширина кнопки не
+ * зависит от состояния и Row(Arrangement.End) не сдвигается.
+ */
+@Composable
+private fun RadioWaveIcon(modifier: Modifier = Modifier) {
+    val tint = LocalContentColor.current
+    Canvas(modifier) {
+        val w = size.minDimension
+        val cx = size.width / 2f
+        val cy = size.height / 2f
+        // Точка (центр)
+        drawCircle(tint, radius = w * 0.10f, center = Offset(cx, cy))
+        // Лучи — по дуге слева и справа от точки (две концентрические пары)
+        val waveStroke = Stroke(w * 0.10f)
+        listOf(w * 0.28f, w * 0.44f).forEach { r ->
+            val topLeft = Offset(cx - r, cy - r)
+            val box = Size(r * 2, r * 2)
+            drawArc(color = tint, startAngle = 130f, sweepAngle = 100f,
+                    useCenter = false, topLeft = topLeft, size = box, style = waveStroke)
+            drawArc(color = tint, startAngle = -50f, sweepAngle = 100f,
+                    useCenter = false, topLeft = topLeft, size = box, style = waveStroke)
+        }
+    }
+}
 
 /**
  * Зум вида «нода в центре» — своя нода при открытии карты и фокус-нода
