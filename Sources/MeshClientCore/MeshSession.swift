@@ -334,6 +334,9 @@ public final class MeshSession: ObservableObject {
         // к своей ноде применяется при получении my_info (см. applyEvent)
         manualPosition = archive.manualPosition
         showChannelPositions = archive.showChannelPositions
+        // Ноды с известными позициями из БД (таблица nodes) — доступны ещё
+        // до подключения к рации; дамп node_info при подключении обновляет их
+        nodes = archive.nodes
 
         // Выделение в sidebar отдельно от правой панели:
         // .node → подсветить ноду; .map → сохранить подсветку ноды;
@@ -1208,6 +1211,26 @@ public final class MeshSession: ObservableObject {
                                latitude, longitude, altitude.map { String($0) } ?? "nil"))
         sendAdminBytes(Data(buf.prefix(n)), packetID: packetID,
                        description: String(format: "set_fixed_position %.5f,%.5f", latitude, longitude))
+
+        // POSITION_APP-пакет (механизм RX_SRC_USER): рация получает пакет позиции
+        // от своего клиента и сохраняет его как свою позицию (прошивка:
+        // PositionModule.handleReceivedProtobuf, isFromUs → setLocalPosition) —
+        // так работает официальный клиент. Прошивка 2.7 не применяет
+        // AdminMessage.set_fixed_position (ACK есть, позиция не меняется —
+        // проверено живьём 24.12: ping ноды показывал старую позицию после
+        // ACK), поэтому пакет ещё и распространяет новую позицию в mesh-сеть.
+        let posPacketID = UInt32.random(in: 1...UInt32.max)
+        if let posData = encodePositionMessage(packetID: posPacketID, to: MESHC_BROADCAST_ADDR,
+                                               channel: 0, lat: latitude, lon: longitude,
+                                               alt: altitude, wantAck: false) {
+            sendWithRateLimit(posData, portnum: UInt32(MESHC_PORT_POSITION_APP),
+                              queueNote: "Фиксация позиции — пакет позиции в очереди",
+                              onFailure: nil)
+            Diagnostics.log(String(format: "position: POSITION_APP-пакет отправлен для фиксации %.6f, %.6f",
+                                   latitude, longitude))
+        } else {
+            Diagnostics.log("position: ошибка кодирования POSITION_APP-пакета фиксации")
+        }
     }
 
     /// Сброс фиксированных координат: AdminMessage{remove_fixed_position} через MeshC
@@ -2333,12 +2356,12 @@ public final class MeshSession: ObservableObject {
             } else {
                 statusText = "Готов к работе"
             }
-            // Незнакомые ноды во время дампа — персист knownNodes одной
-            // записью (первая загрузка/переподключение)
-            if knownNodesDirty {
-                knownNodesDirty = false
-                persist()
-            }
+            // Дамп завершён — персист одной записью: knownNodes (незнакомые
+            // ноды) и снимок nodes (имена/позиции/lastHeard обновляются каждым
+            // дампом; раньше persist шёл только если во время дампа были
+            // новые ноды — тихая mesh-сеть не персистила позиции)
+            knownNodesDirty = false
+            persist()
             lastError = nil
 
         case MESHC_EVT_CONFIG:
@@ -3505,7 +3528,8 @@ public final class MeshSession: ObservableObject {
                    notHeardAlertHours: notHeardAlertHours,
                    knownNodes: knownNodes,
                    notifyAboutNewNodes: notifyAboutNewNodes,
-                   notHeardAlertEnabled: notHeardAlertEnabled)
+                   notHeardAlertEnabled: notHeardAlertEnabled,
+                   nodes: Array(nodes.values))
     }
 
     // MARK: Непрочитанные

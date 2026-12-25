@@ -2539,6 +2539,73 @@ func testChatStoreSQLiteRoundTrip() throws {
     check(l.knownNodes == [5, 7, 9], "sqlite round-trip: известные ноды")
 }
 
+func testChatStoreNodesPersistence() throws {
+    // Таблица nodes: round-trip (имена/позиция/lastHeard + NULL-ы) и
+    // «save() без нод таблицу не трогает»
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("MeshClientTests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let fileURL = dir.appendingPathComponent("chats.json")
+    defer { try? FileManager.default.removeItem(at: dir) }
+
+    let store = ChatStore(fileURL: fileURL)
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    var withGeo = MeshNode(num: 100, longName: "Сосед", shortName: "SOC1",
+                           userID: "!00000064", lastHeard: date)
+    withGeo.latitude = 55.75
+    withGeo.longitude = 37.61
+    withGeo.altitude = 200
+    var noGeo = MeshNode(num: 200, longName: "", shortName: "",
+                         userID: "!000000c8", lastHeard: nil)
+    store.save(direct: [:], channels: [:], reactions: [:], unread: [:],
+               prefs: NodePrefs(), nodes: [withGeo, noGeo])
+    store.flushNow()
+
+    let loaded = ChatStore(fileURL: fileURL).load()
+    check(loaded.nodes.count == 2, "nodes: 2 ноды загружены")
+    check(loaded.nodes[100]?.longName == "Сосед", "nodes: long_name")
+    check(loaded.nodes[100]?.shortName == "SOC1", "nodes: short_name")
+    check(loaded.nodes[100]?.latitude == 55.75 && loaded.nodes[100]?.longitude == 37.61,
+          "nodes: координаты")
+    check(loaded.nodes[100]?.altitude == 200, "nodes: высота")
+    check(loaded.nodes[100]?.lastHeard == date, "nodes: last_heard (ISO8601)")
+    check(loaded.nodes[100]?.userID == "!00000064", "nodes: userID восстановлен из номера")
+    check(loaded.nodes[200]?.latitude == nil && loaded.nodes[200]?.longitude == nil
+          && loaded.nodes[200]?.lastHeard == nil, "nodes: NULL для пустой позиции/lastHeard")
+
+    // save() без nodes — таблицу не трогает
+    store.save(direct: [5: []], channels: [:], reactions: [:], unread: [:],
+               prefs: NodePrefs())
+    store.flushNow()
+    check(ChatStore(fileURL: fileURL).load().nodes.count == 2,
+          "nodes: save без нод сохраняет таблицу")
+}
+
+func testSessionInitLoadsNodesFromStore() {
+    // Холодный старт: session.nodes предзаполняется из БД до подключения рации
+    MainActor.assumeIsolated {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meshctests-nodes-\(UUID().uuidString)",
+                                    isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let store = ChatStore(fileURL: tmpDir.appendingPathComponent("chats.json"))
+        var node = MeshNode(num: 12345, longName: "TestLong", shortName: "TL",
+                            userID: "!00003039", lastHeard: nil)
+        node.latitude = 55.75
+        node.longitude = 37.61
+        store.save(direct: [:], channels: [:], reactions: [:], unread: [:],
+                   prefs: NodePrefs(), nodes: [node])
+        store.flushNow()
+
+        let session = MeshSession(store: store, ble: FakeTransport())
+        pumpMain()
+        check(session.nodes[12345]?.longName == "TestLong",
+              "session init: нода из БД до подключения")
+        check(session.nodes[12345]?.latitude == 55.75,
+              "session init: позиция из БД")
+    }
+}
+
 // ---- Экспорт истории чатов (фича «Экспорт истории чатов»: JSON/CSV/HTML) ----
 
 /// Фиксированная дата для детерминированного вывода (2023-11-14T22:13:20Z)
@@ -2755,6 +2822,8 @@ runTest("ChatStore: debounce save + flushNow") { try testChatStoreDebouncedSave(
 runTest("ChatStore: миграция chats.json → SQLite (полный формат)") { try testChatStoreMigrationFromJSON() }
 runTest("ChatStore: миграция legacy-формата (плоский → direct)") { try testChatStoreMigrationLegacyFormat() }
 runTest("ChatStore: SQLite round-trip (сообщения/реакции/настройки)") { try testChatStoreSQLiteRoundTrip() }
+runTest("ChatStore: таблица nodes (round-trip + save без нод)") { try testChatStoreNodesPersistence() }
+runTest("Session init: предзаполнение нод из БД до подключения") { testSessionInitLoadsNodesFromStore() }
 runTest("Экспорт истории: makeSnapshot (имена нод/каналов, фолбэки)") { testChatExportMakeSnapshot() }
 runTest("Экспорт истории: JSON — структура, own/reply/геопозиция, порядок чатов") { try testChatExportJsonStructure() }
 runTest("Экспорт истории: CSV — заголовок, RFC 4180-экранирование") { testChatExportCsvEscaping() }

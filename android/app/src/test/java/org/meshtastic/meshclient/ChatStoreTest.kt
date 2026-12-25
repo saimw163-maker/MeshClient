@@ -1,18 +1,22 @@
 package org.meshtastic.meshclient
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.Date
 
 /**
- * ChatStore: атомарная запись + бэкап .bak и откат на него при повреждении
- * основного файла (ROADMAP 1.5, фикс «атомарная запись chats.json + .bak»).
- * История чатов — критичные данные; crash во время записи или повреждение
- * файла не должны приводить к её потере.
+ * ChatStore на SQLite (Тир 3 / A3, инкремент 2 — Android): round-trip, полная
+ * замена, миграция chats.json → SQLite (полный формат + откат на .bak). Бэкенд
+ * в JVM-тестах — sqlite-jdbc (jdbcChatStore); в проде — framework SQLite
+ * (SqlBackend). История — критичные данные: миграция должна быть Lossless,
+ * save — полной заменой (без накопления дублей).
  */
 class ChatStoreTest {
 
@@ -26,63 +30,203 @@ class ChatStoreTest {
     @Test
     fun testSaveLoadRoundTrip() {
         val file = File(tempDir.root, "chats.json")
-        val store = ChatStore(file)
+        val store = jdbcChatStore(file)
         val archive = ChatStore.Archive()
         archive.direct[7u] = mutableListOf(message(1u, "привет"), message(2u, "mesh"))
         store.save(archive)
 
-        val loaded = ChatStore(file).load()
+        val loaded = jdbcChatStore(file).load()
         assertEquals(2, loaded.direct[7u]?.size)
         assertEquals("привет", loaded.direct[7u]?.get(0)?.text)
         assertEquals("mesh", loaded.direct[7u]?.get(1)?.text)
     }
 
     @Test
-    fun testLoadFallsBackToBackupOnCorruption() {
+    fun testSaveReplacesNotAccumulates() {
+        // Полная замена: вторая запись заменяет первую (без накопления/дублей)
         val file = File(tempDir.root, "chats.json")
-        val backup = File(tempDir.root, "chats.json.bak")
-        val store = ChatStore(file)
+        val store = jdbcChatStore(file)
+        val a1 = ChatStore.Archive()
+        a1.direct[7u] = mutableListOf(message(1u, "one"))
+        store.save(a1)
+        val a2 = ChatStore.Archive()
+        a2.direct[7u] = mutableListOf(message(1u, "one"), message(2u, "two"))
+        store.save(a2)
 
-        // 1-я запись: .bak ещё нет (файла не было)
-        val archive = ChatStore.Archive()
-        archive.direct[7u] = mutableListOf(message(1u, "важное сообщение"))
-        store.save(archive)
-
-        // 2-я запись: .bak = состояние до этой записи (1 сообщение)
-        archive.direct[7u]?.add(message(2u, "второе"))
-        store.save(archive)
-        assertEquals(true, backup.exists()) // .bak создан
-
-        // Повреждаем основной файл (crash во время записи / повреждение)
-        file.writeText("{ это не JSON !!!")
-
-        // load() откатывается на .bak — история не потеряна
-        val loaded = ChatStore(file).load()
-        val msgs = loaded.direct[7u]
-        assertNotNull("восстановление из .bak", msgs)
-        // .bak — состояние предыдущей записи (1 сообщение); последнее не потеряно,
-        // но и не «мутит» — это стандартное поведение бэкапа предыдущей версии
-        assertEquals(1, msgs?.size)
-        assertEquals("важное сообщение", msgs?.get(0)?.text)
-    }
-
-    @Test
-    fun testAtomicWriteLeavesNoTmpFile() {
-        val file = File(tempDir.root, "chats.json")
-        val store = ChatStore(file)
-        val archive = ChatStore.Archive()
-        archive.direct[7u] = mutableListOf(message(1u, "тест"))
-        store.save(archive)
-
-        // После атомарной записи временный файл заменён основным — осколков нет
-        assertNull(File(tempDir.root, "chats.json.tmp").let { if (it.exists()) it else null })
-        assertEquals(true, file.exists())
+        val loaded = jdbcChatStore(file).load()
+        assertEquals(2, loaded.direct[7u]?.size)   // ровно 2, а не 3
+        assertEquals("two", loaded.direct[7u]?.get(1)?.text)
     }
 
     @Test
     fun testLoadMissingFileReturnsEmpty() {
         val file = File(tempDir.root, "chats.json") // не существует, .bak тоже нет
-        val loaded = ChatStore(file).load()
+        val loaded = jdbcChatStore(file).load()
         assertEquals(0, loaded.direct.size)
+    }
+
+    @Test
+    fun testMigrationFromJson() {
+        // Старый chats.json (формат Android: дата — epoch millis, статус —
+        // ordinal, гео — lat/lon/alt). load() → миграция → SQLite + переименование
+        // в .migrated (резерв сохранён).
+        val file = File(tempDir.root, "chats.json")
+        // 2023-11-14T22:13:20Z, millis=000 — ISO8601-круг (секундная точность) точен
+        val dateMillis = 1700000000_000L
+        val json = """
+            {
+              "direct": {
+                "7": [
+                  {"packetID": 1, "fromNode": 7, "text": "privet", "date": $dateMillis, "isIncoming": true, "status": 1, "channelIndex": 0},
+                  {"packetID": 2, "fromNode": 0, "text": "otvet", "date": $dateMillis, "isIncoming": false, "status": 0, "channelIndex": 0, "replyID": 1}
+                ]
+              },
+              "channels": {
+                "0": [
+                  {"packetID": 3, "fromNode": 9, "text": "kanal", "date": $dateMillis, "isIncoming": true, "status": 1, "channelIndex": 0, "lat": 55.75, "lon": 37.61, "alt": 200}
+                ]
+              },
+              "reactions": {
+                "node:7": [
+                  {"emoji": "👍", "fromNode": 8, "packetID": 4, "date": $dateMillis, "status": 1}
+                ]
+              },
+              "unread": {"node:7": 3},
+              "nodeFavorites": ["7"],
+              "knownNodes": [7, 8, 9],
+              "nodeNotes": {"7": "sosed"},
+              "manualPosition": {"lat": 55.7558, "lon": 37.6173, "alt": 200},
+              "alertsEnabled": false,
+              "batteryAlertThreshold": 30,
+              "phoneGpsEnabled": true,
+              "showChannelPositions": true
+            }
+        """.trimIndent()
+        file.writeText(json)
+
+        val loaded = jdbcChatStore(file).load()
+        assertEquals(2, loaded.direct[7u]?.size)
+        assertEquals("privet", loaded.direct[7u]?.get(0)?.text)
+        assertEquals(1L, loaded.direct[7u]?.get(0)?.packetID?.toLong())
+        assertEquals(Date(dateMillis), loaded.direct[7u]?.get(0)?.date)
+        // ordinal 1 = Delivered, ordinal 0 = Sending (enum MessageStatus)
+        assertEquals(MessageStatus.Delivered, loaded.direct[7u]?.get(0)?.status)
+        assertEquals(MessageStatus.Sending, loaded.direct[7u]?.get(1)?.status)
+        assertEquals(1L, loaded.direct[7u]?.get(1)?.replyID?.toLong())
+        assertEquals(1, loaded.channels[0]?.size)
+        assertEquals("kanal", loaded.channels[0]?.get(0)?.text)
+        assertEquals(55.75, loaded.channels[0]?.get(0)?.latitude)
+        assertEquals(200, loaded.channels[0]?.get(0)?.altitude)
+        assertEquals(1, loaded.reactions["node:7"]?.size)
+        assertEquals("👍", loaded.reactions["node:7"]?.get(0)?.emoji)
+        assertEquals(3, loaded.unread["node:7"])
+        assertEquals(setOf(7u), loaded.favorites)
+        assertEquals(setOf(7u, 8u, 9u), loaded.knownNodes)
+        assertEquals("sosed", loaded.notes[7u])
+        assertEquals(55.7558, loaded.manualPosition?.latitude)
+        assertFalse(loaded.alertsEnabled)
+        assertEquals(30, loaded.batteryAlertThreshold)
+        assertTrue(loaded.phoneGpsEnabled)
+        assertTrue(loaded.showChannelPositions)
+
+        // JSON переименован в .migrated (резерв сохранён, не удалён)
+        val migrated = File(tempDir.root, "chats.json.migrated")
+        assertTrue("JSON → .migrated", migrated.exists())
+        assertFalse("исходный JSON исчез", file.exists())
+
+        // «Рестарт»: новый стор читает из SQLite (миграция не повторяется)
+        val reloaded = jdbcChatStore(file).load()
+        assertEquals(2, reloaded.direct[7u]?.size)
+        assertEquals(3, reloaded.unread["node:7"])
+        assertTrue(".migrated-резерв на месте", migrated.exists())
+    }
+
+    @Test
+    fun testNodesRoundTrip() {
+        // Таблица nodes (порт macOS testChatStoreNodesPersistence): round-trip
+        // (имена/позиция/lastHeard + NULL-ы) и «save() без нод таблицу не трогает»
+        val file = File(tempDir.root, "chats.json")
+        val store = jdbcChatStore(file)
+        val date = Date(1700000000_000L) // ISO8601-круг (секундная точность) точен
+        val withGeo = MeshNode(num = 100u, longName = "Сосед", shortName = "SOC1",
+                               userID = "!00000064", lastHeard = date).apply {
+            latitude = 55.75
+            longitude = 37.61
+            altitude = 200
+        }
+        val noGeo = MeshNode(num = 200u)
+        val archive = ChatStore.Archive()
+        archive.nodes = mapOf(100u to withGeo, 200u to noGeo)
+        store.save(archive)
+
+        val loaded = jdbcChatStore(file).load()
+        assertEquals(2, loaded.nodes?.size)
+        assertEquals("Сосед", loaded.nodes?.get(100u)?.longName)
+        assertEquals("SOC1", loaded.nodes?.get(100u)?.shortName)
+        assertEquals(55.75, loaded.nodes?.get(100u)?.latitude)
+        assertEquals(37.61, loaded.nodes?.get(100u)?.longitude)
+        assertEquals(200, loaded.nodes?.get(100u)?.altitude)
+        assertEquals(date, loaded.nodes?.get(100u)?.lastHeard)
+        assertEquals("!00000064", loaded.nodes?.get(100u)?.userID)
+        assertNull("NULL-позиция", loaded.nodes?.get(200u)?.latitude)
+        assertNull("NULL-lastHeard", loaded.nodes?.get(200u)?.lastHeard)
+
+        // save() без nodes — таблицу не трогает
+        val a2 = ChatStore.Archive()
+        a2.direct[5u] = mutableListOf(message(1u, "x"))
+        store.save(a2)
+        val loaded2 = jdbcChatStore(file).load()
+        assertEquals(2, loaded2.nodes?.size)
+        assertEquals(1, loaded2.direct[5u]?.size)
+    }
+
+    @Test
+    fun testMigrationFallsBackToBackupOnCorruption() {
+        // Повреждённый chats.json + валидный .bak → миграция берёт данные из .bak
+        val file = File(tempDir.root, "chats.json")
+        val backup = File(tempDir.root, "chats.json.bak")
+        val dateMillis = 1700000000_000L
+        backup.writeText(
+            """{"direct": {"7": [{"packetID": 1, "fromNode": 7, "text": "iz .bak", "date": $dateMillis, "isIncoming": true, "status": 1, "channelIndex": 0}]}}"""
+        )
+        file.writeText("{ это не JSON !!!")
+
+        val loaded = jdbcChatStore(file).load()
+        val msgs = loaded.direct[7u]
+        assertNotNull("восстановление из .bak", msgs)
+        assertEquals(1, msgs?.size)
+        assertEquals("iz .bak", msgs?.get(0)?.text)
+    }
+
+    @Test
+    fun testMigrationSkippedOnBrokenJsonWithoutBackup() {
+        // Битый chats.json БЕЗ .bak → миграция не выполняется (мигрировать не
+        //чего): флаг не ставится, JSON не переименован (оставлен для ручного
+        // восстановления), архив пуст, БД создана. В следующий запуск
+        // миграция повторится.
+        val file = File(tempDir.root, "chats.json")
+        file.writeText("{ broken")
+
+        val loaded = jdbcChatStore(file).load()
+        assertEquals(0, loaded.direct.values.sumOf { it.size })
+        assertTrue("chats.json сохранён", file.exists())
+        assertFalse(".migrated не создан", File(tempDir.root, "chats.json.migrated").exists())
+    }
+
+    @Test
+    fun testMigrationWithEmptyJsonObject() {
+        // Пустой {} JSON → миграция «успешна» (мигрировать нечего): флаг
+        // ставится, JSON переименован в .migrated, архив пуст. При рестарте
+        // миграция не повторяется (флаг).
+        val file = File(tempDir.root, "chats.json")
+        file.writeText("{}")
+
+        val loaded = jdbcChatStore(file).load()
+        assertEquals(0, loaded.direct.values.sumOf { it.size })
+        assertTrue("chats.json переименован в .migrated", File(tempDir.root, "chats.json.migrated").exists())
+        assertFalse("оригинал не оставлен", file.exists())
+
+        val again = jdbcChatStore(file).load()
+        assertEquals(0, again.direct.values.sumOf { it.size })
     }
 }

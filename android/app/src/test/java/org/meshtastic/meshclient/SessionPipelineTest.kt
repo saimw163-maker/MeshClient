@@ -224,7 +224,7 @@ class SessionPipelineTest {
         // расстояния и карточка работают без ожидания broadcast рации
         val storeFile = File.createTempFile("meshclient-manualpos-test", ".json")
         storeFile.deleteOnExit()
-        val store = ChatStore(storeFile)
+        val store = jdbcChatStore(storeFile)
         val session1 = MeshSession(
             transport = MeshSession.Transport { },
             store = store,
@@ -268,7 +268,7 @@ class SessionPipelineTest {
         // приложения/сервиса (порт mutedChannels macOS)
         val storeFile = File.createTempFile("meshclient-chanmute-test", ".json")
         storeFile.deleteOnExit()
-        val store = ChatStore(storeFile)
+        val store = jdbcChatStore(storeFile)
         val session1 = MeshSession(
             transport = MeshSession.Transport { },
             store = store,
@@ -382,7 +382,7 @@ class SessionPipelineTest {
         // персистится в ChatStore — при «рестарте» повторного уведомления нет
         val storeFile = File.createTempFile("meshclient-newnode-test", ".json")
         storeFile.deleteOnExit()
-        val store = ChatStore(storeFile)
+        val store = jdbcChatStore(storeFile)
         var alerts = 0
         var lastBody: String? = null
         val session1 = MeshSession(
@@ -430,7 +430,7 @@ class SessionPipelineTest {
         // Сброс координат тоже персистится: после рестарта фиксации нет
         val storeFile = File.createTempFile("meshclient-manualpos-clear-test", ".json")
         storeFile.deleteOnExit()
-        val store = ChatStore(storeFile)
+        val store = jdbcChatStore(storeFile)
         val s1 = MeshSession(
             transport = MeshSession.Transport { },
             store = store,
@@ -545,6 +545,7 @@ class SessionPipelineTest {
         // Ручная позиция (приоритет manual → рация — та же семантика,
         // что у effectivePosition/карты)
         session.setFixedPosition(latitude = 55.7558, longitude = 37.6173, altitude = 200)
+        rateClockMs += 10_000 // S9: setFixedPosition отправил POSITION_APP — окно 10 с прошло
         sent.clear()
         assertTrue(session.sendPosition(1234u))
         assertEquals(1, sent.size)
@@ -590,6 +591,7 @@ class SessionPipelineTest {
         // Ручная позиция (включается в ping-пакет — протокольная семантика
         // запроса позиции; та же приоритетная цепочка, что у sendPosition)
         session.setFixedPosition(latitude = 55.7558, longitude = 37.6173, altitude = null)
+        rateClockMs += 10_000 // S9: setFixedPosition отправил POSITION_APP — окно 10 с прошло
         sent.clear()
         session.sendRxLevelRequest(1234u)
         assertEquals(1, sent.size)
@@ -705,6 +707,7 @@ class SessionPipelineTest {
         session.handleConnectionChanged(true)
         session.handleFromRadioBytes(myInfoPacket(7u))
         session.setFixedPosition(latitude = 55.7558, longitude = 37.6173, altitude = null)
+        rateClockMs += 10_000 // S9: setFixedPosition отправил POSITION_APP — окно 10 с прошло
         sent.clear()
         assertTrue(session.sendPosition(2))
         assertEquals(1, sent.size)
@@ -836,7 +839,7 @@ class SessionPipelineTest {
         // Удаление → «рестарт»: сообщение не восстанавливается из архива
         val storeFile = File.createTempFile("meshclient-delete-test", ".json")
         storeFile.deleteOnExit()
-        val store = ChatStore(storeFile)
+        val store = jdbcChatStore(storeFile)
         val session1 = MeshSession(
             transport = MeshSession.Transport { },
             store = store,
@@ -906,7 +909,7 @@ class SessionPipelineTest {
     fun testShowChannelPositionsPersisted() {
         val storeFile = File.createTempFile("meshclient-pospref-test", ".json")
         storeFile.deleteOnExit()
-        val store = ChatStore(storeFile)
+        val store = jdbcChatStore(storeFile)
         val session1 = MeshSession(
             transport = MeshSession.Transport { },
             store = store,
@@ -1725,7 +1728,7 @@ class SessionPipelineTest {
     fun testUnreadAndNodePrefsPersistence() {
         val storeFile = File.createTempFile("meshclient-chats-test", ".json")
         storeFile.deleteOnExit()
-        val store = ChatStore(storeFile)
+        val store = jdbcChatStore(storeFile)
         val sessionWithStore = MeshSession(
             transport = MeshSession.Transport { },
             store = store,

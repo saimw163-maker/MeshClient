@@ -3,30 +3,39 @@ package org.meshtastic.meshclient
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 /**
- * Персистентность истории (порт ChatStore.swift):
- * JSON-файл {direct, channels, reactions, unread, nodeFavorites,
- * nodeIgnored, nodeMuted, nodeNotes} в filesDir.
- * org.json — встроен в Android; в JVM-тестах — артефакт org.json:json.
+ * Персистентность истории чатов (порт ChatStore.swift) — бэкенд SQLite
+ * (ROADMAP 1.0.0 п.2, этап A3, инкремент 2 — Android).
+ *
+ * Замена chats.json: crash-safe транзакционные записи (SqlBackend.transaction),
+ * индексированная выборка (схема под пагинацию истории), одноразовая миграция
+ * chats.json → SQLite (chats.db рядом с chats.json; успех → JSON переименовывается
+ * в .migrated — резерв сохранён, не удалён).
+ *
+ * Публичный API сохранён (ChatStore(file) / load() / save(archive)) —
+ * MeshtasticService и тесты не замечают смены бэкенда. SQL-логика написана
+ * против шва SqlBackend: в проде — Android framework SQLite
+ * (openAndroidSqlBackend), в JVM-юнит-тестах — sqlite-jdbc (JdbcSqlBackend,
+ * test source set). Схема / conv_key / миграция — зеркало macOS ChatStore 1:1.
  */
-class ChatStore(private val file: File) {
+class ChatStore(file: File, backend: SqlBackend? = null) {
 
-    /** Бэкап chats.json (ROADMAP 1.5): пишется перед каждой записью; load()
-        откатывается на него, если основной файл отсутствует/повреждён. */
+    private val file: File = file
+    private val dbFile: File =
+        File(file.absoluteFile.parentFile, file.nameWithoutExtension + ".db")
+    private val backend: SqlBackend = backend ?: openAndroidSqlBackend(dbFile)
+
+    /** chats.json — источник миграции (после миграции переименован в .migrated). */
     private val backupFile: File
         get() = File(file.absoluteFile.parentFile, file.name + ".bak")
 
-    /** Корень основного файла или откат на .bak (ROADMAP 1.5): если основной
-        файл отсутствует/повреждён (JSON не парсится) — берём .bak. Иначе
-        повреждение означало бы потерю истории. */
-    private fun readRoot(): JSONObject? {
-        runCatching { file.readText() }.getOrNull()?.let { text ->
-            runCatching { JSONObject(text) }.getOrNull()?.let { return it }
-        }
-        return runCatching { JSONObject(backupFile.readText()) }.getOrNull()
-    }
+    private val migratedFile: File
+        get() = File(file.absoluteFile.parentFile, file.name + ".migrated")
 
     class Archive {
         val direct = mutableMapOf<UInt, MutableList<ChatMessage>>()
@@ -38,41 +47,554 @@ class ChatStore(private val file: File) {
         val favorites = mutableSetOf<UInt>()
         val ignored = mutableSetOf<UInt>()
         val muted = mutableSetOf<UInt>()
-        /** Заглушённые каналы (индексы): без уведомлений, сообщения
-            остаются в истории (порт mutedChannels macOS) */
+        /** Заглушённые каналы (индексы) */
         val channelMuted = mutableSetOf<Int>()
-        /** Настройки алертов нод (Настройки → Алерты): батарея ниже
-            порога / нода не слышна N часов (порт macOS) */
+        /** Настройки алертов нод (Настройки → Алерты) */
         var alertsEnabled = true
         var alertsFavoritesOnly = true
         var batteryAlertThreshold = 20
         var notHeardAlertHours = 24
-        /** Переключатели уведомлений «новая нода в сети» и «нода пропала
-            (не слышна N часов)» (порт macOS) */
+        /** Переключатели уведомлений «новая нода» / «нода пропала» */
         var notifyAboutNewNodes = true
         var notHeardAlertEnabled = true
-        /** Номера нод, замеченные за все сессии (дедупликация алерта
-            «нода появилась»): при переподключении база льётся молча —
-            шторма уведомлений нет (порт macOS) */
+        /** Номера нод, замеченные за все сессии (дедупликация алерта) */
         val knownNodes = mutableSetOf<UInt>()
-        /** Локальные заметки нод (номер → текст): метки «чья это нода» */
+        /** Локальные заметки нод (номер → текст) */
         val notes = mutableMapOf<UInt, String>()
-        /** Ручная (фиксированная) позиция своей ноды: персистится, чтобы
-            координаты из настроек переживали перезапуск приложения и
-            переподключение (иначе «жёсткая фиксация» терялась) */
+        /** Ручная (фиксированная) позиция своей ноды */
         var manualPosition: ManualPosition? = null
-        /** Настройка «GPS телефона для своей ноды» (Настройки → Координаты):
-            переживает перезапуск, сервис автостартит локатор при включении */
+        /** Настройка «GPS телефона для своей ноды» (порт Android-only) */
         var phoneGpsEnabled: Boolean = false
-        /** Показ позиционных рассылок каналов как сообщений в чатах каналов
-            (Настройки → Геопозиции в чатах); по умолчанию выключено */
+        /** Показ позиционных рассылок каналов как сообщений в чатах каналов */
         var showChannelPositions: Boolean = false
+        /** Снимок нод (имена/позиции/lastHeard) для таблицы nodes; null —
+            при save() таблицу nodes не трогать (паритет с macOS save(nodes: nil)) */
+        var nodes: Map<UInt, MeshNode>? = null
     }
 
+    // ---- Даты: ISO8601 UTC (зеркало macOS; старый JSON хранил epoch millis) ----
+
+    private fun dateToStr(d: Date): String {
+        val f = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+        f.timeZone = TimeZone.getTimeZone("UTC")
+        return f.format(d)
+    }
+
+    private fun strToDate(s: String?): Date {
+        if (s.isNullOrEmpty()) return Date()
+        return try {
+            val f = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+            f.timeZone = TimeZone.getTimeZone("UTC")
+            f.parse(s) ?: Date()
+        } catch (e: Exception) {
+            Date()
+        }
+    }
+
+    // ---- Схема (зеркало macOS ChatStore) ----
+
+    /** Флаг установки схемы: DDL выполняется один раз на экземпляр ChatStore,
+     *  а не на каждый save() — persist() идёт на каждое сообщение/ACK, и
+     *  повторный парсинг ~8 DDL + представлений каждый раз — лишняя работа
+     *  в main-потоке (ревью 0.11.0, finding 4). */
+    private var schemaInstalled = false
+
+    /** Версия схемы — якорь для будущих ALTER TABLE-миграций
+     *  (PRAGMA user_version; ревью 0.11.0, finding 5). */
+    private val schemaVersion = 1
+
+    private fun ensureSchema() {
+        if (schemaInstalled) return
+        backend.exec(
+            "CREATE TABLE IF NOT EXISTS messages (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, conv_key TEXT NOT NULL, " +
+                "packet_id INTEGER NOT NULL, from_node INTEGER NOT NULL, " +
+                "text TEXT NOT NULL, date TEXT NOT NULL, is_incoming INTEGER NOT NULL, " +
+                "status TEXT NOT NULL, channel_index INTEGER NOT NULL DEFAULT 0, " +
+                "reply_id INTEGER, lat REAL, lon REAL, alt INTEGER)")
+        backend.exec("CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conv_key, id)")
+        backend.exec(
+            "CREATE TABLE IF NOT EXISTS reactions (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, conv_key TEXT NOT NULL, " +
+                "emoji TEXT NOT NULL, from_node INTEGER NOT NULL, " +
+                "packet_id INTEGER NOT NULL, date TEXT NOT NULL, status TEXT NOT NULL)")
+        backend.exec("CREATE INDEX IF NOT EXISTS idx_reactions_conv ON reactions(conv_key, id)")
+        backend.exec("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        backend.exec(
+            "CREATE TABLE IF NOT EXISTS node_sets (" +
+                "set_name TEXT NOT NULL, node_num INTEGER NOT NULL, " +
+                "PRIMARY KEY (set_name, node_num))")
+        backend.exec(
+            "CREATE TABLE IF NOT EXISTS node_notes (node_num INTEGER PRIMARY KEY, note TEXT NOT NULL)")
+        // Ноды: последние известные имена и геопозиции (персистятся между
+        // сессиями; дамп node_info при подключении обновляет — порт macOS)
+        backend.exec(
+            "CREATE TABLE IF NOT EXISTS nodes (" +
+                "node_num INTEGER PRIMARY KEY, long_name TEXT NOT NULL DEFAULT '', " +
+                "short_name TEXT NOT NULL DEFAULT '', latitude REAL, longitude REAL, " +
+                "alt INTEGER, last_heard TEXT)")
+        installSchemaDocs()
+        // Якорь версии для будущих миграций (ревью 0.11.0, finding 5)
+        backend.exec("PRAGMA user_version = $schemaVersion")
+        schemaInstalled = true
+    }
+
+    // ---- Дискрипторы схемы (на русском; зеркало macOS ChatStore) ----
+
+    /**
+     * Дискрипторы схемы для сторонних инструментов (DBeaver и т.п.): таблица
+     * schema_docs (объект/поле/описание) + rus-представления над таблицами.
+     * Приложение эти объекты не использует; создание идемпотентно и
+     * best-effort (ошибка не ломает открытие БД). Наполнение — только если
+     * таблица пуста (один раз на БД).
+     */
+    private fun installSchemaDocs() {
+        runCatching {
+            backend.exec(
+                "CREATE TABLE IF NOT EXISTS schema_docs (" +
+                    "object_name TEXT NOT NULL, field_name TEXT NOT NULL, " +
+                    "description TEXT NOT NULL)")
+            if (countTable("schema_docs") == 0L) {
+                for ((obj, field, desc) in SCHEMA_DOCS) {
+                    backend.run(
+                        "INSERT INTO schema_docs (object_name, field_name, description) " +
+                            "VALUES (?,?,?)",
+                        listOf(obj, field, desc))
+                }
+            }
+            for (sql in SCHEMA_VIEWS) backend.exec(sql)
+        }.onFailure {
+            Diagnostics.log("ChatStore: installSchemaDocs: ${it.message}")
+        }
+    }
+
+    private companion object {
+        /** Русские описания таблиц и полей (зеркало macOS ChatStore.schemaDocsSQL). */
+        val SCHEMA_DOCS = listOf(
+            Triple("messages", "", "История сообщений чатов — личная и групповая переписка. Порядок внутри чата: по возрастанию id."),
+            Triple("messages", "id", "Номер строки (первичный ключ, автоинкремент)."),
+            Triple("messages", "conv_key", "Ключ чата: «node:<номер ноды>» — личный чат; «chan:<индекс канала>» — групповой канал."),
+            Triple("messages", "packet_id", "ID пакета Meshtastic (используется для корреляции подтверждений ACK/NAK)."),
+            Triple("messages", "from_node", "Номер ноды-отправителя; 0 — своё исходящее сообщение."),
+            Triple("messages", "text", "Текст сообщения (UTF-8, возможны эмодзи)."),
+            Triple("messages", "date", "Дата сообщения, формат ISO8601, UTC."),
+            Triple("messages", "is_incoming", "1 — входящее сообщение; 0 — исходящее (отправлено с этой ноды)."),
+            Triple("messages", "status", "Статус доставки: «sending» — отправлено в рацию, ждём подтверждение; «delivered» — получены ACK/подтверждение маршрутизации; «failed» — NAK или ошибка маршрутизации."),
+            Triple("messages", "channel_index", "Индекс канала; 0 для личных чатов."),
+            Triple("messages", "reply_id", "ID пакета, на которое это ответ (reply); NULL — обычный текст."),
+            Triple("messages", "lat", "Широта геопозиции в сообщении; NULL — нет геопозиции."),
+            Triple("messages", "lon", "Долгота геопозиции в сообщении; NULL — нет геопозиции."),
+            Triple("messages", "alt", "Высота геопозиции, метры; NULL — нет геопозиции."),
+            Triple("reactions", "", "Эмодзи-реакции на сообщения (Meshtastic reaction)."),
+            Triple("reactions", "id", "Номер строки (первичный ключ, автоинкремент)."),
+            Triple("reactions", "conv_key", "Ключ чата, где оставлена реакция («node:<номер>» / «chan:<индекс>»)."),
+            Triple("reactions", "emoji", "Символ эмодзи реакции."),
+            Triple("reactions", "from_node", "Номер ноды-отправителя реакции."),
+            Triple("reactions", "packet_id", "ID пакета Meshtastic реакции."),
+            Triple("reactions", "date", "Дата реакции, формат ISO8601, UTC."),
+            Triple("reactions", "status", "Статус: «sending» / «delivered» / «failed» (см. messages.status)."),
+            Triple("settings", "", "Настройки приложения в формате ключ–значение (все значения — строки)."),
+            Triple("settings", "key", "Ключ настройки."),
+            Triple("settings", "value", "Значение настройки."),
+            Triple("settings", "alertsEnabled", "«1»/«0» — алерты по нодам включены (Настройки → Алерты)."),
+            Triple("settings", "alertsFavoritesOnly", "«1»/«0» — алерты только для избранных нод."),
+            Triple("settings", "batteryAlertThreshold", "Порог батареи для алерта, проценты (целое число)."),
+            Triple("settings", "notHeardAlertHours", "Порог алерта «нода не слышна», часов (целое число)."),
+            Triple("settings", "notifyAboutNewNodes", "«1»/«0» — уведомление «новая нода в сети»."),
+            Triple("settings", "notHeardAlertEnabled", "«1»/«0» — уведомление «нода пропала (не слышна N часов)»."),
+            Triple("settings", "showChannelPositions", "«1»/«0» — показывать позиционные рассылки каналов как сообщения в чатах каналов."),
+            Triple("settings", "phoneGpsEnabled", "«1»/«0» — GPS телефона как позиция своей ноды (Android-only)."),
+            Triple("settings", "manual_position", "Ручная (фиксированная) позиция своей ноды: «широта,долгота[,высота]»; ключ отсутствует — позиция не задана."),
+            Triple("settings", "unread:<ключ чата>", "Счётчик непрочитанных сообщений, например «unread:node:463725936» = 3."),
+            Triple("settings", "__migrated_json", "«1» — миграция chats.json в SQLite выполнена (служебный флаг)."),
+            Triple("node_sets", "", "Наборы нод и каналов: избранное/игнорируемые/заглушённые и служебные списки."),
+            Triple("node_sets", "set_name", "Имя набора: «favorites» — избранные; «ignored» — игнорируемые; «muted» — заглушённые; «known» — замеченные за все сессии ноды (дедупликация алерта «нода появилась»); «chan_muted» — заглушённые каналы."),
+            Triple("node_sets", "node_num", "Номер ноды; для набора «chan_muted» — индекс канала."),
+            Triple("node_notes", "", "Локальные заметки о нодах («чья это нода»)."),
+            Triple("node_notes", "node_num", "Номер ноды (первичный ключ)."),
+            Triple("node_notes", "note", "Текст заметки."),
+            Triple("nodes", "", "Узлы mesh-сети: последние известные имена и геопозиции. Персистятся между сессиями; обновляются с рации при подключении (дамп node_info / POSITION_APP)."),
+            Triple("nodes", "node_num", "Номер ноды (первичный ключ)."),
+            Triple("nodes", "long_name", "Полное имя ноды (NodeInfo.user.long_name); пусто — неизвестно."),
+            Triple("nodes", "short_name", "Короткое имя ноды (NodeInfo.user.short_name)."),
+            Triple("nodes", "latitude", "Широта последней известной позиции; NULL — не задана."),
+            Triple("nodes", "longitude", "Долгота последней известной позиции; NULL — не задана."),
+            Triple("nodes", "alt", "Высота последней известной позиции, метры; NULL — не задана."),
+            Triple("nodes", "last_heard", "Когда ноду последний раз слышали (ISO8601, UTC); NULL — не слышали/неизвестно."),
+        )
+
+        /** Представления с русскими именами и колонками — для просмотра в DBeaver. */
+        val SCHEMA_VIEWS = listOf(
+            """
+            CREATE VIEW IF NOT EXISTS "Сообщения" AS
+            SELECT id            AS "Номер",
+                   conv_key      AS "Ключ чата",
+                   packet_id     AS "ID пакета",
+                   from_node     AS "Нода отправителя",
+                   text          AS "Текст",
+                   date          AS "Дата UTC",
+                   is_incoming   AS "Входящее",
+                   status        AS "Статус",
+                   channel_index AS "Индекс канала",
+                   reply_id      AS "ID ответа",
+                   lat           AS "Широта",
+                   lon           AS "Долгота",
+                   alt           AS "Высота"
+            FROM messages
+            """,
+            """
+            CREATE VIEW IF NOT EXISTS "Реакции" AS
+            SELECT id         AS "Номер",
+                   conv_key   AS "Ключ чата",
+                   emoji      AS "Эмодзи",
+                   from_node  AS "Нода отправителя",
+                   packet_id  AS "ID пакета",
+                   date       AS "Дата UTC",
+                   status     AS "Статус"
+            FROM reactions
+            """,
+            """
+            CREATE VIEW IF NOT EXISTS "Настройки" AS
+            SELECT key   AS "Ключ",
+                   value AS "Значение"
+            FROM settings
+            """,
+            """
+            CREATE VIEW IF NOT EXISTS "НаборыНод" AS
+            SELECT set_name AS "Набор",
+                   node_num AS "Номер ноды"
+            FROM node_sets
+            """,
+            """
+            CREATE VIEW IF NOT EXISTS "ЗаметкиНод" AS
+            SELECT node_num AS "Номер ноды",
+                   note     AS "Заметка"
+            FROM node_notes
+            """,
+            """
+            CREATE VIEW IF NOT EXISTS "Ноды" AS
+            SELECT node_num  AS "Номер ноды",
+                   long_name AS "Полное имя",
+                   short_name AS "Короткое имя",
+                   latitude  AS "Широта",
+                   longitude AS "Долгота",
+                   alt       AS "Высота",
+                   last_heard AS "Последний раз слышана (UTC)"
+            FROM nodes
+            """,
+        )
+    }
+
+    // ---- Вставка строк ----
+
+    private fun insertMessage(convKey: String, m: ChatMessage) {
+        backend.run(
+            "INSERT INTO messages (conv_key, packet_id, from_node, text, date, is_incoming, " +
+                "status, channel_index, reply_id, lat, lon, alt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            listOf(convKey, m.packetID.toLong(), m.fromNode.toLong(), m.text, dateToStr(m.date),
+                if (m.isIncoming) 1L else 0L, m.status.name.lowercase(), m.channelIndex.toLong(),
+                m.replyID?.toLong(), m.latitude, m.longitude, m.altitude?.toLong()))
+    }
+
+    private fun insertReaction(convKey: String, r: Reaction) {
+        backend.run(
+            "INSERT INTO reactions (conv_key, emoji, from_node, packet_id, date, status) " +
+                "VALUES (?,?,?,?,?,?)",
+            listOf(convKey, r.emoji, r.fromNode.toLong(), r.packetID.toLong(),
+                dateToStr(r.date), r.status.name.lowercase()))
+    }
+
+    private fun insertSetting(key: String, value: String) {
+        backend.run("INSERT OR REPLACE INTO settings (key, value) VALUES (?,?)", listOf(key, value))
+    }
+
+    private fun insertNodeSet(name: String, num: Long) {
+        backend.run("INSERT OR REPLACE INTO node_sets (set_name, node_num) VALUES (?,?)",
+            listOf(name, num))
+    }
+
+    private fun insertNodeNote(num: Long, note: String) {
+        backend.run("INSERT OR REPLACE INTO node_notes (node_num, note) VALUES (?,?)",
+            listOf(num, note))
+    }
+
+    // ---- Полная замена (вызывается под транзакцией) ----
+
+    private fun writeAll(archive: Archive) {
+        backend.exec("DELETE FROM messages")
+        backend.exec("DELETE FROM reactions")
+        for ((num, msgs) in archive.direct) {
+            for (m in msgs) insertMessage("node:$num", m)
+        }
+        for ((idx, msgs) in archive.channels) {
+            for (m in msgs) insertMessage("chan:$idx", m)
+        }
+        for ((key, rs) in archive.reactions) {
+            for (r in rs) insertReaction(key, r)
+        }
+        insertSetting("alertsEnabled", if (archive.alertsEnabled) "1" else "0")
+        insertSetting("alertsFavoritesOnly", if (archive.alertsFavoritesOnly) "1" else "0")
+        insertSetting("batteryAlertThreshold", archive.batteryAlertThreshold.toString())
+        insertSetting("notHeardAlertHours", archive.notHeardAlertHours.toString())
+        insertSetting("notifyAboutNewNodes", if (archive.notifyAboutNewNodes) "1" else "0")
+        insertSetting("notHeardAlertEnabled", if (archive.notHeardAlertEnabled) "1" else "0")
+        insertSetting("showChannelPositions", if (archive.showChannelPositions) "1" else "0")
+        insertSetting("phoneGpsEnabled", if (archive.phoneGpsEnabled) "1" else "0")
+        val mp = archive.manualPosition
+        if (mp != null) {
+            val sb = StringBuilder().append(mp.latitude).append(',').append(mp.longitude)
+            mp.altitude?.let { sb.append(',').append(it) }
+            insertSetting("manual_position", sb.toString())
+        } else {
+            // Сброс позиции: удалить ключ (INSERT OR REPLACE не стирает отсутствие)
+            backend.exec("DELETE FROM settings WHERE key='manual_position'")
+        }
+        backend.exec("DELETE FROM settings WHERE key LIKE 'unread:%'")
+        for ((key, count) in archive.unread) {
+            if (count > 0) insertSetting("unread:$key", count.toString())
+        }
+        backend.exec("DELETE FROM node_sets")
+        for (n in archive.favorites) insertNodeSet("favorites", n.toLong())
+        for (n in archive.ignored) insertNodeSet("ignored", n.toLong())
+        for (n in archive.muted) insertNodeSet("muted", n.toLong())
+        for (n in archive.knownNodes) insertNodeSet("known", n.toLong())
+        for (c in archive.channelMuted) insertNodeSet("chan_muted", c.toLong())
+        backend.exec("DELETE FROM node_notes")
+        for ((num, note) in archive.notes) insertNodeNote(num.toLong(), note)
+        // Ноды — полной заменой (null — таблицу не трогать; паритет с macOS)
+        archive.nodes?.let { nodesToWrite ->
+            backend.exec("DELETE FROM nodes")
+            for ((num, node) in nodesToWrite) {
+                backend.run(
+                    "INSERT OR REPLACE INTO nodes (node_num, long_name, short_name, " +
+                        "latitude, longitude, alt, last_heard) VALUES (?,?,?,?,?,?,?)",
+                    listOf(num.toLong(), node.longName, node.shortName, node.latitude,
+                        node.longitude, node.altitude?.toLong(),
+                        node.lastHeard?.let { dateToStr(it) }))
+            }
+        }
+    }
+
+    // ---- Чтение из SQLite ----
+
+    private fun readArchive(): Archive {
+        val archive = Archive()
+        backend.query(
+            "SELECT conv_key, packet_id, from_node, text, date, is_incoming, status, " +
+                "channel_index, reply_id, lat, lon, alt FROM messages ORDER BY conv_key, id",
+            emptyList()) { row ->
+                val convKey = row[0] as? String ?: return@query
+                val msg = ChatMessage(
+                    packetID = (row[1] as? Long)?.toUInt() ?: 0u,
+                    fromNode = (row[2] as? Long)?.toUInt() ?: 0u,
+                    text = row[3] as? String ?: "",
+                    date = strToDate(row[4] as? String),
+                    isIncoming = ((row[5] as? Long) ?: 0L) != 0L,
+                    status = MessageStatus.entries.firstOrNull {
+                        it.name.lowercase() == (row[6] as? String)
+                    } ?: MessageStatus.Delivered,
+                    channelIndex = (row[7] as? Long)?.toInt() ?: 0,
+                    replyID = (row[8] as? Long)?.toUInt(),
+                    latitude = row[9] as? Double,
+                    longitude = row[10] as? Double,
+                    altitude = (row[11] as? Long)?.toInt(),
+                )
+                when {
+                    convKey.startsWith("node:") ->
+                        convKey.removePrefix("node:").toUIntOrNull()
+                            ?.let { archive.direct.getOrPut(it) { mutableListOf() }.add(msg) }
+                    convKey.startsWith("chan:") ->
+                        convKey.removePrefix("chan:").toIntOrNull()
+                            ?.let { archive.channels.getOrPut(it) { mutableListOf() }.add(msg) }
+                }
+            }
+        backend.query(
+            "SELECT conv_key, emoji, from_node, packet_id, date, status FROM reactions " +
+                "ORDER BY conv_key, id", emptyList()) { row ->
+                val convKey = row[0] as? String ?: return@query
+                val r = Reaction(
+                    emoji = row[1] as? String ?: "",
+                    fromNode = (row[2] as? Long)?.toUInt() ?: 0u,
+                    packetID = (row[3] as? Long)?.toUInt() ?: 0u,
+                    date = strToDate(row[4] as? String),
+                    status = MessageStatus.entries.firstOrNull {
+                        it.name.lowercase() == (row[5] as? String)
+                    } ?: MessageStatus.Delivered,
+                )
+                archive.reactions.getOrPut(convKey) { mutableListOf() }.add(r)
+            }
+        backend.query("SELECT key, value FROM settings", emptyList()) { row ->
+            val key = row[0] as? String ?: return@query
+            val value = row[1] as? String ?: return@query
+            if (key.startsWith("unread:")) {
+                value.toIntOrNull()
+                    ?.let { if (it > 0) archive.unread[key.removePrefix("unread:")] = it }
+                return@query
+            }
+            when (key) {
+                "alertsEnabled" -> archive.alertsEnabled = value == "1"
+                "alertsFavoritesOnly" -> archive.alertsFavoritesOnly = value == "1"
+                "batteryAlertThreshold" -> archive.batteryAlertThreshold = value.toIntOrNull() ?: 20
+                "notHeardAlertHours" -> archive.notHeardAlertHours = value.toIntOrNull() ?: 24
+                "notifyAboutNewNodes" -> archive.notifyAboutNewNodes = value == "1"
+                "notHeardAlertEnabled" -> archive.notHeardAlertEnabled = value == "1"
+                "showChannelPositions" -> archive.showChannelPositions = value == "1"
+                "phoneGpsEnabled" -> archive.phoneGpsEnabled = value == "1"
+                "manual_position" -> {
+                    val parts = value.split(',')
+                    if (parts.size >= 2) {
+                        val lat = parts[0].toDoubleOrNull()
+                        val lon = parts[1].toDoubleOrNull()
+                        if (lat != null && lon != null) {
+                            val alt = if (parts.size >= 3) parts[2].toIntOrNull() else null
+                            archive.manualPosition = ManualPosition(lat, lon, alt)
+                        }
+                    }
+                }
+            }
+        }
+        backend.query("SELECT set_name, node_num FROM node_sets", emptyList()) { row ->
+            val name = row[0] as? String ?: return@query
+            val num = (row[1] as? Long) ?: return@query
+            when (name) {
+                "favorites" -> archive.favorites.add(num.toUInt())
+                "ignored" -> archive.ignored.add(num.toUInt())
+                "muted" -> archive.muted.add(num.toUInt())
+                "known" -> archive.knownNodes.add(num.toUInt())
+                "chan_muted" -> archive.channelMuted.add(num.toInt())
+            }
+        }
+        backend.query("SELECT node_num, note FROM node_notes", emptyList()) { row ->
+            val num = (row[0] as? Long)?.toUInt() ?: return@query
+            val note = row[1] as? String ?: return@query
+            if (note.isNotEmpty()) archive.notes[num] = note
+        }
+        // Ноды: userID не персистится — восстанавливается из номера (единый
+        // формат "!%08x"); канал/телеметрия — состояние сессии (дамп рации)
+        val nodesMap = mutableMapOf<UInt, MeshNode>()
+        backend.query(
+            "SELECT node_num, long_name, short_name, latitude, longitude, alt, last_heard " +
+                "FROM nodes ORDER BY node_num", emptyList()) { row ->
+            val num = (row[0] as? Long)?.toUInt() ?: return@query
+            val node = MeshNode(
+                num = num,
+                longName = row[1] as? String ?: "",
+                shortName = row[2] as? String ?: "",
+                userID = "!%08x".format(num.toLong()),
+                lastHeard = (row[6] as? String)?.let { strToDate(it) },
+            )
+            node.latitude = row[3] as? Double
+            node.longitude = row[4] as? Double
+            node.altitude = (row[5] as? Long)?.toInt()
+            nodesMap[num] = node
+        }
+        archive.nodes = nodesMap
+        return archive
+    }
+
+    // ---- Миграция chats.json → SQLite (одноразовая, транзакционная) ----
+
+    private fun countTable(table: String): Long {
+        // Whitelist: вызовы — только литералы ("schema_docs"/"messages"/
+        // "settings"); guard — на случай будущего вызова со значением из данных
+        require(table in setOf("schema_docs", "messages", "settings")) {
+            "countTable: неожиданная таблица '$table'"
+        }
+        var count = 0L
+        backend.query("SELECT COUNT(*) FROM $table", emptyList()) { row ->
+            count = (row[0] as? Long) ?: 0L
+        }
+        return count
+    }
+
+    private fun settingValue(key: String): String? {
+        var result: String? = null
+        backend.query("SELECT value FROM settings WHERE key=?", listOf(key)) { row ->
+            result = row[0] as? String
+        }
+        return result
+    }
+
+    private fun dbIsEmpty(): Boolean =
+        countTable("messages") == 0L && countTable("settings") == 0L
+
+    /**
+     * Перенести chats.json в SQLite, если база пуста и есть JSON. Успех →
+     * флаг __migrated_json + переименование JSON в .migrated (резерв сохранён).
+     * Сбой транзакции → rollback, JSON нетронут (повтор в следующий запуск).
+     */
+    private fun migrateFromJsonIfNeeded() {
+        if (settingValue("__migrated_json") == "1") return
+        if (!dbIsEmpty()) return
+        val archive = loadFromJson() ?: return   // нет JSON — чистая установка
+        try {
+            backend.transaction {
+                writeAll(archive)
+                insertSetting("__migrated_json", "1")
+            }
+            if (file.exists()) {
+                if (migratedFile.exists()) migratedFile.delete()
+                if (!file.renameTo(migratedFile)) {
+                    // Флаг уже установлен — JSON молча игнорировался бы вечно;
+                    // сообщаем явно (ревью 0.11.0, finding 10)
+                    Diagnostics.log("ChatStore: chats.json не переименован в .migrated — останется на диске (миграция выполнена)")
+                }
+            }
+            Diagnostics.log("ChatStore: chats.json мигрирован в ${dbFile.name}")
+        } catch (e: Exception) {
+            Diagnostics.log("ChatStore: транзакция миграции не удалась — JSON нетронут: ${e.message}")
+        }
+    }
+
+    // ---- Публичный API ----
+
+    /** Предыдущая load() упала (напр. транзиентная SQL-ошибка чтения): save()
+     *  не должен выполнять полную замену writeAll — иначе пустой Archive, с
+     *  которым работает сессия, стёр бы всю БД (историю + настройки).
+     *  Сбрасывается успешной загрузкой (ревью 0.11.0, finding 6). */
+    private var loadFailed = false
+
     fun load(): Archive {
+        return try {
+            ensureSchema()
+            migrateFromJsonIfNeeded()
+            val archive = readArchive()
+            loadFailed = false
+            archive
+        } catch (e: Exception) {
+            Diagnostics.log("ChatStore: load error: ${e.message}")
+            loadFailed = true
+            Archive()
+        }
+    }
+
+    fun save(archive: Archive) {
+        if (loadFailed) {
+            Diagnostics.log("ChatStore: save пропущен — предыдущая load() упала, полная замена стёрла бы БД (защита от потери данных)")
+            return
+        }
+        try {
+            ensureSchema()
+            backend.transaction { writeAll(archive) }
+        } catch (e: Exception) {
+            Diagnostics.log("ChatStore: save error: ${e.message}")
+        }
+    }
+
+    // ---- Чтение JSON (источник миграции: старый формат chats.json) ----
+
+    /** Корень основного файла или откат на .bak (ROADMAP 1.5 — для миграции). */
+    private fun readRoot(): JSONObject? {
+        runCatching { file.readText() }.getOrNull()?.let { text ->
+            runCatching { JSONObject(text) }.getOrNull()?.let { return it }
+        }
+        return runCatching { backupFile.readText() }.getOrNull()?.let { JSONObject(it) }
+    }
+
+    private fun loadFromJson(): Archive? {
         val archive = Archive()
         try {
-            val root = readRoot() ?: return archive
+            val root = readRoot() ?: return null
             root.optJSONObject("direct")?.let { directObj ->
                 for (key in directObj.keys()) {
                     val num = key.toUIntOrNull() ?: continue
@@ -144,106 +666,11 @@ class ChatStore(private val file: File) {
             }
             archive.phoneGpsEnabled = root.optBoolean("phoneGpsEnabled", false)
             archive.showChannelPositions = root.optBoolean("showChannelPositions", false)
+            return archive
         } catch (e: Exception) {
-            Diagnostics.log("ChatStore: load error: ${e.message}")
+            Diagnostics.log("ChatStore: loadFromJson error: ${e.message}")
+            return null
         }
-        return archive
-    }
-
-    fun save(archive: Archive) {
-        try {
-            val root = JSONObject()
-            val directObj = JSONObject()
-            for ((num, messages) in archive.direct) {
-                directObj.put(num.toString(), encodeMessages(messages))
-            }
-            root.put("direct", directObj)
-            val chanObj = JSONObject()
-            for ((idx, messages) in archive.channels) {
-                chanObj.put(idx.toString(), encodeMessages(messages))
-            }
-            root.put("channels", chanObj)
-            val reactObj = JSONObject()
-            for ((key, reactions) in archive.reactions) {
-                reactObj.put(key, encodeReactions(reactions))
-            }
-            root.put("reactions", reactObj)
-            if (archive.unread.isNotEmpty()) {
-                val unreadObj = JSONObject()
-                for ((key, count) in archive.unread) {
-                    unreadObj.put(key, count)
-                }
-                root.put("unread", unreadObj)
-            }
-            root.put("nodeFavorites", JSONArray(archive.favorites.map { it.toLong() }))
-            root.put("nodeIgnored", JSONArray(archive.ignored.map { it.toLong() }))
-            root.put("nodeMuted", JSONArray(archive.muted.map { it.toLong() }))
-            root.put("channelMuted", JSONArray(archive.channelMuted.map { it.toLong() }))
-            root.put("alertsEnabled", archive.alertsEnabled)
-            root.put("alertsFavoritesOnly", archive.alertsFavoritesOnly)
-            root.put("batteryAlertThreshold", archive.batteryAlertThreshold)
-            root.put("notHeardAlertHours", archive.notHeardAlertHours)
-            root.put("notifyAboutNewNodes", archive.notifyAboutNewNodes)
-            root.put("notHeardAlertEnabled", archive.notHeardAlertEnabled)
-            root.put("knownNodes", JSONArray(archive.knownNodes.map { it.toLong() }))
-            if (archive.notes.isNotEmpty()) {
-                val notesObj = JSONObject()
-                for ((num, text) in archive.notes) {
-                    notesObj.put(num.toString(), text)
-                }
-                root.put("nodeNotes", notesObj)
-            }
-            archive.manualPosition?.let { mp ->
-                val mpObj = JSONObject()
-                mpObj.put("lat", mp.latitude)
-                mpObj.put("lon", mp.longitude)
-                mp.altitude?.let { mpObj.put("alt", it) }
-                root.put("manualPosition", mpObj)
-            }
-            if (archive.phoneGpsEnabled) root.put("phoneGpsEnabled", true)
-            if (archive.showChannelPositions) root.put("showChannelPositions", true)
-            file.parentFile?.mkdirs()
-            val json = root.toString()
-            // .bak перед записью (ROADMAP 1.5): бэкап предыдущей версии
-            if (file.exists()) {
-                runCatching { file.copyTo(backupFile, overwrite = true) }
-            }
-            // Атомарная запись (ROADMAP 1.5): во временный файл, затем замена
-            // основного — crash во время записи не повредит chats.json
-            // (rename атомарен в пределах одной ФС)
-            val tmp = File(file.absoluteFile.parentFile, file.name + ".tmp")
-            tmp.writeText(json)
-            if (!tmp.renameTo(file)) {
-                file.writeText(json)  // фолбэк, если rename недоступен
-                tmp.delete()
-            }
-        } catch (e: Exception) {
-            Diagnostics.log("ChatStore: save error: ${e.message}")
-        }
-    }
-
-    // ---- Кодирование/декодирование ----
-
-    private fun encodeMessages(messages: List<ChatMessage>): JSONArray {
-        val arr = JSONArray()
-        for (m in messages) {
-            val o = JSONObject()
-            o.put("packetID", m.packetID.toLong())
-            o.put("fromNode", m.fromNode.toLong())
-            o.put("text", m.text)
-            o.put("date", m.date.time)
-            o.put("isIncoming", m.isIncoming)
-            o.put("status", m.status.ordinal)
-            o.put("channelIndex", m.channelIndex)
-            if (m.replyID != null) o.put("replyID", m.replyID!!.toLong())
-            // Геопозиция (POSITION_APP): координаты и высота; у обычных
-            // сообщений поля отсутствуют — старые файлы читаются как есть
-            m.latitude?.let { o.put("lat", it) }
-            m.longitude?.let { o.put("lon", it) }
-            m.altitude?.let { o.put("alt", it) }
-            arr.put(o)
-        }
-        return arr
     }
 
     private fun decodeMessages(arr: JSONArray): MutableList<ChatMessage> {
@@ -267,20 +694,6 @@ class ChatStore(private val file: File) {
             )
         }
         return list
-    }
-
-    private fun encodeReactions(reactions: List<Reaction>): JSONArray {
-        val arr = JSONArray()
-        for (r in reactions) {
-            val o = JSONObject()
-            o.put("emoji", r.emoji)
-            o.put("fromNode", r.fromNode.toLong())
-            o.put("packetID", r.packetID.toLong())
-            o.put("date", r.date.time)
-            o.put("status", r.status.ordinal)
-            arr.put(o)
-        }
-        return arr
     }
 
     private fun decodeReactions(arr: JSONArray): MutableList<Reaction> {

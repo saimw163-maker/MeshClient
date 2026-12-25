@@ -83,6 +83,9 @@ public struct LoadedArchive {
     public var manualPosition: ManualPosition? = nil
     /// Восстановленная настройка показа позиционных рассылок каналов
     public var showChannelPositions: Bool = false
+    /// Ноды из таблицы nodes: последние известные имена и геопозиции
+    /// (персистятся между сессиями; дамп рации при подключении обновляет)
+    public var nodes: [UInt32: MeshNode] = [:]
 }
 
 /// Хранилище истории чатов в SQLite (Application Support/MeshClient/chats.db).
@@ -105,6 +108,8 @@ public final class ChatStore {
     /// в одну запись (побеждает последнее состояние)
     private static let saveDebounceInterval: TimeInterval = 0.6
     private var pendingArchive: ChatArchive?
+    /// Ноды для отложенной записи (nil — таблицу nodes не трогать)
+    private var pendingNodes: [MeshNode]?
     private var pendingWrite: DispatchWorkItem?
     private var db: OpaquePointer?
 
@@ -261,10 +266,158 @@ public final class ChatStore {
             "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS node_sets (set_name TEXT NOT NULL, node_num INTEGER NOT NULL, PRIMARY KEY (set_name, node_num))",
             "CREATE TABLE IF NOT EXISTS node_notes (node_num INTEGER PRIMARY KEY, note TEXT NOT NULL)",
+            """
+            CREATE TABLE IF NOT EXISTS nodes (
+                node_num INTEGER PRIMARY KEY,
+                long_name TEXT NOT NULL DEFAULT '',
+                short_name TEXT NOT NULL DEFAULT '',
+                latitude REAL, longitude REAL, alt INTEGER,
+                last_heard TEXT)
+            """,
+            // Якорь версии для будущих ALTER TABLE-миграций (паритет с
+            // Android; ревью 0.11.0, finding 5)
+            "PRAGMA user_version = 1",
         ]
         for sql in schema where !dbExec(sql) { return false }
+        installSchemaDocs()
         return true
     }
+
+    // MARK: - Дискрипторы схемы (на русском)
+
+    /// Дискрипторы схемы для сторонних инструментов (DBeaver и т.п.): таблица
+    /// schema_docs (объект/поле/описание) + rus-представления над таблицами.
+    /// Приложение эти объекты не использует; создание идемпотентно и
+    /// best-effort (ошибка не ломает открытие БД). Наполнение — только если
+    /// таблица пуста (один раз на БД).
+    private func installSchemaDocs() {
+        let docsTable = """
+            CREATE TABLE IF NOT EXISTS schema_docs (
+                object_name TEXT NOT NULL,
+                field_name TEXT NOT NULL,
+                description TEXT NOT NULL)
+            """
+        guard dbExec(docsTable) else { return }
+        if dbScalar("SELECT COUNT(*) FROM schema_docs") == "0" {
+            dbExec(Self.schemaDocsSQL)
+        }
+        for sql in Self.schemaViewsSQL { dbExec(sql) }
+    }
+
+    /// Строки schema_docs — русские описания таблиц и полей.
+    private static let schemaDocsSQL = """
+        INSERT INTO schema_docs (object_name, field_name, description) VALUES
+        ('messages','','История сообщений чатов — личная и групповая переписка. Порядок внутри чата: по возрастанию id.'),
+        ('messages','id','Номер строки (первичный ключ, автоинкремент).'),
+        ('messages','conv_key','Ключ чата: «node:<номер ноды>» — личный чат; «chan:<индекс канала>» — групповой канал.'),
+        ('messages','packet_id','ID пакета Meshtastic (используется для корреляции подтверждений ACK/NAK).'),
+        ('messages','from_node','Номер ноды-отправителя; 0 — своё исходящее сообщение.'),
+        ('messages','text','Текст сообщения (UTF-8, возможны эмодзи).'),
+        ('messages','date','Дата сообщения, формат ISO8601, UTC.'),
+        ('messages','is_incoming','1 — входящее сообщение; 0 — исходящее (отправлено с этой ноды).'),
+        ('messages','status','Статус доставки: «sending» — отправлено в рацию, ждём подтверждение; «delivered» — получены ACK/подтверждение маршрутизации; «failed» — NAK или ошибка маршрутизации.'),
+        ('messages','channel_index','Индекс канала; 0 для личных чатов.'),
+        ('messages','reply_id','ID пакета, на которое это ответ (reply); NULL — обычный текст.'),
+        ('messages','lat','Широта геопозиции в сообщении; NULL — нет геопозиции.'),
+        ('messages','lon','Долгота геопозиции в сообщении; NULL — нет геопозиции.'),
+        ('messages','alt','Высота геопозиции, метры; NULL — нет геопозиции.'),
+        ('reactions','','Эмодзи-реакции на сообщения (Meshtastic reaction).'),
+        ('reactions','id','Номер строки (первичный ключ, автоинкремент).'),
+        ('reactions','conv_key','Ключ чата, где оставлена реакция («node:<номер>» / «chan:<индекс>»).'),
+        ('reactions','emoji','Символ эмодзи реакции.'),
+        ('reactions','from_node','Номер ноды-отправителя реакции.'),
+        ('reactions','packet_id','ID пакета Meshtastic реакции.'),
+        ('reactions','date','Дата реакции, формат ISO8601, UTC.'),
+        ('reactions','status','Статус: «sending» / «delivered» / «failed» (см. messages.status).'),
+        ('settings','','Настройки приложения в формате ключ–значение (все значения — строки).'),
+        ('settings','key','Ключ настройки.'),
+        ('settings','value','Значение настройки.'),
+        ('settings','alertsEnabled','«1»/«0» — алерты по нодам включены (Настройки → Алерты).'),
+        ('settings','alertsFavoritesOnly','«1»/«0» — алерты только для избранных нод.'),
+        ('settings','batteryAlertThreshold','Порог батареи для алерта, проценты (целое число).'),
+        ('settings','notHeardAlertHours','Порог алерта «нода не слышна», часов (целое число).'),
+        ('settings','notifyAboutNewNodes','«1»/«0» — уведомление «новая нода в сети».'),
+        ('settings','notHeardAlertEnabled','«1»/«0» — уведомление «нода пропала (не слышна N часов)».'),
+        ('settings','showChannelPositions','«1»/«0» — показывать позиционные рассылки каналов как сообщения в чатах каналов.'),
+        ('settings','manual_position','Ручная (фиксированная) позиция своей ноды: «широта,долгота[,высота]»; ключ отсутствует — позиция не задана.'),
+        ('settings','unread:<ключ чата>','Счётчик непрочитанных сообщений, например «unread:node:463725936» = 3.'),
+        ('settings','__migrated_json','«1» — миграция chats.json в SQLite выполнена (служебный флаг).'),
+        ('node_sets','','Наборы нод и каналов: избранное/игнорируемые/заглушённые и служебные списки.'),
+        ('node_sets','set_name','Имя набора: «favorites» — избранные; «ignored» — игнорируемые; «muted» — заглушённые; «known» — замеченные за все сессии ноды (дедупликация алерта «нода появилась»); «chan_muted» — заглушённые каналы.'),
+        ('node_sets','node_num','Номер ноды; для набора «chan_muted» — индекс канала.'),
+        ('node_notes','','Локальные заметки о нодах («чья это нода»).'),
+        ('node_notes','node_num','Номер ноды (первичный ключ).'),
+        ('node_notes','note','Текст заметки.'),
+        ('nodes','','Узлы mesh-сети: последние известные имена и геопозиции. Персистятся между сессиями; обновляются с рации при подключении (дамп node_info / POSITION_APP).'),
+        ('nodes','node_num','Номер ноды (первичный ключ).'),
+        ('nodes','long_name','Полное имя ноды (NodeInfo.user.long_name); пусто — неизвестно.'),
+        ('nodes','short_name','Короткое имя ноды (NodeInfo.user.short_name).'),
+        ('nodes','latitude','Широта последней известной позиции; NULL — не задана.'),
+        ('nodes','longitude','Долгота последней известной позиции; NULL — не задана.'),
+        ('nodes','alt','Высота последней известной позиции, метры; NULL — не задана.'),
+        ('nodes','last_heard','Когда ноду последний раз слышали (ISO8601, UTC); NULL — не слышали/неизвестно.')
+        """
+
+    /// Представления с русскими именами и колонками — для просмотра в DBeaver.
+    private static let schemaViewsSQL: [String] = [
+        """
+        CREATE VIEW IF NOT EXISTS "Сообщения" AS
+        SELECT id            AS "Номер",
+               conv_key      AS "Ключ чата",
+               packet_id     AS "ID пакета",
+               from_node     AS "Нода отправителя",
+               text          AS "Текст",
+               date          AS "Дата UTC",
+               is_incoming   AS "Входящее",
+               status        AS "Статус",
+               channel_index AS "Индекс канала",
+               reply_id      AS "ID ответа",
+               lat           AS "Широта",
+               lon           AS "Долгота",
+               alt           AS "Высота"
+        FROM messages
+        """,
+        """
+        CREATE VIEW IF NOT EXISTS "Реакции" AS
+        SELECT id         AS "Номер",
+               conv_key   AS "Ключ чата",
+               emoji      AS "Эмодзи",
+               from_node  AS "Нода отправителя",
+               packet_id  AS "ID пакета",
+               date       AS "Дата UTC",
+               status     AS "Статус"
+        FROM reactions
+        """,
+        """
+        CREATE VIEW IF NOT EXISTS "Настройки" AS
+        SELECT key   AS "Ключ",
+               value AS "Значение"
+        FROM settings
+        """,
+        """
+        CREATE VIEW IF NOT EXISTS "НаборыНод" AS
+        SELECT set_name AS "Набор",
+               node_num AS "Номер ноды"
+        FROM node_sets
+        """,
+        """
+        CREATE VIEW IF NOT EXISTS "ЗаметкиНод" AS
+        SELECT node_num AS "Номер ноды",
+               note     AS "Заметка"
+        FROM node_notes
+        """,
+        """
+        CREATE VIEW IF NOT EXISTS "Ноды" AS
+        SELECT node_num  AS "Номер ноды",
+               long_name AS "Полное имя",
+               short_name AS "Короткое имя",
+               latitude  AS "Широта",
+               longitude AS "Долгота",
+               alt       AS "Высота",
+               last_heard AS "Последний раз слышана (UTC)"
+        FROM nodes
+        """,
+    ]
 
     // MARK: - Вставка строк
 
@@ -389,13 +542,24 @@ public final class ChatStore {
 
     // MARK: - Публичный API
 
+    /// Предыдущая load() упала (напр. транзиентная SQL-ошибка чтения): полная
+    /// замена в save (writeToDisk) стёрла бы всю БД пустым архивом (история +
+    /// настройки) — защита от потери данных. Сбрасывается успешной загрузкой
+    /// (ревью 0.11.0, finding 6).
+    private var loadFailed = false
+
     /// Загружает архив из SQLite (выполняет отложенную запись и миграцию)
     public func load() -> LoadedArchive {
         queue.sync {
             flushPendingLocked()
-            guard ensureDB() else { return LoadedArchive() }
+            guard ensureDB() else {
+                self.loadFailed = true
+                return LoadedArchive()
+            }
             migrateFromJSONIfNeeded()
-            return readArchive()
+            let archive = readArchive()
+            self.loadFailed = false
+            return archive
         }
     }
 
@@ -410,7 +574,8 @@ public final class ChatStore {
                      notHeardAlertHours: Int = 24,
                      knownNodes: Set<UInt32> = [],
                      notifyAboutNewNodes: Bool = true,
-                     notHeardAlertEnabled: Bool = true) {
+                     notHeardAlertEnabled: Bool = true,
+                     nodes: [MeshNode]? = nil) {
         var archive = ChatArchive()
         archive.direct = Dictionary(uniqueKeysWithValues: direct.map { (String($0.key), $0.value) })
         archive.channels = Dictionary(uniqueKeysWithValues: channels.map { (String($0.key), $0.value) })
@@ -435,11 +600,14 @@ public final class ChatStore {
             guard let self else { return }
             self.pendingWrite?.cancel()
             self.pendingArchive = archive
+            self.pendingNodes = nodes
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.pendingWrite = nil
                 self.pendingArchive = nil
-                self.writeToDisk(archive)
+                let nodesSnapshot = self.pendingNodes
+                self.pendingNodes = nil
+                self.writeToDisk(archive, nodes: nodesSnapshot)
             }
             self.pendingWrite = work
             self.queue.asyncAfter(deadline: .now() + Self.saveDebounceInterval, execute: work)
@@ -457,15 +625,25 @@ public final class ChatStore {
         pendingWrite = nil
         if let archive = pendingArchive {
             pendingArchive = nil
-            writeToDisk(archive)
+            let nodesSnapshot = pendingNodes
+            pendingNodes = nil
+            writeToDisk(archive, nodes: nodesSnapshot)
         }
     }
 
-    /// Записать архив в SQLite (транзакционная полная замена)
-    private func writeToDisk(_ archive: ChatArchive) {
+    /// Записать архив в SQLite (транзакционная полная замена); nodes —
+    /// аналогично полной заменой таблицы nodes (nil — таблицу не трогать)
+    private func writeToDisk(_ archive: ChatArchive, nodes: [MeshNode]? = nil) {
+        if loadFailed {
+            Diagnostics.log("ChatStore: запись пропущена — предыдущая load() упала, полная замена стёрла бы БД (защита от потери данных)")
+            return
+        }
         guard ensureDB() else { return }
         dbExec("BEGIN TRANSACTION")
-        let ok = writeAllLocked(archive)
+        var ok = writeAllLocked(archive)
+        if let nodes {
+            ok = writeNodesLocked(nodes) && ok
+        }
         if ok {
             dbExec("COMMIT")
         } else {
@@ -518,6 +696,24 @@ public final class ChatStore {
         dbExec("DELETE FROM node_notes")
         for (key, note) in archive.nodeNotes ?? [:] {
             if let n = UInt32(key) { ok = insertNodeNote(Int64(n), note) && ok }
+        }
+        return ok
+    }
+
+    /// Полная замена таблицы nodes (вызывается под открытой транзакцией):
+    /// последние известные имена/позиции/время приёма каждой ноды.
+    private func writeNodesLocked(_ nodes: [MeshNode]) -> Bool {
+        var ok = dbExec("DELETE FROM nodes")
+        for node in nodes {
+            ok = dbRun("INSERT OR REPLACE INTO nodes (node_num, long_name, short_name, latitude, longitude, alt, last_heard) VALUES (?,?,?,?,?,?,?)") { stmt in
+                bindInt(stmt, 1, Int64(node.num))
+                bindText(stmt, 2, node.longName)
+                bindText(stmt, 3, node.shortName)
+                bindDouble(stmt, 4, node.latitude)
+                bindDouble(stmt, 5, node.longitude)
+                bindInt(stmt, 6, node.altitude.map(Int64.init))
+                bindText(stmt, 7, node.lastHeard.map(dateToStr))
+            } && ok
         }
         return ok
     }
@@ -593,6 +789,20 @@ public final class ChatStore {
             guard let num = colInt(stmt, 0), let note = colText(stmt, 1),
                   let n = UInt32(exactly: num), !note.isEmpty else { return }
             loaded.nodePrefs.notes[n] = note
+        }
+        dbQuery("SELECT node_num, long_name, short_name, latitude, longitude, alt, last_heard FROM nodes ORDER BY node_num") { stmt in
+            guard let num = colInt(stmt, 0), let n = UInt32(exactly: num) else { return }
+            // userID не персистится — восстанавливается из номера (единый
+            // формат "!%08x"); канал/телеметрия — состояние сессии (дамп рации)
+            var node = MeshNode(num: n,
+                                longName: colText(stmt, 1) ?? "",
+                                shortName: colText(stmt, 2) ?? "",
+                                userID: String(format: "!%08x", n),
+                                lastHeard: colText(stmt, 6).flatMap { Self.isoFormatter.date(from: $0) })
+            node.latitude = colDouble(stmt, 3)
+            node.longitude = colDouble(stmt, 4)
+            node.altitude = colInt(stmt, 5).flatMap { Int32(exactly: $0) }
+            loaded.nodes[n] = node
         }
         return loaded
     }

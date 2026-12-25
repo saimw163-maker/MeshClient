@@ -173,4 +173,8 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // org.json на JVM (на Android — встроенный, тот же API)
     testImplementation("org.json:json:20240303")
+    // SQLite для JVM-юнит-тестов ChatStore (Тир 3 / A3): android.database.sqlite
+    // в JVM-тестах заглушён — настоящий SQLite через sqlite-jdbc (JNI, в APK не
+    // попадает: testImplementation). Прод-Android — framework SQLite (SqlBackend).
+    testImplementation("org.xerial:sqlite-jdbc:3.47.1.0")
 }

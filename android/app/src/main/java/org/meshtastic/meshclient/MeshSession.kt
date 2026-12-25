@@ -327,6 +327,10 @@ class MeshSession(
                 // перезапуск (сервис автостартит локатор при включении)
                 phoneGpsEnabled = archive.phoneGpsEnabled
                 showChannelPositions = archive.showChannelPositions
+                // Ноды с известными позициями из БД (таблица nodes) — доступны
+                // ещё до подключения к рации; дамп node_info при подключении
+                // обновляет их (порт macOS MeshSession init)
+                archive.nodes?.let { nodes.putAll(it) }
             }
         }
     }
@@ -422,6 +426,13 @@ class MeshSession(
                 // требованию, P2.7 — паритет с macOS-сессией)
                 cannedMessages = emptyList()
                 ownHwLogged = false
+                // Известные ноды — сброс (паритет с macOS MeshSession): состояние
+                // другой рации не наследуем. Ноды с позициями из БД видны до
+                // первого подключения; дамп node_info наполнит их заново. Без
+                // этого persist() писал бы в таблицу nodes объединённую карту
+                // {ноды рации A, ноды рации B}, и после рестарта на карте были
+                // видны ноды двух mesh-сетей (ревью 0.11.0, finding 3).
+                nodes.clear()
                 requestConfig()
                 scheduleConfigRetry()
             } else {
@@ -635,12 +646,12 @@ class MeshSession(
                 } else {
                     statusText = "Готов к работе"
                 }
-                // Незнакомые ноды во время дампа — персист knownNodes одной
-                // записью (первая загрузка/переподключение)
-                if (knownNodesDirty) {
-                    knownNodesDirty = false
-                    persist()
-                }
+                // Дамп завершён — персист одной записью: knownNodes (незнакомые
+                // ноды) и снимок nodes (имена/позиции/lastHeard обновляются каждым
+                // дампом; раньше persist шёл только если во время дампа были
+                // новые ноды — тихая mesh-сеть не персистила позиции)
+                knownNodesDirty = false
+                persist()
                 lastError = null
             }
 
@@ -2190,6 +2201,38 @@ class MeshSession(
         }
         Diagnostics.log("position: manual lock set → %.6f, %.6f (alt $altitude)".format(latitude, longitude))
         sendAdminBytes(encoded, packetID, "set_fixed_position %.5f,%.5f".format(latitude, longitude))
+
+        // POSITION_APP-пакет (механизм RX_SRC_USER): рация получает пакет позиции
+        // от своего клиента и сохраняет его как свою позицию (прошивка:
+        // PositionModule.handleReceivedProtobuf, isFromUs → setLocalPosition) —
+        // так работает официальный клиент. Прошивка 2.7 не применяет
+        // AdminMessage.set_fixed_position (ACK есть, позиция не меняется —
+        // проверено живьём 24.12: ping ноды показывал старую позицию после
+        // ACK), поэтому пакет ещё и распространяет новую позицию в mesh-сеть.
+        val posPacketID = randomPacketID()
+        val cfgHop = loraInfo?.hopLimit ?: 0u
+        val posHopLimit = if (cfgHop > 0u) cfgHop else 7u
+        val posEncoded = encodePosition(
+            posPacketID, MeshEventParser.BROADCAST_ADDR, 0u,
+            latitude, longitude, altitude,
+            wantAck = false, wantResponse = false,
+            hopLimit = posHopLimit.toInt(),
+        )
+        if (posEncoded != null) {
+            // Порт sendWithRateLimit (паритет с macOS): уважать 10-секундное окно
+            // прошивки на POSITION_APP. При прямой отправке, если фиксация
+            // позиции стоит в течение 10 с после sendPosition, прошивка
+            // зарейтитит пакет — а на прошивке 2.7 это единственный механизм
+            // применения позиции (packetID не в pendingAcks → NAK не
+            // скоррелирован, пользователь ошибки не увидит).
+            sendWithRateLimit(
+                posEncoded, MeshEventParser.PORT_POSITION_APP,
+                "Фиксация позиции — пакет позиции в очереди",
+            )
+            Diagnostics.log("position: POSITION_APP-пакет фиксации %.6f, %.6f (отправлен/в очереди)".format(latitude, longitude))
+        } else {
+            Diagnostics.log("position: ошибка кодирования POSITION_APP-пакета фиксации")
+        }
     }
 
     /** Сброс фиксированных координат: AdminMessage{remove_fixed_position} */
@@ -3102,6 +3145,8 @@ class MeshSession(
                 archive.manualPosition = manualPosition
                 archive.phoneGpsEnabled = phoneGpsEnabled
                 archive.showChannelPositions = showChannelPositions
+                // Снимок нод (имена/позиции/lastHeard) — порт macOS persist nodes
+                archive.nodes = nodes.toMap()
                 s.save(archive)
             }
         }
