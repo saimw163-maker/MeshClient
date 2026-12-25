@@ -522,8 +522,17 @@ static void test_event_to_json(void) {
 /* TELEMETRY_APP: варианты device/environment/power + неизвестный       */
 /* ------------------------------------------------------------------ */
 /* FromRadio{packet{decoded{portnum=67, payload=Telemetry}}} */
+/*
+ * БУФЕР fr_out ПИШЕТ ВЫЗЫВАЮЩИЙ И ДОЛЖЕН ОСТАВАТЬСЯ ЖИВЫМ после возврата:
+ * evt->pkt_payload — zero-copy-указатель ВНУТЬ fr_out (контракт G14/B5:
+ * сериализация события meshc_event_to_json легальна, только пока buфер
+ * жив). Раньше буфер жил в стеке этого хелпера → stack-use-after-return
+ * в json_hex при event_to_json после возврата (ASan CI, найдено 25.12 —
+ * шаг санитайзеров падал с момента добавления JSON-тестов, 7301dfb).
+ */
 static void feed_telemetry(const uint8_t *telemetry, size_t tel_len,
-                           MeshcFromRadioEvent *evt) {
+                           MeshcFromRadioEvent *evt,
+                           uint8_t *fr_out, size_t fr_cap) {
     uint8_t data[160];
     MeshcWriter dw;
     meshc_writer_init(&dw, data, sizeof(data));
@@ -544,12 +553,11 @@ static void feed_telemetry(const uint8_t *telemetry, size_t tel_len,
     meshc_writer_put_fixed32(&pw, 31); /* id */
     meshc_writer_put_message(&pw, 4, data, dw.len); /* decoded */
 
-    uint8_t fr[288];
     MeshcWriter fw;
-    meshc_writer_init(&fw, fr, sizeof(fr));
+    meshc_writer_init(&fw, fr_out, fr_cap);
     meshc_writer_put_message(&fw, 2, pkt, pw.len);
 
-    bool ok = meshc_dec_from_radio(fr, fw.len, evt);
+    bool ok = meshc_dec_from_radio(fr_out, fw.len, evt);
     CHECK(ok, "telemetry: FromRadio декодирован");
     EXPECT_U64(evt->pkt_portnum, 67, "telemetry: portnum");
 }
@@ -557,6 +565,7 @@ static void feed_telemetry(const uint8_t *telemetry, size_t tel_len,
 static void test_telemetry_decode(void) {
     MeshcFromRadioEvent evt;
     uint8_t body[64], tel[96];
+    uint8_t fr[288]; /* FromRadio-буфер: жив до сериализации события (G14/B5) */
     MeshcWriter mw, tw;
     char json[1024];
     size_t n;
@@ -583,7 +592,7 @@ static void test_telemetry_decode(void) {
     meshc_writer_put_fixed32(&tw, 1734400000u);
     meshc_writer_put_message(&tw, 2, body, mw.len); /* device_metrics */
 
-    feed_telemetry(tel, tw.len, &evt);
+    feed_telemetry(tel, tw.len, &evt, fr, sizeof(fr));
     CHECK(evt.has_tel_payload, "telemetry device: has_tel_payload");
     EXPECT_U64(evt.tel_kind, MESHC_TEL_DEVICE, "telemetry device: kind");
     EXPECT_U64(evt.tel_time, 1734400000u, "telemetry device: time");
@@ -622,7 +631,7 @@ static void test_telemetry_decode(void) {
     meshc_writer_init(&tw, tel, sizeof(tel));
     meshc_writer_put_message(&tw, 3, body, mw.len); /* environment_metrics */
 
-    feed_telemetry(tel, tw.len, &evt);
+    feed_telemetry(tel, tw.len, &evt, fr, sizeof(fr));
     CHECK(evt.has_tel_payload, "telemetry env: has_tel_payload");
     EXPECT_U64(evt.tel_kind, MESHC_TEL_ENVIRONMENT, "telemetry env: kind");
     CHECK(evt.has_tel_temperature, "telemetry env: has temperature");
@@ -659,7 +668,7 @@ static void test_telemetry_decode(void) {
     meshc_writer_init(&tw, tel, sizeof(tel));
     meshc_writer_put_message(&tw, 5, body, mw.len); /* power_metrics */
 
-    feed_telemetry(tel, tw.len, &evt);
+    feed_telemetry(tel, tw.len, &evt, fr, sizeof(fr));
     CHECK(evt.has_tel_payload, "telemetry power: has_tel_payload");
     EXPECT_U64(evt.tel_kind, MESHC_TEL_POWER, "telemetry power: kind");
     CHECK_F(evt.tel_ch1_voltage, 5.11f, 5.13f, "telemetry power: ch1 voltage");
@@ -682,7 +691,7 @@ static void test_telemetry_decode(void) {
     meshc_writer_put_varint(&mw, 42);
     meshc_writer_init(&tw, tel, sizeof(tel));
     meshc_writer_put_message(&tw, 6, body, mw.len); /* local_stats */
-    feed_telemetry(tel, tw.len, &evt);
+    feed_telemetry(tel, tw.len, &evt, fr, sizeof(fr));
     CHECK(!evt.has_tel_payload, "telemetry unknown: has_tel_payload=false");
     EXPECT_U64(evt.tel_kind, 0, "telemetry unknown: kind=0");
     n = meshc_event_to_json(&evt, json, sizeof(json));

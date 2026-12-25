@@ -32,11 +32,14 @@ if [ -n "$JAVA_HOME_DETECTED" ] && [ -f "$JAVA_HOME_DETECTED/include/jni.h" ]; t
     echo "  JDK: $JAVA_HOME_DETECTED"
     xcrun clang -dynamiclib -std=c11 -O1 -Wall -Wextra \
         -ISources/MeshC/include \
+        -ISources/MeshCEmulator/include \
         -I"$JAVA_HOME_DETECTED/include" -I"$JAVA_HOME_DETECTED/include/darwin" \
         Sources/MeshC/JNI/mesh_jni.c \
         Sources/MeshC/src/mesh_proto.c \
         Sources/MeshC/src/mesh_codec.c \
         Sources/MeshC/src/mesh_varint_asm.S \
+        Sources/MeshCEmulator/src/mesh_emul.c \
+        Sources/MeshCEmulator/src/emul_json.c \
         -o "$OUT/libmeshc_jni.dylib"
     mkdir -p "$OUT/jnitest"
     "$JAVA_HOME_DETECTED/bin/javac" -d "$OUT/jnitest" \
@@ -95,6 +98,28 @@ if [ -z "$FB_SYMS" ]; then
     exit 1
 fi
 echo "  OK: C-фолбэк предоставляет: $FB_SYMS"
+
+echo
+echo "=== 5. Санитайзеры (ASan+UBSan) — прогон C-тестов (локальный аналог CI-шага core-c) ==="
+# CI-шаг (Linux) использует detect_leaks=1: LSan есть только на Linux.
+# На macOS detect_leaks=1 роняет бинарник («not supported on this
+# platform») — локально detect_leaks=0; UAF/overflow/UB ловятся обеими.
+# Зачем: 25.12 этот CI-шаг падал с момента добавления JSON-тестов (7301dfb)
+# — stack-use-after-return в telemetry-тестах (нарушение zero-copy-
+# контракта G14/B5); красный CI двух релизов (v0.10.2, v0.11.0) не был
+# замечен — локальный прогон раньше этот класс ошибок не ловил.
+xcrun clang -std=c11 -O1 -g -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -fno-omit-frame-pointer \
+    -ISources/MeshC/include \
+    Sources/MeshC/src/mesh_proto.c \
+    Sources/MeshC/src/mesh_codec.c \
+    Sources/MeshC/src/mesh_varint_asm.S \
+    Tests/MeshCCtests/main.c \
+    -o "$OUT/meshc_ctests_asan"
+ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
+UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+    "$OUT/meshc_ctests_asan" >/dev/null
+echo "  OK: ASan+UBSan зелёные (LSan — в CI на Linux)"
 
 echo
 echo "Все проверки пройдены."
