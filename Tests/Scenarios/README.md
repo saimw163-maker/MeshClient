@@ -78,9 +78,11 @@ SPM для macOS, JNI-мост для Android).
 `MeshSession.snapshotJson()` (Android) — **должен совпадать побайтово**:
 
 - ключи и порядок: channels, chats, connected, config_ready, canned,
-  canned_busy, my_node_num, node_prefs, nodes, reactions, unread;
+  canned_busy, my_node_num, node_prefs, nodes, offline_queue, reactions,
+  unread;
   (`canned_busy` — busy-флаг canned-цикла: доказывает, что таймаут
-  get_canned фаерил — сценарий 14);
+  get_canned фаерил — сценарий 14; `offline_queue` — число сообщений в
+  офлайн-очереди отправки, 0.13.0 §2 — сценарии 16/17);
 - БЕЗ wall-clock-полей (lastHeard/даты) и локализованных строк;
 - координаты — целые `lat_i`/`lon_i` (единицы 1e-7 градуса, round);
 - float (snr/voltage/rx_snr) — формат `%.6g` (значения сценариев подобраны

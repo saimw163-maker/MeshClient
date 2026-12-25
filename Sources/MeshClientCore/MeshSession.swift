@@ -250,6 +250,23 @@ public final class MeshSession: ObservableObject {
     private var rateGate = SendRateGate()
     /// Очередь отложенных отправок per portnum (drain ждёт окна прошивки)
     private var deferredSends: [UInt32: [(data: Data, onFailure: ((String) -> Void)?)]] = [:]
+    /// Очередь отправки в офлайне (0.13.0 §2): сообщение уже в чате
+    /// (sending/delivered), закодированный ToRadio ждёт соединения. При
+    /// подключении проходит обычным путём (rate gate S9). НЕ регистрируется
+    /// в pendingAcks — failPendingOnDisconnect не валит очередь (в этом смысл
+    /// фичи). v1: только в памяти, переживает рестарт приложения нет.
+    private struct OfflineSend {
+        let packetID: UInt32
+        let nodeNum: UInt32          // для pendingAcks при flush (личный текст)
+        let needsAck: Bool           // личный текст — да; broadcast канала — нет
+        let portnum: UInt32
+        let data: Data
+        let queueNote: String
+        let onFailure: ((String) -> Void)?
+    }
+    private var offlineSends: [OfflineSend] = []
+    /// Число сообщений в офлайн-очереди (UI + снапшот паритета)
+    @Published public private(set) var offlineQueueCount: Int = 0
     /// Drain-задача на portnum (одна на portnum; гаснет при пустой очереди)
     private var rateLimitDrainTasks: [UInt32: Task<Void, Never>] = [:]
     /// Запас drain-таймера: фиксация отправки происходит ДО записи ToRadio в
@@ -513,8 +530,8 @@ public final class MeshSession: ObservableObject {
 
     public func sendText(to nodeNum: UInt32, text: String, replyToID: UInt32? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, state == .connected else {
-            Diagnostics.log("sendText(to=\(nodeNum)) dropped: empty=\(trimmed.isEmpty), state=\(state.rawValue)")
+        guard !trimmed.isEmpty else {
+            Diagnostics.log("sendText(to=\(nodeNum)) dropped: пустой текст")
             return
         }
         // Лимит длины (находка живого теста 2026-12-23: oversized-пакеты
@@ -557,12 +574,9 @@ public final class MeshSession: ObservableObject {
             lastError = "MeshC: ошибка кодирования сообщения"
             return
         }
-        // Реестры и сообщение — ДО отправки: onFailure асинхронный и должен
-        // найти уже добавленное сообщение (иначе статус зависнет в «⏳»)
-        if !isSelf {
-            pendingAcks[packetID] = nodeNum
-            scheduleAckTimeout(packetID, nodeNum: nodeNum)
-        }
+        let data = Data(buf.prefix(n))
+        // Сообщение в чат — общее для онлайн- и офлайн-ветвей (0.13.0 §2):
+        // onFailure асинхронный и должен найти уже добавленное сообщение
         appendMessage(ChatMessage(packetID: packetID,
                                   fromNode: myNodeNum,
                                   text: trimmed,
@@ -572,14 +586,33 @@ public final class MeshSession: ObservableObject {
                                   channelIndex: Int32(channel),
                                   replyID: replyToID),
                       to: nodeNum)
-        sendWithRateLimit(Data(buf.prefix(n)), portnum: UInt32(MESHC_PORT_TEXT_MESSAGE),
-                          queueNote: "Сообщение в очереди — рация ограничивает частую отправку",
-                          onFailure: isSelf ? nil : { [weak self] reason in
+        let onFailure: ((String) -> Void)? = isSelf ? nil : { [weak self] reason in
             Task { @MainActor in
                 self?.pendingAcks.removeValue(forKey: packetID)
                 self?.updateMessageStatus(packetID, to: nodeNum, status: .failed, note: reason)
             }
-        })
+        }
+        if state != .connected {
+            // Офлайн-очередь (0.13.0 §2): сообщение себе не нужно в очереди —
+            // статус уже «доставлено» (рация не подтверждает эхом)
+            if !isSelf {
+                enqueueOfflineSend(OfflineSend(
+                    packetID: packetID, nodeNum: nodeNum,
+                    needsAck: true,
+                    portnum: UInt32(MESHC_PORT_TEXT_MESSAGE), data: data,
+                    queueNote: "Сообщение в очереди — рация ограничивает частую отправку",
+                    onFailure: onFailure))
+            }
+            return
+        }
+        // Онлайн: реестры — ДО отправки (onFailure асинхронный)
+        if !isSelf {
+            pendingAcks[packetID] = nodeNum
+            scheduleAckTimeout(packetID, nodeNum: nodeNum)
+        }
+        sendWithRateLimit(data, portnum: UInt32(MESHC_PORT_TEXT_MESSAGE),
+                          queueNote: "Сообщение в очереди — рация ограничивает частую отправку",
+                          onFailure: onFailure)
     }
 
     /// Кодирование POSITION_APP-пакета через MeshC (общее для личного чата
@@ -1884,8 +1917,8 @@ public final class MeshSession: ObservableObject {
     /// `replyToID` — id пакета сообщения, на который это ответ
     public func sendText(toChannel channelIndex: Int32, text: String, replyToID: UInt32? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, state == .connected else {
-            Diagnostics.log("sendText(channel=\(channelIndex)) dropped: empty=\(trimmed.isEmpty), state=\(state.rawValue)")
+        guard !trimmed.isEmpty else {
+            Diagnostics.log("sendText(channel=\(channelIndex)) dropped: пустой текст")
             return
         }
         // Лимит длины (см. sendText(to:) — oversized прошивка игнорирует молча)
@@ -1920,7 +1953,8 @@ public final class MeshSession: ObservableObject {
             lastError = "MeshC: ошибка кодирования сообщения"
             return
         }
-        // Сообщение — ДО отправки: onFailure асинхронный
+        let data = Data(buf.prefix(n))
+        // Сообщение в чат — общее для онлайн- и офлайн-ветвей (0.13.0 §2)
         appendChannelMessage(ChatMessage(packetID: packetID,
                                          fromNode: myNodeNum,
                                          text: trimmed,
@@ -1930,13 +1964,56 @@ public final class MeshSession: ObservableObject {
                                          channelIndex: channelIndex,
                                          replyID: replyToID),
                              channel: channelIndex)
-        sendWithRateLimit(Data(buf.prefix(n)), portnum: UInt32(MESHC_PORT_TEXT_MESSAGE),
-                          queueNote: "Сообщение канала в очереди — рация ограничивает частую отправку",
-                          onFailure: { [weak self] reason in
+        let onFailure: (String) -> Void = { [weak self] reason in
             Task { @MainActor in
                 self?.markChannelSendFailed(packetID, channel: channelIndex, reason: reason)
             }
-        })
+        }
+        if state != .connected {
+            // Офлайн-очередь (0.13.0 §2): broadcast — статус «доставлено»
+            // (ACK нет), но пакет отправится при подключении
+            enqueueOfflineSend(OfflineSend(
+                packetID: packetID, nodeNum: 0, needsAck: false,
+                portnum: UInt32(MESHC_PORT_TEXT_MESSAGE), data: data,
+                queueNote: "Сообщение канала в очереди — рация ограничивает частую отправку",
+                onFailure: onFailure))
+            return
+        }
+        sendWithRateLimit(data, portnum: UInt32(MESHC_PORT_TEXT_MESSAGE),
+                          queueNote: "Сообщение канала в очереди — рация ограничивает частую отправку",
+                          onFailure: onFailure)
+    }
+
+    // MARK: Офлайн-очередь отправки (0.13.0 §2)
+
+    /// Постановка в офлайн-очередь + состояние UI (паритет с Android
+    /// enqueueOfflineSend). Сообщения себе в очередь не попадают (статус
+    /// уже «доставлено» — рация не подтверждает эхом).
+    private func enqueueOfflineSend(_ item: OfflineSend) {
+        offlineSends.append(item)
+        offlineQueueCount = offlineSends.count
+        statusText = "В очереди: \(offlineSends.count) сообщ. (офлайн) — отправлю при подключении"
+        Diagnostics.log("offline: отправка в очереди (размер \(offlineSends.count)) [MeshC]")
+    }
+
+    /// Сброс офлайн-очереди при подключении (0.13.0 §2): пакеты идут обычным
+    /// путём (rate gate S9 — при закрытом окне попадут в deferredSends).
+    /// pendingAcks регистрируется на flush — следующий обрыв failPendingOnDisconnect
+    /// уже повалит их (сообщение ушло в рацию, подтверждения не дождались).
+    private func flushOfflineQueue() {
+        guard !offlineSends.isEmpty else { return }
+        let items = offlineSends
+        offlineSends.removeAll()
+        offlineQueueCount = 0
+        Diagnostics.log("offline: сброс очереди — \(items.count) отправ. [MeshC]")
+        for item in items {
+            if item.needsAck {
+                pendingAcks[item.packetID] = item.nodeNum
+                scheduleAckTimeout(item.packetID, nodeNum: item.nodeNum)
+            }
+            sendWithRateLimit(item.data, portnum: item.portnum,
+                              queueNote: item.queueNote, onFailure: item.onFailure)
+        }
     }
 
     // MARK: Event handlers
@@ -2000,6 +2077,10 @@ public final class MeshSession: ObservableObject {
             ownHwLogged = false
             requestConfig()
             statusText = "Подключено. Запрашиваю базу узлов…"
+            // Офлайн-очередь (0.13.0 §2): сообщения, набранные без связи,
+            // уходят при подключении (rate gate S9 применится на flush).
+            // После statusText — иначе заметка rate-limit flush перетирается
+            flushOfflineQueue()
             beginDumpWatchdog()
             startAlertTimer()
         } else {

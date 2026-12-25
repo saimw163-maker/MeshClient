@@ -260,6 +260,24 @@ class MeshSession(
     private val rateGate = SendRateGate(clock = rateClock)
     /** Очередь отложенных отправок per portnum (drain ждёт окна прошивки) */
     private val deferredSends = mutableMapOf<UInt, MutableList<ByteArray>>()
+
+    /** Отправка в очереди офлайна (0.13.0 §2) — паритет с macOS OfflineSend.
+        НЕ регистрируется в pendingAcks — failPendingOnDisconnect не валит
+        очередь (в этом смысл фичи). v1: только в памяти. */
+    private data class OfflineSend(
+        val packetID: UInt,
+        val nodeNum: UInt,
+        val needsAck: Boolean,
+        val portnum: UInt,
+        val data: ByteArray,
+        val queueNote: String,
+    )
+    private val offlineSends = mutableListOf<OfflineSend>()
+
+    /** Число сообщений в офлайн-очереди (паритет macOS offlineQueueCount) */
+    @Volatile
+    var offlineQueueCount: Int = 0
+        private set
     /** Canceller drain-задачи per portnum (одна на portnum; гаснет при пустой очереди) */
     private val rateLimitDrains = mutableMapOf<UInt, (() -> Unit)?>()
 
@@ -419,6 +437,9 @@ class MeshSession(
             sb.append(snapshotNode(num, node))
         }
         sb.append("],")
+        // офлайн-очередь отправки (0.13.0 §2): число сообщений, ожидающих
+        // соединения (контракт паритета — macOS offlineQueueCount)
+        sb.append("\"offline_queue\":$offlineQueueCount,")
         // reactions (ключи "node:<num>|<packetID>", сортировка; внутри —
         // по packetID, затем fromNode)
         sb.append("\"reactions\":{")
@@ -598,6 +619,9 @@ class MeshSession(
                 nodes.clear()
                 requestConfig()
                 scheduleConfigRetry()
+                // Офлайн-очередь (0.13.0 §2): сообщения, набранные без связи,
+                // уходят при подключении (rate gate S9 применится на flush)
+                flushOfflineQueue()
             } else {
                 // Явный лог разрыва (паритет с macOS-сессией)
                 Diagnostics.log("MeshSession: соединение разорвано (handleConnectionChanged=false)")
@@ -1844,8 +1868,8 @@ class MeshSession(
 
     fun sendText(nodeNum: UInt, text: String, replyToID: UInt? = null) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty() || !connected) {
-            Diagnostics.log("sendText(to=$nodeNum) dropped: empty=${trimmed.isEmpty()}, connected=$connected")
+        if (trimmed.isEmpty()) {
+            Diagnostics.log("sendText(to=$nodeNum) dropped: пустой текст")
             return
         }
         // Лимит длины (находка живого теста 2026-12-23: oversized-пакеты
@@ -1874,12 +1898,7 @@ class MeshSession(
             lastError = "MeshC: ошибка кодирования сообщения"
             return
         }
-        // Реестр и сообщение — ДО очереди (S9): при обрыве pendingAcks
-        // пометит сообщение из очереди неудачей
-        if (!isSelf) {
-            pendingAcks[packetID] = nodeNum
-            scheduleAckTimeout(packetID, nodeNum)
-        }
+        // Сообщение в чат — общее для онлайн- и офлайн-ветвей (0.13.0 §2)
         appendMessage(
             ChatMessage(
                 packetID = packetID, fromNode = myNodeNum, text = trimmed,
@@ -1889,6 +1908,25 @@ class MeshSession(
             ),
             nodeNum,
         )
+        if (!connected) {
+            // Офлайн-очередь (0.13.0 §2): сообщение себе не нужно в очереди —
+            // статус уже «доставлено» (рация не подтверждает эхом)
+            if (!isSelf) {
+                enqueueOfflineSend(OfflineSend(
+                    packetID = packetID, nodeNum = nodeNum, needsAck = true,
+                    portnum = MeshEventParser.PORT_TEXT_MESSAGE, data = encoded,
+                    queueNote = "Сообщение в очереди — рация ограничивает частую отправку",
+                ))
+            }
+            notifyChanged()
+            return
+        }
+        // Онлайн: реестр — ДО отправки (S9): при обрыве pendingAcks
+        // пометит сообщение неудачей
+        if (!isSelf) {
+            pendingAcks[packetID] = nodeNum
+            scheduleAckTimeout(packetID, nodeNum)
+        }
         sendWithRateLimit(encoded, MeshEventParser.PORT_TEXT_MESSAGE,
             "Сообщение в очереди — рация ограничивает частую отправку")
         notifyChanged()
@@ -1897,8 +1935,8 @@ class MeshSession(
     /** Сообщение в групповой чат канала (broadcast) */
     fun sendText(channelIndex: Int, text: String, replyToID: UInt? = null) {
         val trimmed = text.trim()
-        if (trimmed.isEmpty() || !connected) {
-            Diagnostics.log("sendText(chan=$channelIndex) dropped: empty=${trimmed.isEmpty()}, connected=$connected")
+        if (trimmed.isEmpty()) {
+            Diagnostics.log("sendText(chan=$channelIndex) dropped: пустой текст")
             return
         }
         // Лимит длины (см. sendText(nodeNum) — oversized прошивка игнорирует молча)
@@ -1931,9 +1969,56 @@ class MeshSession(
             ),
             channelIndex,
         )
+        if (!connected) {
+            // Офлайн-очередь (0.13.0 §2): broadcast — статус «доставлено»
+            // (ACK нет), но пакет отправится при подключении
+            enqueueOfflineSend(OfflineSend(
+                packetID = packetID, nodeNum = 0u, needsAck = false,
+                portnum = MeshEventParser.PORT_TEXT_MESSAGE, data = encoded,
+                queueNote = "Сообщение канала в очереди — рация ограничивает частую отправку",
+            ))
+            notifyChanged()
+            return
+        }
         sendWithRateLimit(encoded, MeshEventParser.PORT_TEXT_MESSAGE,
             "Сообщение канала в очереди — рация ограничивает частую отправку")
         notifyChanged()
+    }
+
+    // MARK: Офлайн-очередь отправки (0.13.0 §2)
+
+    /** Постановка в офлайн-очередь + состояние UI (паритет с macOS
+        enqueueOfflineSend). Сообщения себе в очередь не попадают (статус
+        уже «доставлено» — рация не подтверждает эхом). */
+    private fun enqueueOfflineSend(item: OfflineSend) {
+        synchronized(this) {
+            offlineSends.add(item)
+            offlineQueueCount = offlineSends.size
+            statusText = "В очереди: $offlineQueueCount сообщ. (офлайн) — отправлю при подключении"
+            Diagnostics.log("offline: отправка в очереди (размер $offlineQueueCount) [MeshC]")
+        }
+    }
+
+    /** Сброс офлайн-очереди при подключении (0.13.0 §2) — паритет с macOS
+        flushOfflineQueue: пакеты идут обычным путём (rate gate S9).
+        pendingAcks регистрируется на flush — следующий обрыв
+        failPendingOnDisconnect уже повалит их. */
+    private fun flushOfflineQueue() {
+        synchronized(this) {
+            if (offlineSends.isEmpty()) return
+            val items = offlineSends.toList()
+            offlineSends.clear()
+            offlineQueueCount = 0
+            Diagnostics.log("offline: сброс очереди — ${items.size} отправ. [MeshC]")
+            for (item in items) {
+                if (item.needsAck) {
+                    pendingAcks[item.packetID] = item.nodeNum
+                    scheduleAckTimeout(item.packetID, item.nodeNum)
+                }
+                sendWithRateLimit(item.data, item.portnum, item.queueNote)
+            }
+            notifyChanged()
+        }
     }
 
     /** Кодирование POSITION_APP-пакета через MeshC (общее для личного чата,

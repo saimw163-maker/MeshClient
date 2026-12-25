@@ -78,6 +78,9 @@ public extension MeshSession {
             out += snapshotNode(num: num, node: node)
         }
         out += "],"
+        // офлайн-очередь отправки (0.13.0 §2): число сообщений, ожидающих
+        // соединения (контракт паритета — Android offlineQueueCount)
+        out += "\"offline_queue\":\(offlineQueueCount),"
 
         // reactions (ключи "node:<num>|<packetID>", сортировка; внутри —
         // по packetID, затем fromNode)
