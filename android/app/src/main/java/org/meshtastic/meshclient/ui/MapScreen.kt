@@ -49,6 +49,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import org.meshtastic.meshclient.Diagnostics
+import org.meshtastic.meshclient.MapClusterer
 import org.meshtastic.meshclient.MeshNode
 import org.meshtastic.meshclient.MeshSession
 import org.meshtastic.meshclient.MeshtasticService
@@ -65,6 +66,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.osmdroid.config.Configuration
@@ -192,6 +194,41 @@ fun MapScreen(
         }
     }
 
+    // Кластеризация (ROADMAP 1.0.0 п.7; паритет с macOS MapView clusterItems):
+    // своя нода и фокусная не кластеризуются (всегда одиночные). Размер ячейки
+    // из видимого span долготы; коммит только после оседания камеры (при
+    // зум-анимации без пересчётов; пан span не меняет → без пересчёта —
+    // сетка абсолютная). Опрос projection.getVisibleCoords 250 мс + окно
+    // стабильности 300 мс.
+    var clusterCellLon by remember { mutableStateOf<Double?>(null) }
+    LaunchedEffect(Unit) {
+        var pending: Double? = null
+        var pendingSince = 0L
+        while (true) {
+            val cell = try {
+                val bbox = mapView.boundingBox
+                val span = bbox.lonEast - bbox.lonWest
+                if (span > 0.0 && span < 360.0) {
+                    span / MapClusterer.CELLS_ACROSS
+                } else {
+                    null
+                }
+            } catch (e: Exception) {
+                null
+            }
+            val now = System.currentTimeMillis()
+            if (cell != null && cell != pending) {
+                pending = cell
+                pendingSince = now
+            }
+            if (cell != null && cell == pending && now - pendingSince >= 300) {
+                clusterCellLon = cell
+                pending = null
+            }
+            delay(250)
+        }
+    }
+
     // Флаг «показали всю сеть» (ручной пан/зум не сбрасываем)
     var hasFitAll by remember { mutableStateOf(false) }
     // Позиция своей ноды, на которую центрировали карту: существенная
@@ -239,7 +276,7 @@ fun MapScreen(
     }
 
     LaunchedEffect(markersKey, session.myNodeNum, focusNodeNum, focusPoint, traceRoute,
-                   heardOnly) {
+                   heardOnly, clusterCellLon) {
         mapView.overlays.clear()
         // Трасса между своей нодой и выбранной (фокусной) — под маркерами
         addRouteLine(mapView, session, context, focusNodeNum, traceRoute)
@@ -258,41 +295,84 @@ fun MapScreen(
             ?.groupBy({ it.nodeNum }, { it.badge!! })
             ?.mapValues { it.value.first() }
             ?: emptyMap()
-        nodesWithGeo.forEach { node ->
-            val isOwn = session.myNodeNum != 0u && node.num == session.myNodeNum
-            val isFocus = focusNodeNum != null && node.num == focusNodeNum
-            // Цвет маркера (паритет с macOS MapView.dotColor): выбранная —
-            // красная, своя — зелёная, остальные — акцентный синий
-            val color = when {
-                isFocus -> COLOR_MARKER_FOCUS
-                isOwn -> COLOR_MARKER_OWN
-                else -> COLOR_MARKER_OTHER
+        // Маркеры нод: кластеризация (ROADMAP 1.0.0 п.7; паритет с macOS
+        // MapView clusterItems) — своя нода и фокусная не кластеризуются
+        // (всегда одиночные, рисуются поверх кластеров); тап по кластеру →
+        // зум на ограничивающий прямоугольник членов. Без данных камеры
+        // (clusterCellLon == null) — одиночные маркеры (старое поведение).
+        val cellLon = clusterCellLon
+        val items: List<MapClusterer.Item> =
+            if (cellLon != null && nodesWithGeo.size > 1) {
+                MapClusterer.cluster(
+                    nodesWithGeo,
+                    cellLon = cellLon,
+                    excluded = setOfNotNull(
+                        session.myNodeNum.takeIf { it != 0u },
+                        focusNodeNum,
+                    ),
+                )
+            } else {
+                nodesWithGeo.map { MapClusterer.Item.Single(it) }
             }
-            val marker = NodeMarker(mapView, node.num)
-            // У каждой ноды — точка с именем в капсуле (паритет с macOS
-            // Annotation: подпись видна всегда, а не только у фокуса)
-            val (icon, anchorV) =
-                makeNodeIcon(context.resources, node.displayName, color, isFocus,
-                             hopBadges[node.num])
-            marker.setIcon(icon)
-            marker.setAnchor(0.5f, anchorV)
-            marker.position = GeoPoint(node.latitude!!, node.longitude!!)
-            marker.title = node.displayName
-            marker.snippet = buildString {
-                node.hopsAway?.let { append("$it хоп.") }
-                node.altitude?.let {
-                    if (isNotEmpty()) append(", ")
-                    append("$it м")
+        items.forEach { item ->
+            when (item) {
+                is MapClusterer.Item.Single -> {
+                    val node = item.node
+                    val isOwn = session.myNodeNum != 0u && node.num == session.myNodeNum
+                    val isFocus = focusNodeNum != null && node.num == focusNodeNum
+                    // Цвет маркера (паритет с macOS MapView.dotColor):
+                    // выбранная — красная, своя — зелёная, остальные —
+                    // акцентный синий
+                    val color = when {
+                        isFocus -> COLOR_MARKER_FOCUS
+                        isOwn -> COLOR_MARKER_OWN
+                        else -> COLOR_MARKER_OTHER
+                    }
+                    val marker = NodeMarker(mapView, node.num)
+                    // У каждой ноды — точка с именем в капсуле (паритет с
+                    // macOS Annotation: подпись видна всегда, а не только
+                    // у фокуса)
+                    val (icon, anchorV) =
+                        makeNodeIcon(context.resources, node.displayName, color,
+                                     isFocus, hopBadges[node.num])
+                    marker.setIcon(icon)
+                    marker.setAnchor(0.5f, anchorV)
+                    marker.position = GeoPoint(node.latitude!!, node.longitude!!)
+                    marker.title = node.displayName
+                    marker.snippet = buildString {
+                        node.hopsAway?.let { append("$it хоп.") }
+                        node.altitude?.let {
+                            if (isNotEmpty()) append(", ")
+                            append("$it м")
+                        }
+                    }
+                    marker.setInfoWindow(balloonWindow)
+                    // Тап по маркеру → балун с информацией о ноде (чат —
+                    // кнопка в балуне; порт macOS MapView: клик по точке
+                    // переключает балун)
+                    marker.setOnMarkerClickListener { m, _ ->
+                        m.showInfoWindow()
+                        true
+                    }
+                    mapView.overlays.add(marker)
+                }
+                is MapClusterer.Item.Cluster -> {
+                    // Кружок с числом членов (паритет с macOS clusterView);
+                    // тап → зум на bounding box членов (без балуна)
+                    val marker = Marker(mapView)
+                    marker.setIcon(makeClusterIcon(context.resources,
+                                                   item.group.members.size))
+                    marker.setAnchor(0.5f, 0.5f)
+                    marker.position = GeoPoint(item.group.centroidLat,
+                                               item.group.centroidLon)
+                    marker.title = "Кластер: ${item.group.members.size} нод"
+                    marker.setOnMarkerClickListener { _, _ ->
+                        zoomToCluster(mapView, item.group.members)
+                        true
+                    }
+                    mapView.overlays.add(marker)
                 }
             }
-            marker.setInfoWindow(balloonWindow)
-            // Тап по маркеру → балун с информацией о ноде (чат — кнопка в
-            // балуне; порт macOS MapView: клик по точке переключает балун)
-            marker.setOnMarkerClickListener { m, _ ->
-                m.showInfoWindow()
-                true
-            }
-            mapView.overlays.add(marker)
         }
         // Точка геопозиции (тап по пузырю POSITION_APP в чате): красный
         // маркер-пин с подписью (паритет с macOS MapView: Annotation-пин)
@@ -773,6 +853,70 @@ private fun safeBox(box: BoundingBox): BoundingBox {
     // west); безопасная копия пересоздаётся в том же порядке (иначе box
     // снова переворачивался и zoomToBoundingBox центрировал ерунду)
     return BoundingBox(north, east, south, west)
+}
+
+/**
+ * Кружок кластера (ROADMAP 1.0.0 п.7; паритет с macOS clusterView):
+ * диаметр по тиру числа членов ([MapClusterer.clusterSizeDp]) + белая
+ * обводка + число. Тап по кластеру — зум (без балуна).
+ */
+private fun makeClusterIcon(resources: Resources, count: Int): BitmapDrawable {
+    val density = resources.displayMetrics.density
+    val size = MapClusterer.clusterSizeDp(count) * density
+    val ring = 2f * density
+    val bmp = Bitmap.createBitmap(size.toInt(), size.toInt(), Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    val r = size / 2f
+    val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = COLOR_MARKER_OTHER }
+    canvas.drawCircle(r, r, r - ring / 2f, fill)
+    val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = ring
+    }
+    canvas.drawCircle(r, r, r - ring / 2f, stroke)
+    val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+        textSize = size * 0.42f
+    }
+    val fm = text.fontMetrics
+    canvas.drawText(count.toString(), r, r - (fm.descent + fm.ascent) / 2f, text)
+    return BitmapDrawable(resources, bmp)
+}
+
+/**
+ * Тап по кластеру: зум на ограничивающий прямоугольник членов с запасом
+ * 20% (кластер умещается в одну ячейку — зум всегда осмысленный);
+ * минимальный span ≈ уличный уровень. Паритет с macOS zoomToCluster.
+ */
+private fun zoomToCluster(mapView: MapView, members: List<MeshNode>) {
+    if (members.isEmpty()) return
+    var minLat = Double.MAX_VALUE
+    var maxLat = -Double.MAX_VALUE
+    var minLon = Double.MAX_VALUE
+    var maxLon = -Double.MAX_VALUE
+    members.forEach { n ->
+        val lat = n.latitude ?: return@forEach
+        val lon = n.longitude ?: return@forEach
+        if (lat < minLat) minLat = lat
+        if (lat > maxLat) maxLat = lat
+        if (lon < minLon) minLon = lon
+        if (lon > maxLon) maxLon = lon
+    }
+    if (minLat > maxLat) return
+    val centerLat = (minLat + maxLat) / 2
+    val centerLon = (minLon + maxLon) / 2
+    val spanLat = maxOf((maxLat - minLat) * 1.2, 0.004)
+    val spanLon = maxOf((maxLon - minLon) * 1.2, 0.004)
+    // ВАЖНО: порядок аргументов osmdroid BoundingBox — (north, east, south,
+    // west) (см. комментарий в centerOnPoint)
+    val box = BoundingBox(
+        centerLat + spanLat / 2, centerLon + spanLon / 2, // north, east
+        centerLat - spanLat / 2, centerLon - spanLon / 2, // south, west
+    )
+    zoomToFitBox(mapView, safeBox(box), mode = "cluster(${members.size})")
 }
 
 /**

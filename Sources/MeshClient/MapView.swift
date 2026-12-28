@@ -18,6 +18,15 @@ struct MapView: View {
     /// Размер карты в пунктах — для расчёта span региона под zoom 17
     /// (при простом открытии; захватывается GeometryReader из background)
     @State private var mapViewSize: CGSize = .zero
+    /// Размер ячейки кластеризации (градусы долготы; cellLon = видимый
+    /// span / MapClustering.cellsAcross). nil — камера ещё не «осела»
+    /// (кластеризация не применена): одиночные маркеры (старое поведение).
+    /// Кластеризация нод (ROADMAP 1.0.0 п.7; паритет с Android MapScreen)
+    @State private var clusterCellLon: Double? = nil
+    /// Держатель debounce-работы камеры: struct-View не может мутировать
+    /// захваченную var из escape-замыкания — ссылка на класс через @State
+    /// (экземпляр переживает переинициализации View).
+    @State private var cameraDebouncer = CameraDebouncer()
     /// Ошибка экспорта позиций (alert; порт Toast Android MapScreen)
     @State private var exportError: String?
 
@@ -57,6 +66,38 @@ struct MapView: View {
     /// (0.13.0 §3): «(0,0) = не задана» — та же семантика, что у positionedNodes
     private var allPositionedNodes: [MeshNode] {
         session.nodes.values.filter { $0.hasValidPosition }.sorted { $0.num < $1.num }
+    }
+
+    /// Ноды с позицией (тот же фильтр, что у positionedNodes) — вход для
+    /// MapClustering. Паритет с Android nodesWithGeo.
+    private var positionedMeshNodes: [MeshNode] {
+        session.nodes.values.filter { node in
+            guard let lat = node.latitude, let lon = node.longitude else { return false }
+            if lat == 0 && lon == 0 { return false }
+            if heardOnly, !node.isRecentlyHeard() { return false }
+            return true
+        }
+    }
+
+    /// positionedNodes по номеру ноды — резолв одиночных элементов
+    /// кластеризации (свежие координаты/бейджи для аннотации).
+    private var positionedByNum: [UInt32: PositionedNode] {
+        Dictionary(uniqueKeysWithValues: positionedNodes.map { ($0.nodeNum, $0) })
+    }
+
+    /// Элементы отрисовки карты: одиночные ноды + кластеры (ROADMAP 1.0.0
+    /// п.7: читаемость при 145–250+ нодах). Своя нода и фокусная НЕ
+    /// кластеризуются (всегда одиночные — рисуются поверх кластеров). Без
+    /// данных камеры (clusterCellLon == nil) — одиночные (старое поведение).
+    private var clusterItems: [MapClustering.Item] {
+        let nodes = positionedMeshNodes
+        guard let cellLon = clusterCellLon, cellLon > 0, nodes.count > 1 else {
+            return nodes.map { MapClustering.Item.single($0) }
+        }
+        var excluded = Set<UInt32>()
+        if session.myNodeNum != 0 { excluded.insert(session.myNodeNum) }
+        if let focus = session.mapFocusNodeNum { excluded.insert(focus) }
+        return MapClustering.cluster(nodes, cellLon: cellLon, excluded: excluded)
     }
 
     /// Экспорт позиций (0.13.0 §3): точки из нод с позицией →
@@ -151,56 +192,94 @@ struct MapView: View {
         ]
     }
 
-    var body: some View {
-        Map(position: $cameraPosition) {
-            // Маршрут трассировки фокусной ноды: полилайн по hop-нодам с
-            // позициями (hop-ы без позиции пропущены — TraceRoutePath).
-            // Фиолетовый пунктир — отличается от прежней прямой
-            // «своя—целевая» (оранжевый); паритет с Android COLOR_TRACE_ROUTE
-            if let path = traceRoute {
-                MapPolyline(coordinates: path.points.map {
-                    CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
-                })
-                    .stroke(.purple, style: StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
-            } else if let route = routeLineCoordinates {
-                // Трасса между своей нодой и выбранной (фокусной) — паритет
-                // с Polyline на Android
-                MapPolyline(coordinates: route)
-                    .stroke(.orange, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-            }
-            // Режим «В эфире»: зелёные трассы от своей ноды к каждой
-            // слышимой ноде с позицией
-            ForEach(heardTraces, id: \.nodeNum) { trace in
-                MapPolyline(coordinates: [trace.from, trace.to])
-                    .stroke(.green, style: StrokeStyle(lineWidth: 1.8, dash: [4, 3]))
-            }
-            ForEach(positionedNodes) { node in
-                Annotation(node.name, coordinate: node.coordinate) {
-                    annotationView(node)
-                }
-            }
-            // Точка геопозиции (тап по пузырю сообщения POSITION_APP в чате):
-            // красный маркер-пин + подпись; камера центрируется на ней
-            // (centerOnFocus — приоритет над фокусом-нодой)
-            if let pt = session.mapFocusPoint {
-                Annotation("Геопозиция",
-                           coordinate: CLLocationCoordinate2D(latitude: pt.latitude,
-                                                              longitude: pt.longitude)) {
-                    VStack(spacing: 2) {
-                        Image(systemName: "mappin.circle.fill")
-                            .font(.system(size: 20))
-                            .foregroundStyle(.red)
-                            .shadow(radius: 1)
-                        Text("Геопозиция")
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Capsule().fill(.thinMaterial))
-                    }
+    // MARK: - Содержимое карты
+    //
+    // Тело Map разбито на @MapContentBuilder-свойства: большой monolithic
+    // body тайм-чекер не переваривал (error: unable to type-check this
+    // expression in reasonable time) — кластеризация (ROADMAP 1.0.0 п.7)
+    // добавила в него ForEach со switch-контентом.
+
+    /// Маршрут трассировки фокусной ноды: полилайн по hop-нодам с позициями
+    /// (hop-ы без позиции пропущены — TraceRoutePath). Фиолетовый пунктир —
+    /// отличается от прежней прямой «своя—целевая» (оранжевый); паритет с
+    /// Android COLOR_TRACE_ROUTE.
+    @MapContentBuilder
+    private var routeLines: some MapContent {
+        if let path = traceRoute {
+            MapPolyline(coordinates: path.points.map {
+                CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
+            })
+                .stroke(.purple, style: StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
+        } else if let route = routeLineCoordinates {
+            // Трасса между своей нодой и выбранной (фокусной) — паритет
+            // с Polyline на Android
+            MapPolyline(coordinates: route)
+                .stroke(.orange, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+        }
+    }
+
+    /// Режим «В эфире»: зелёные трассы от своей ноды к каждой слышимой
+    /// ноде с позицией.
+    @MapContentBuilder
+    private var heardTracesContent: some MapContent {
+        ForEach(heardTraces, id: \.nodeNum) { trace in
+            MapPolyline(coordinates: [trace.from, trace.to])
+                .stroke(.green, style: StrokeStyle(lineWidth: 1.8, dash: [4, 3]))
+        }
+    }
+
+    /// Одиночные ноды + кластеры (ROADMAP 1.0.0 п.7: читаемость при
+    /// 145–250+ нодах).
+    @MapContentBuilder
+    private var clusterContent: some MapContent {
+        // id элемента — MapClustering.Item.id (одиночный включает
+        // квантованные координаты — пересоздание аннотации при смене
+        // позиции ноды; кластер — ключ корзины)
+        ForEach(clusterItems) { item in
+            clusterItemView(item)
+        }
+    }
+
+    /// Точка геопозиции (тап по пузырю сообщения POSITION_APP в чате):
+    /// красный маркер-пин + подпись; камера центрируется на ней
+    /// (centerOnFocus — приоритет над фокусом-нодой).
+    @MapContentBuilder
+    private var focusPointContent: some MapContent {
+        if let pt = session.mapFocusPoint {
+            Annotation("Геопозиция",
+                       coordinate: CLLocationCoordinate2D(latitude: pt.latitude,
+                                                          longitude: pt.longitude)) {
+                VStack(spacing: 2) {
+                    Image(systemName: "mappin.circle.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(.red)
+                        .shadow(radius: 1)
+                    Text("Геопозиция")
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(.thinMaterial))
                 }
             }
         }
+    }
+
+    var body: some View {
+        Map(position: $cameraPosition) {
+            routeLines
+            heardTracesContent
+            clusterContent
+            focusPointContent
+        }
         .mapStyle(.standard(elevation: .flat))
+        // Кластеризация (ROADMAP 1.0.0 п.7): размер ячейки из видимого
+        // span долготы; debounce 350 мс после оседания камеры (поток
+        // непрерывных событий не вызывает пересчёт; пан span не меняет →
+        // без пересчёта). Паритет с Android MapScreen (опрос
+        // projection.getVisibleCoords + деджунц 300 мс).
+        .onMapCameraChange { context in
+            handleCameraSpan(context.region.span.longitudeDelta)
+        }
         .navigationTitle("Карта")
         .navigationSubtitle(heardOnly
                             ? "Нод в эфире (за час): \(positionedNodes.count)"
@@ -302,6 +381,27 @@ struct MapView: View {
     }
 
     // MARK: - Аннотации
+
+    /// View элемента кластеризации: одиночная аннотация (с балуном) или
+    /// кружок кластера (тап → зум на ограничивающий прямоугольник).
+    /// @MapContentBuilder (не @ViewBuilder): Annotation — MapContent, не View.
+    @MapContentBuilder
+    private func clusterItemView(_ item: MapClustering.Item) -> some MapContent {
+        switch item {
+        case .single(let meshNode):
+            if let node = positionedByNum[meshNode.num] {
+                Annotation(node.name, coordinate: node.coordinate) {
+                    annotationView(node)
+                }
+            }
+        case .cluster(let group):
+            Annotation("Кластер: \(group.members.count)",
+                       coordinate: CLLocationCoordinate2D(latitude: group.centroidLat,
+                                                          longitude: group.centroidLon)) {
+                clusterView(group)
+            }
+        }
+    }
 
     @ViewBuilder
     private func annotationView(_ node: PositionedNode) -> some View {
@@ -412,7 +512,70 @@ struct MapView: View {
         return .accentColor
     }
 
+    /// Кружок кластера (ROADMAP 1.0.0 п.7; паритет с Android makeClusterIcon):
+    /// диаметр по тиру числа членов + белая обводка + число. Тап → зум на
+    /// ограничивающий прямоугольник членов.
+    @ViewBuilder
+    private func clusterView(_ group: MapClustering.Group) -> some View {
+        let count = group.members.count
+        let size = MapClustering.clusterSize(count: count)
+        ZStack {
+            Circle()
+                .fill(Color.accentColor)
+                .frame(width: size, height: size)
+                .overlay(Circle().strokeBorder(Color.white, lineWidth: 2))
+                .shadow(radius: 1)
+            Text("\(count)")
+                .font(.system(size: size * 0.42, weight: .bold))
+                .foregroundStyle(.white)
+        }
+        .onTapGesture {
+            zoomToCluster(group)
+        }
+        .accessibilityLabel("Кластер: \(count) нод")
+    }
+
+    /// Тап по кластеру: зум на ограничивающий прямоугольник членов с запасом 20%
+    /// (кластер умещается в одну ячейку — зум всегда осмысленный);
+    /// минимальный span ≈ уличный уровень (zoom 17). Паритет с Android
+    /// zoomToCluster.
+    private func zoomToCluster(_ group: MapClustering.Group) {
+        let lats = group.members.compactMap { $0.latitude }
+        let lons = group.members.compactMap { $0.longitude }
+        guard let minLat = lats.min(), let maxLat = lats.max(),
+              let minLon = lons.min(), let maxLon = lons.max() else { return }
+        let latSpan = max((maxLat - minLat) * 1.2, 0.004)
+        let lonSpan = max((maxLon - minLon) * 1.2, 0.004)
+        cameraPosition = .region(MKCoordinateRegion(
+            center: CLLocationCoordinate2D(
+                latitude: (minLat + maxLat) / 2,
+                longitude: (minLon + maxLon) / 2),
+            span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan)))
+    }
+
     // MARK: - Камера
+
+    /// Debounce камеры: коммит размера ячейки через задержку после
+    /// оседания камеры (серия событий отменяет предыдущую работу).
+    private final class CameraDebouncer {
+        var work: DispatchWorkItem?
+        func schedule(after delay: Double, _ block: @escaping () -> Void) {
+            work?.cancel()
+            let item = DispatchWorkItem(block: block)
+            work = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
+    /// Событие камеры: span долготы → размер ячейки кластеризации
+    /// (кластеризация, ROADMAP 1.0.0 п.7).
+    private func handleCameraSpan(_ spanLon: Double) {
+        guard spanLon > 0 else { return }
+        let cell = spanLon / MapClustering.cellsAcross
+        cameraDebouncer.schedule(after: 0.35) {
+            clusterCellLon = cell
+        }
+    }
 
     /// Дефолтный вид при простом открытии карты: zoom 17 (уличный уровень),
     /// центр — своя нода; если у своей нет позиции — первая нода с позицией.

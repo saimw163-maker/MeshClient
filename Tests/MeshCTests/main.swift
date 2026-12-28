@@ -3300,6 +3300,81 @@ runTest("ChatStore (0.13.0 §4/§5): FTS5-поиск + персист телем
     try testChatStoreFtsAndTelemetry()
 }
 
+// ---- MapClustering: сеточная кластеризация карты (ROADMAP 1.0.0 п.7) ----
+// Вектор паритета: Android MapClustererTest.kt — сценарии 1:1.
+
+func nodeAt(_ num: UInt32, _ lat: Double, _ lon: Double) -> MeshNode {
+    var n = MeshNode(num: num, longName: "Node\(num)", shortName: "N\(num)",
+                     userID: "test-\(num)", lastHeard: nil)
+    n.latitude = lat
+    n.longitude = lon
+    return n
+}
+
+func testMapClustering() {
+    // 1. Близкие ноды (одна ячейка) → 1 кластер, центроид = среднее
+    let a = nodeAt(1, 55.7510, 37.6170)
+    let b = nodeAt(2, 55.7515, 37.6175)
+    let c = nodeAt(3, 55.7505, 37.6165)
+    let items = MapClustering.cluster([a, b, c], cellLon: 0.01)
+    check(items.count == 1, "clustering: 3 близкие ноды → 1 кластер (получено \(items.count))")
+    if case .cluster(let g) = items[0] {
+        check(g.members.count == 3, "clustering: в кластере 3 члена")
+        check(abs(g.centroidLat - 55.7510) < 1e-9 && abs(g.centroidLon - 37.6170) < 1e-9,
+              "clustering: центроид = среднее арифметическое")
+    } else {
+        check(false, "clustering: ожидался кластер")
+    }
+    // 2. Далёкие ноды (разные ячейки) → одиночные
+    let far = MapClustering.cluster([nodeAt(1, 55.0, 37.0), nodeAt(2, 56.0, 38.0)], cellLon: 0.01)
+    check(far.count == 2 && far.allSatisfy { if case .single = $0 { true } else { false } },
+          "clustering: далёкие ноды → одиночные")
+    // 3. Размер ячейки влияет на группировку: широкая ячейка → 1 кластер
+    let wide = MapClustering.cluster([nodeAt(1, 55.0, 37.0), nodeAt(2, 56.0, 38.0)], cellLon: 5.0)
+    check(wide.count == 1, "clustering: cellLon=5° группировал обе ноды")
+    // 4. excluded (своя/фокусная) всегда одиночные, остальные — без пары
+    let own = nodeAt(7, 55.7510, 37.6170)
+    let other = nodeAt(8, 55.7512, 37.6172)
+    let withExcl = MapClustering.cluster([own, other], cellLon: 0.01, excluded: [7])
+    check(withExcl.count == 2, "clustering: excluded не кластеризуется (получено \(withExcl.count))")
+    check(withExcl.contains { if case .single(let n) = $0 { n.num == 7 } else { false } },
+          "clustering: excluded-нода одиночная")
+    check(withExcl.allSatisfy { if case .single = $0 { true } else { false } },
+          "clustering: без пары остальные тоже одиночные")
+    // 5. Разная широта (одна долгота) — ордината Меркатора разносит ячейки
+    let latPair = MapClustering.cluster([nodeAt(1, 55.0, 37.0), nodeAt(2, 56.0, 37.0)], cellLon: 0.01)
+    check(latPair.count == 2, "clustering: 1° широты → разные ячейки")
+    // 6. Пустой список / cellLon ≤ 0
+    check(MapClustering.cluster([], cellLon: 0.01).isEmpty, "clustering: пустой список")
+    let noCell = MapClustering.cluster([a, b], cellLon: 0)
+    check(noCell.count == 2 && noCell.allSatisfy { if case .single = $0 { true } else { false } },
+          "clustering: cellLon=0 → одиночные")
+    // 7. Детерминированность: одинаковый вход → одинаковый порядок (id)
+    let r1 = MapClustering.cluster([a, b, c, nodeAt(4, 55.9, 37.9)], cellLon: 0.05)
+    let r2 = MapClustering.cluster([a, b, c, nodeAt(4, 55.9, 37.9)], cellLon: 0.05)
+    check(r1.map(\.id) == r2.map(\.id), "clustering: порядок детерминирован")
+    // 8. Независимость от порядка входа (абсолютная сетка — паритет:
+    //    панель не перестраивает кластеры)
+    let sh1 = MapClustering.cluster([a, b], cellLon: 0.01)
+    let sh2 = MapClustering.cluster([b, a], cellLon: 0.01)
+    check(sh1.map(\.id) == sh2.map(\.id), "clustering: порядок входа не влияет")
+    // 9. Тиры размера маркера (паритет с Android clusterSizeDp)
+    check(MapClustering.clusterSize(count: 2) == 30 && MapClustering.clusterSize(count: 9) == 30,
+          "clustering: 2–9 → 30pt")
+    check(MapClustering.clusterSize(count: 10) == 36 && MapClustering.clusterSize(count: 49) == 36,
+          "clustering: 10–49 → 36pt")
+    check(MapClustering.clusterSize(count: 50) == 42, "clustering: ≥50 → 42pt")
+    // 10. Ордината Меркатора: 0° → 0; симметрия; зажим ±85°
+    check(abs(MapClustering.mercYDeg(lat: 0)) < 1e-12, "clustering: mercY(0°) = 0")
+    check(abs(MapClustering.mercYDeg(lat: 45) + MapClustering.mercYDeg(lat: -45)) < 1e-9,
+          "clustering: mercY симметрична")
+    check(MapClustering.mercYDeg(lat: 89) == MapClustering.mercYDeg(lat: 85),
+          "clustering: mercY зажат ±85°")
+}
+runTest("MapClustering: сеточная кластеризация — паритет с Android MapClusterer") {
+    try testMapClustering()
+}
+
 print("")
 print("Проверок выполнено: \(checksRun)")
 if failures.isEmpty {
