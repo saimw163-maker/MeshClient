@@ -3,21 +3,34 @@ import MapKit
 import MeshClientCore
 
 /// Карта узлов mesh-сети: позиции из NodeInfo.position.
-/// Клик по аннотации открывает личный чат узла.
+///
+/// MKMapView через NSViewRepresentable — НЕ декларативный SwiftUI Map:
+/// на macOS декларативный Map не реагирует на тапы по аннотациям и на
+/// жесты по карте (ручной тест 28.12: тап по кластеру не зумил, тап по
+/// ноде не открывал балун; .onTapGesture/DragGesture на.view Map не
+/// срабатывают — события поглощает MapKit). Надёжный путь MapKit:
+/// MKAnnotationView + delegate didSelect.
+///
+/// Отрисовка: маркеры нод/кластеров/точки геопозиции — image-based
+/// MKAnnotationView (клик гарантированно доходит до didSelect); балун —
+/// NSHostingView (его кнопки работают — нативное AppKit-представление).
+/// Кластеризация — MapClustering (паритет 1:1 с Android MapClusterer).
+/// Оверлеи (кнопки «В эфире»/«Показать все»/«Экспорт позиций», легенда,
+/// пустое состояние) — SwiftUI поверх карты (работают).
 struct MapView: View {
     @EnvironmentObject var session: MeshSession
-    @State private var cameraPosition: MapCameraPosition = .automatic
-    @State private var hasCentered = false
-    /// Нода, для которой показан балун с информацией (клик по точке).
-    /// Клик по точке больше не открывает чат напрямую — чат открывается
-    /// кнопкой в балуне (запрос пользователя)
+    /// Центрировано ли уже С ДАННЫМИ (нодами): до появления нод карта может
+    /// быть открыта (дамп рации ещё идёт) — центрирование откладывается до
+    /// первых нод (иначе «застревание» на мировом виде: centerOnAll с пустым
+    /// списком → фолбэк-регион, а повторного центрирования не было —
+    /// ручной тест 28.12, новый экземпляр сразу после рестарта).
+    @State private var centeredWithData = false
+    /// Нода, для которой показан балун с информацией (тап по маркеру).
+    /// Чат открывается кнопкой в балуне (запрос пользователя)
     @State private var balloonNodeNum: UInt32?
     /// Режим «В эфире»: показывать только ноды, слышанные за последний час
     /// (тот же критерий, что у фильтра «Слышимые» в списке нод)
     @State private var heardOnly = false
-    /// Размер карты в пунктах — для расчёта span региона под zoom 17
-    /// (при простом открытии; захватывается GeometryReader из background)
-    @State private var mapViewSize: CGSize = .zero
     /// Размер ячейки кластеризации (градусы долготы; cellLon = видимый
     /// span / MapClustering.cellsAcross). nil — камера ещё не «осела»
     /// (кластеризация не применена): одиночные маркеры (старое поведение).
@@ -29,10 +42,12 @@ struct MapView: View {
     @State private var cameraDebouncer = CameraDebouncer()
     /// Ошибка экспорта позиций (alert; порт Toast Android MapScreen)
     @State private var exportError: String?
+    /// Ссылка на экземпляр MKMapView (ставится в makeNSView) — управление
+    /// камерой из SwiftUI («Показать все», центрирование при открытии/фокусе)
+    @State private var mapViewRef: MKMapView?
 
-    private struct PositionedNode: Identifiable {
+    fileprivate struct PositionedNode: Identifiable {
         /// id включает координаты — аннотация пересоздаётся при смене позиции
-        /// (иначе SwiftUI Map может показать устаревшее положение)
         let id: String
         let nodeNum: UInt32
         let name: String
@@ -79,8 +94,8 @@ struct MapView: View {
         }
     }
 
-    /// positionedNodes по номеру ноды — резолв одиночных элементов
-    /// кластеризации (свежие координаты/бейджи для аннотации).
+    /// positionedNodes по номеру ноды — резолв аннотаций (свежие данные
+    /// для отрисовки маркера и балуна).
     private var positionedByNum: [UInt32: PositionedNode] {
         Dictionary(uniqueKeysWithValues: positionedNodes.map { ($0.nodeNum, $0) })
     }
@@ -124,7 +139,7 @@ struct MapView: View {
     }
 
     /// Зелёные трассы «своя нода → слышимые ноды» (режим «В эфире»): от
-    /// позиции своей ноды к каждой слышимой ноде с позицией (своя нода
+    /// позиции своей ноды к каждой переданной ноде с позицией (своя нода
     /// не подключается к себе). Пусто — режим выключен или нет позиции
     /// своей ноды (линии рисовать не от чего).
     private var heardTraces: [(nodeNum: UInt32, from: CLLocationCoordinate2D, to: CLLocationCoordinate2D)] {
@@ -192,114 +207,61 @@ struct MapView: View {
         ]
     }
 
-    // MARK: - Содержимое карты
-    //
-    // Тело Map разбито на @MapContentBuilder-свойства: большой monolithic
-    // body тайм-чекер не переваривал (error: unable to type-check this
-    // expression in reasonable time) — кластеризация (ROADMAP 1.0.0 п.7)
-    // добавила в него ForEach со switch-контентом.
-
-    /// Маршрут трассировки фокусной ноды: полилайн по hop-нодам с позициями
-    /// (hop-ы без позиции пропущены — TraceRoutePath). Фиолетовый пунктир —
-    /// отличается от прежней прямой «своя—целевая» (оранжевый); паритет с
-    /// Android COLOR_TRACE_ROUTE.
-    @MapContentBuilder
-    private var routeLines: some MapContent {
-        if let path = traceRoute {
-            MapPolyline(coordinates: path.points.map {
-                CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
-            })
-                .stroke(.purple, style: StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
-        } else if let route = routeLineCoordinates {
-            // Трасса между своей нодой и выбранной (фокусной) — паритет
-            // с Polyline на Android
-            MapPolyline(coordinates: route)
-                .stroke(.orange, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-        }
-    }
-
-    /// Режим «В эфире»: зелёные трассы от своей ноды к каждой слышимой
-    /// ноде с позицией.
-    @MapContentBuilder
-    private var heardTracesContent: some MapContent {
-        ForEach(heardTraces, id: \.nodeNum) { trace in
-            MapPolyline(coordinates: [trace.from, trace.to])
-                .stroke(.green, style: StrokeStyle(lineWidth: 1.8, dash: [4, 3]))
-        }
-    }
-
-    /// Одиночные ноды + кластеры (ROADMAP 1.0.0 п.7: читаемость при
-    /// 145–250+ нодах).
-    @MapContentBuilder
-    private var clusterContent: some MapContent {
-        // id элемента — MapClustering.Item.id (одиночный включает
-        // квантованные координаты — пересоздание аннотации при смене
-        // позиции ноды; кластер — ключ корзины)
-        ForEach(clusterItems) { item in
-            clusterItemView(item)
-        }
-    }
-
-    /// Точка геопозиции (тап по пузырю сообщения POSITION_APP в чате):
-    /// красный маркер-пин + подпись; камера центрируется на ней
-    /// (centerOnFocus — приоритет над фокусом-нодой).
-    @MapContentBuilder
-    private var focusPointContent: some MapContent {
-        if let pt = session.mapFocusPoint {
-            Annotation("Геопозиция",
-                       coordinate: CLLocationCoordinate2D(latitude: pt.latitude,
-                                                          longitude: pt.longitude)) {
-                VStack(spacing: 2) {
-                    Image(systemName: "mappin.circle.fill")
-                        .font(.system(size: 20))
-                        .foregroundStyle(.red)
-                        .shadow(radius: 1)
-                    Text("Геопозиция")
-                        .font(.caption2.weight(.medium))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Capsule().fill(.thinMaterial))
-                }
-            }
-        }
-    }
-
     var body: some View {
-        Map(position: $cameraPosition) {
-            routeLines
-            heardTracesContent
-            clusterContent
-            focusPointContent
-        }
-        .mapStyle(.standard(elevation: .flat))
-        // Кластеризация (ROADMAP 1.0.0 п.7): размер ячейки из видимого
-        // span долготы; debounce 350 мс после оседания камеры (поток
-        // непрерывных событий не вызывает пересчёт; пан span не меняет →
-        // без пересчёта). Паритет с Android MapScreen (опрос
-        // projection.getVisibleCoords + деджунц 300 мс).
-        .onMapCameraChange { context in
-            handleCameraSpan(context.region.span.longitudeDelta)
-        }
+        MeshMapView(
+            clusterItems: clusterItems,
+            clusterCellLon: clusterCellLon,
+            positionedByNum: positionedByNum,
+            heardTraces: heardTraces,
+            traceRoute: traceRoute,
+            routeLineCoordinates: routeLineCoordinates,
+            focusPoint: session.mapFocusPoint,
+            balloonNode: balloonNodeNum.flatMap { positionedByNum[$0] },
+            meshNodeFor: { session.nodes[$0] },
+            distanceTextFor: { session.distanceText(to: $0) },
+            onBalloonClose: { balloonNodeNum = nil },
+            onBalloonOpenChat: { num in
+                session.selection = .node(num)
+                balloonNodeNum = nil
+            },
+            onRegionSettled: { region in
+                // Кластеризация (ROADMAP 1.0.0 п.7): размер ячейки из
+                // видимого span долготы; debounce 350 мс после оседания
+                // камеры (пан span не меняет → без пересчёта). Паритет с
+                // Android MapScreen (опрос boundingBox + окно 300 мс).
+                handleCameraSpan(region.span.longitudeDelta)
+            },
+            onMapViewReady: { mapView in
+                mapViewRef = mapView
+                // Центрирование — на следующем runloop: makeNSView вызывается
+                // до вставки view в окно, setRegion до этого может быть
+                // проигнорирован; hasCentered защищает от двойного центрирования
+                DispatchQueue.main.async { ensureCentered() }
+            },
+            onNodeTapped: { pn in
+                // Тап по маркеру ноды (didSelect): фокус + балун
+                // (порт macOS MapView.annotationView: клик по точке
+                // переключает балун; чат — кнопка в балуне)
+                session.mapFocusPoint = nil
+                session.mapFocusNodeNum = pn.nodeNum
+                balloonNodeNum = (balloonNodeNum == pn.nodeNum) ? nil : pn.nodeNum
+            },
+            onClusterTapped: { group in
+                // Тап по кластеру (didSelect): зум на ограничивающий
+                // прямоугольник членов
+                zoomToCluster(group)
+            },
+        )
         .navigationTitle("Карта")
         .navigationSubtitle(heardOnly
                             ? "Нод в эфире (за час): \(positionedNodes.count)"
                             : (positionedNodes.isEmpty
                                ? "Нет узлов с позицией"
                                : "Узлов с позицией: \(positionedNodes.count)"))
-        .alert("Ошибка экспорта", isPresented: Binding(
-            get: { exportError != nil },
-            set: { if !$0 { exportError = nil } }
-        )) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(exportError ?? "")
-        }
         .overlay(alignment: .topTrailing) {
-            // Действия карты — ОВЕРЛЕЙ, не .toolbar: macOS не рендерит
-            // toolbar вложенного в HSplitView NavigationStack (кнопки
-            // «Показать все» / «Экспорт позиций» были невидимы — ручной
-            // тест 28.12). Оверлей виден всегда; кнопки В ОДИН РЯД
-            // (паритет с кнопками шапки Android MapScreen).
+            // Действия карты — ОВЕРЛЕЙ: кнопки работают (SwiftUI-слой
+            // поверх MKMapView; ограничением являлись только аннотации
+            // и жесты внутри Map). В один ряд (паритет с Android MapScreen).
             HStack(spacing: 8) {
                 // Режим «В эфире»: фильтр карты по слышимости за последний час
                 Toggle(isOn: $heardOnly) {
@@ -359,23 +321,21 @@ struct MapView: View {
                     .padding(12)
             }
         }
-        .background(GeometryReader { geo in
-            Color.clear
-                .onAppear { mapViewSize = geo.size }
-                .onChange(of: geo.size) { newValue in mapViewSize = newValue }
-        })
+        .alert("Ошибка экспорта", isPresented: Binding(
+            get: { exportError != nil },
+            set: { if !$0 { exportError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(exportError ?? "")
+        }
         .onAppear {
-            if !hasCentered {
-                hasCentered = true
-                // Простой переход на карту (без фокуса-ноды/точки) — дефолтный
-                // вид zoom 17 (уличный уровень) по своей ноде; при заданном
-                // фокусе — прежнее поведение centerOnFocus
-                if session.mapFocusPoint == nil, session.mapFocusNodeNum == nil {
-                    centerOnDefault()
-                } else {
-                    centerOnFocus()
-                }
-            }
+            ensureCentered()
+        }
+        // Поздний дамп нод: карта открыта до подключения/дампа — центрируем,
+        // как только данные появились (если ещё не центрировали с данными)
+        .onChange(of: positionedNodes.count) {
+            ensureCentered()
         }
         .onChange(of: session.mapFocusNodeNum) {
             centerOnFocus()
@@ -383,193 +343,6 @@ struct MapView: View {
         .onChange(of: session.mapFocusPoint) {
             centerOnFocus()
         }
-    }
-
-    // MARK: - Аннотации
-
-    /// View элемента кластеризации: одиночная аннотация (с балуном) или
-    /// кружок кластера (тап → зум на ограничивающий прямоугольник).
-    /// @MapContentBuilder (не @ViewBuilder): Annotation — MapContent, не View.
-    @MapContentBuilder
-    private func clusterItemView(_ item: MapClustering.Item) -> some MapContent {
-        switch item {
-        case .single(let meshNode):
-            if let node = positionedByNum[meshNode.num] {
-                Annotation(node.name, coordinate: node.coordinate) {
-                    annotationView(node)
-                }
-            }
-        case .cluster(let group):
-            Annotation("Кластер: \(group.members.count)",
-                       coordinate: CLLocationCoordinate2D(latitude: group.centroidLat,
-                                                          longitude: group.centroidLon)) {
-                clusterView(group)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func annotationView(_ node: PositionedNode) -> some View {
-        VStack(spacing: 2) {
-            // Балун с информацией о ноде — над точкой (клик по точке
-            // переключает балун вместо открытия чата)
-            if balloonNodeNum == node.nodeNum {
-                balloonCard(node)
-            }
-            // Button(.plain), не onTapGesture: на macOS MapKit тапы по
-            // содержимому аннотаций через систему жестов до карты доходят
-            // не всегда (ручной тест 28.12 — тот же фикс, что у кластера);
-            // Button обрабатывает клик нативно
-            Button {
-                // Фокус на ноде снимает фокус точки геопозиции;
-                // клик по точке переключает балун (чат — кнопка в балуне)
-                session.mapFocusPoint = nil
-                session.mapFocusNodeNum = node.nodeNum
-                balloonNodeNum = (balloonNodeNum == node.nodeNum) ? nil : node.nodeNum
-            } label: {
-                Circle()
-                    .fill(dotColor(node))
-                    .frame(width: node.isSelected ? 16 : 12,
-                           height: node.isSelected ? 16 : 12)
-                    .overlay(Circle().strokeBorder(Color.white, lineWidth: node.isSelected ? 2 : 1.5))
-                    .shadow(radius: 1)
-                    // Бейдж hop-а маршрута трассировки («1», «2», …) — маленький
-                    // номерной кружок сверху справа точки (фича 2.4; совмещён с
-                    // существующим маркером ноды, тап по точке не ломает)
-                    .overlay(alignment: .topTrailing) {
-                        if let badge = node.hopBadge {
-                            Text("\(badge)")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.white)
-                                .frame(width: 14, height: 14)
-                                .background(Circle().fill(.purple))
-                                .overlay(Circle().strokeBorder(Color.white, lineWidth: 1))
-                                .offset(x: 7, y: -5)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            Text(node.name)
-                .font(.caption2.weight(node.isSelected ? .bold : .medium))
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(Capsule().fill(.thinMaterial))
-        }
-    }
-
-    /// Балун с информацией о ноде (клик по точке на карте): имя, ID,
-    /// расстояние/пеленг, хопы, позиция + кнопка «Открыть чат» и закрытие.
-    @ViewBuilder
-    private func balloonCard(_ node: PositionedNode) -> some View {
-        let meshNode = session.nodes[node.nodeNum]
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
-                Text(node.name)
-                    .font(.callout.weight(.semibold))
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                Button {
-                    balloonNodeNum = nil
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("Закрыть")
-            }
-            if let meshNode {
-                Text(meshNode.nodeIDString)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                if let dist = session.distanceText(to: node.nodeNum) {
-                    Label(dist, systemImage: "ruler")
-                        .font(.caption)
-                }
-                // Хопы до ноды (NodeInfo.hops_away; 0 — слышим напрямую).
-                // Текст и иконка — как у хопов в пузырях сообщений
-                // (ChatView) и в списке нод (ContentView)
-                if let hops = meshNode.hopsAway {
-                    Label("\(hops) хоп.",
-                          systemImage: "point.3.connected.trianglepath.dotted")
-                        .font(.caption)
-                }
-                if meshNode.hasValidPosition, let lat = meshNode.latitude,
-                   let lon = meshNode.longitude {
-                    Text(String(format: "%.5f, %.5f", lat, lon))
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Button {
-                session.selection = .node(node.nodeNum)
-                balloonNodeNum = nil
-            } label: {
-                Label("Открыть чат", systemImage: "bubble.left")
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-        }
-        .padding(10)
-        .frame(maxWidth: 230, alignment: .leading)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .shadow(radius: 4)
-    }
-
-    /// Выбранная нода — красная (отличается от соседних), своя — зелёная
-    private func dotColor(_ node: PositionedNode) -> Color {
-        if node.isSelected { return .red }
-        if node.isMine { return .green }
-        return .accentColor
-    }
-
-    /// Кружок кластера (ROADMAP 1.0.0 п.7; паритет с Android makeClusterIcon):
-    /// диаметр по тиру числа членов + белая обводка + число. Тап → зум на
-    /// ограничивающий прямоугольник членов.
-    @ViewBuilder
-    private func clusterView(_ group: MapClustering.Group) -> some View {
-        let count = group.members.count
-        let size = MapClustering.clusterSize(count: count)
-        // Button(.plain), не onTapGesture: на macOS MapKit тапы по
-        // содержимому аннотаций через систему жестов до карты доходят не
-        // всегда (тап по кластеру не зумил — ручной тест 28.12); Button
-        // обрабатывает клик нативно (паттерн кнопки «Открыть чат» в балуне)
-        Button {
-            zoomToCluster(group)
-        } label: {
-            ZStack {
-                Circle()
-                    .fill(Color.accentColor)
-                    .frame(width: size, height: size)
-                    .overlay(Circle().strokeBorder(Color.white, lineWidth: 2))
-                    .shadow(radius: 1)
-                Text("\(count)")
-                    .font(.system(size: size * 0.42, weight: .bold))
-                    .foregroundStyle(.white)
-            }
-            .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Кластер: \(count) нод")
-    }
-
-    /// Тап по кластеру: зум на ограничивающий прямоугольник членов с запасом 20%
-    /// (кластер умещается в одну ячейку — зум всегда осмысленный);
-    /// минимальный span ≈ уличный уровень (zoom 17). Паритет с Android
-    /// zoomToCluster.
-    private func zoomToCluster(_ group: MapClustering.Group) {
-        let lats = group.members.compactMap { $0.latitude }
-        let lons = group.members.compactMap { $0.longitude }
-        guard let minLat = lats.min(), let maxLat = lats.max(),
-              let minLon = lons.min(), let maxLon = lons.max() else { return }
-        let latSpan = max((maxLat - minLat) * 1.2, 0.004)
-        let lonSpan = max((maxLon - minLon) * 1.2, 0.004)
-        cameraPosition = .region(MKCoordinateRegion(
-            center: CLLocationCoordinate2D(
-                latitude: (minLat + maxLat) / 2,
-                longitude: (minLon + maxLon) / 2),
-            span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan)))
     }
 
     // MARK: - Камера
@@ -592,7 +365,24 @@ struct MapView: View {
         guard spanLon > 0 else { return }
         let cell = spanLon / MapClustering.cellsAcross
         cameraDebouncer.schedule(after: 0.35) {
+            Diagnostics.log(String(format: "map: clusterCellLon = %.6f (spanLon=%.4f)", cell, spanLon))
             clusterCellLon = cell
+        }
+    }
+
+    /// Центрирование при появлении нод: пока данных нет (дамп рации идёт) —
+    /// ждём (centeredWithData не ставится); как только ноды появились —
+    /// центрируем один раз (дефолтный вид zoom 17 по своей ноде или
+    /// centerOnFocus при заданном фокусе). onChange по числу нод
+    /// подхватывает поздний дамп (карта открыта до подключения).
+    private func ensureCentered() {
+        guard !centeredWithData, mapViewRef != nil else { return }
+        guard !positionedNodes.isEmpty else { return } // ждём данные
+        centeredWithData = true
+        if session.mapFocusPoint == nil, session.mapFocusNodeNum == nil {
+            centerOnDefault()
+        } else {
+            centerOnFocus()
         }
     }
 
@@ -600,6 +390,7 @@ struct MapView: View {
     /// центр — своя нода; если у своей нет позиции — первая нода с позицией.
     /// Нет ни одной ноды с позицией — прежний дефолт (centerOnAll).
     private func centerOnDefault() {
+        guard let mapView = mapViewRef else { return }
         let center: CLLocationCoordinate2D?
         if let own = session.nodes[session.myNodeNum], own.hasValidPosition {
             center = CLLocationCoordinate2D(latitude: own.latitude!, longitude: own.longitude!)
@@ -610,29 +401,34 @@ struct MapView: View {
             centerOnAll()
             return
         }
-        cameraPosition = .region(MKCoordinateRegion(center: c, span: zoom17Span(around: c)))
+        mapView.setRegion(MKCoordinateRegion(center: c, span: zoom17Span(around: c, mapView: mapView)),
+                          animated: true)
     }
 
     /// Span региона, соответствующий zoom 17 при текущем размере карты
     /// (Web Mercator: 1.40625° на пиксель на zoom 0; широта — с cos-поправкой).
     /// Размер ещё неизвестен — фолбэк-спаны ≈ zoom 17 для типичной панели.
-    private func zoom17Span(around center: CLLocationCoordinate2D) -> MKCoordinateSpan {
+    private func zoom17Span(around center: CLLocationCoordinate2D,
+                            mapView: MKMapView) -> MKCoordinateSpan {
         let degPerPx = 1.40625 / pow(2.0, 17)
-        guard mapViewSize.width > 1, mapViewSize.height > 1 else {
+        let size = mapView.bounds.size
+        guard size.width > 1, size.height > 1 else {
             return MKCoordinateSpan(latitudeDelta: 0.006, longitudeDelta: 0.006)
         }
-        let lonDelta = mapViewSize.width * degPerPx
-        let latDelta = mapViewSize.height * degPerPx * cos(center.latitude * .pi / 180)
+        let lonDelta = size.width * degPerPx
+        let latDelta = size.height * degPerPx * cos(center.latitude * .pi / 180)
         return MKCoordinateSpan(latitudeDelta: max(latDelta, 0.001),
                                 longitudeDelta: max(lonDelta, 0.001))
     }
 
     private func centerOnFocus() {
+        guard let mapView = mapViewRef else { return }
         // Точка геопозиции (из чата) имеет приоритет над фокусом-нодой
         if let pt = session.mapFocusPoint {
-            cameraPosition = .region(MKCoordinateRegion(
+            mapView.setRegion(MKCoordinateRegion(
                 center: CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude),
-                span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)))
+                span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)),
+                animated: true)
             return
         }
         guard let focus = session.mapFocusNodeNum,
@@ -641,21 +437,27 @@ struct MapView: View {
             centerOnAll()
             return
         }
-        cameraPosition = .region(MKCoordinateRegion(
+        mapView.setRegion(MKCoordinateRegion(
             center: CLLocationCoordinate2D(latitude: lat, longitude: lon),
-            span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)))
+            span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)),
+            animated: true)
     }
 
     private func centerOnAll() {
+        guard let mapView = mapViewRef else { return }
         let nodes = positionedNodes
         guard !nodes.isEmpty else {
-            cameraPosition = .automatic
+            mapView.setRegion(MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: 0, longitude: 0),
+                span: MKCoordinateSpan(latitudeDelta: 60, longitudeDelta: 60)),
+                animated: true)
             return
         }
         if nodes.count == 1 {
-            cameraPosition = .region(MKCoordinateRegion(
+            mapView.setRegion(MKCoordinateRegion(
                 center: nodes[0].coordinate,
-                span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)))
+                span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)),
+                animated: true)
             return
         }
         let lats = nodes.map { $0.coordinate.latitude }
@@ -670,6 +472,606 @@ struct MapView: View {
         let span = MKCoordinateSpan(
             latitudeDelta: max((maxLat - minLat) * 1.4, 0.02),
             longitudeDelta: max((maxLon - minLon) * 1.4, 0.02))
-        cameraPosition = .region(MKCoordinateRegion(center: center, span: span))
+        mapView.setRegion(MKCoordinateRegion(center: center, span: span), animated: true)
+    }
+
+    /// Тап по кластеру: зум на ограничивающий прямоугольник членов с запасом
+    /// 20% (кластер умещается в одну ячейку — зум всегда осмысленный);
+    /// минимальный span ≈ уличный уровень. Паритет с Android zoomToCluster.
+    private func zoomToCluster(_ group: MapClustering.Group) {
+        guard let mapView = mapViewRef, !group.members.isEmpty else { return }
+        let lats = group.members.compactMap { $0.latitude }
+        let lons = group.members.compactMap { $0.longitude }
+        guard let minLat = lats.min(), let maxLat = lats.max(),
+              let minLon = lons.min(), let maxLon = lons.max() else { return }
+        let latSpan = max((maxLat - minLat) * 1.2, 0.004)
+        let lonSpan = max((maxLon - minLon) * 1.2, 0.004)
+        let region = MKCoordinateRegion(
+            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2,
+                                           longitude: (minLon + maxLon) / 2),
+            span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan))
+        mapView.setRegion(region, animated: true)
+        Diagnostics.log(String(format: "map: cluster zoom (%d нод) → center=(%.4f,%.4f) span=(%.4f,%.4f)",
+                               group.members.count,
+                               region.center.latitude, region.center.longitude,
+                               latSpan, lonSpan))
+    }
+}
+
+// MARK: - MKMapView (NSViewRepresentable)
+
+/// Нативная карта: MKAnnotationView (image-based — клик доходит до
+/// didSelect) + делегаты. SwiftUI-слой (кнопки/легенда/балун-карточка)
+/// живёт в MapView поверх; сюда приходят снапшоты состояния + колбэки.
+private struct MeshMapView: NSViewRepresentable {
+    let clusterItems: [MapClustering.Item]
+    /// Текущий размер ячейки кластеризации (для диагностики sync-лога)
+    let clusterCellLon: Double?
+    let positionedByNum: [UInt32: MapView.PositionedNode]
+    let heardTraces: [(nodeNum: UInt32, from: CLLocationCoordinate2D, to: CLLocationCoordinate2D)]
+    let traceRoute: TraceRoutePath.Path?
+    let routeLineCoordinates: [CLLocationCoordinate2D]?
+    let focusPoint: MapPoint?
+    let balloonNode: MapView.PositionedNode?
+    let meshNodeFor: (UInt32) -> MeshNode?
+    let distanceTextFor: (UInt32) -> String?
+    let onBalloonClose: () -> Void
+    let onBalloonOpenChat: (UInt32) -> Void
+    let onRegionSettled: (MKCoordinateRegion) -> Void
+    let onMapViewReady: (MKMapView) -> Void
+    let onNodeTapped: (MapView.PositionedNode) -> Void
+    let onClusterTapped: (MapClustering.Group) -> Void
+
+    func makeNSView(context: Context) -> MKMapView {
+        let mapView = MKMapView()
+        mapView.mapType = .standard
+        mapView.showsZoomControls = true
+        mapView.delegate = context.coordinator
+        context.coordinator.mapView = mapView
+        onMapViewReady(mapView)
+        return mapView
+    }
+
+    func updateNSView(_ mapView: MKMapView, context: Context) {
+        // ВАЖНО: Coordinator создан один раз (makeCoordinator) и держит
+        // ПЕРВЫЙ экземпляр MeshMapView — устаревший (кластеры/cellLon из
+        // первого рендера). Обновляем parent на каждый update — иначе
+        // sync() всегда строит старый набор аннотаций (кластеры не
+        // появляются; ручной тест 28.12 — log «sync: кластеров: 0» при
+        // cellLon уже заданном)
+        context.coordinator.parent = self
+        context.coordinator.sync(mapView)
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    // MARK: Coordinator
+
+    final class Coordinator: NSObject, MKMapViewDelegate {
+        /// Текущий экземпляр MeshMapView — обновляется в updateNSView
+        /// (см. там; makeCoordinator даёт только первый — устаревший)
+        var parent: MeshMapView
+        weak var mapView: MKMapView?
+        /// Текущая аннотация балуна — НЕ пересоздавать на каждый поллинг
+        /// сессии (~4 с): NSHostingView с кнопками не должен пересоздаваться
+        /// (иначе кнопки «мигают»/сбрасываются при живом эфире).
+        private var balloonAnnotation: BalloonAnnotation?
+
+        init(_ parent: MeshMapView) {
+            self.parent = parent
+        }
+
+        /// Синхронизация аннотаций/оверлеев: ноды/кластеры/точка геопозиции
+        /// — полная замена (41 нода — дёшево, атомарная подмена); балун —
+        /// diff по номеру ноды (см. balloonAnnotation).
+        func sync(_ mapView: MKMapView) {
+            let replaceable = mapView.annotations.filter { !($0 is BalloonAnnotation) }
+            mapView.removeAnnotations(replaceable)
+            var newAnnotations: [MKAnnotation] = []
+            var clusterCount = 0
+            for item in parent.clusterItems {
+                switch item {
+                case .single(let meshNode):
+                    if let lat = meshNode.latitude, let lon = meshNode.longitude {
+                        newAnnotations.append(NodeAnnotation(
+                            nodeNum: meshNode.num,
+                            coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon)))
+                    }
+                case .cluster(let group):
+                    clusterCount += 1
+                    newAnnotations.append(ClusterAnnotation(group: group))
+                }
+            }
+            if let fp = parent.focusPoint {
+                newAnnotations.append(FocusPointAnnotation(
+                    coordinate: CLLocationCoordinate2D(latitude: fp.latitude,
+                                                       longitude: fp.longitude)))
+            }
+            // Диагностика пайплайна кластеризации (diagnostics.log):
+            // сколько аннотаций/кластеров создано на каждом sync
+            Diagnostics.log("map: sync — аннотаций: \(newAnnotations.count), кластеров: \(clusterCount), cellLon: \(parent.clusterCellLon.map { String(format: "%.6f", $0) } ?? "nil")")
+            mapView.addAnnotations(newAnnotations)
+            syncBalloon(mapView)
+            mapView.removeOverlays(mapView.overlays)
+            addPolylines(mapView)
+        }
+
+        private func syncBalloon(_ mapView: MKMapView) {
+            if let balloon = parent.balloonNode {
+                if let current = balloonAnnotation, current.nodeNum == balloon.nodeNum {
+                    return // балун тот же — не пересоздаём NSHostingView
+                }
+                if let current = balloonAnnotation {
+                    mapView.removeAnnotation(current)
+                }
+                let annotation = BalloonAnnotation(nodeNum: balloon.nodeNum,
+                                                   coordinate: balloon.coordinate)
+                balloonAnnotation = annotation
+                mapView.addAnnotation(annotation)
+            } else if let current = balloonAnnotation {
+                mapView.removeAnnotation(current)
+                balloonAnnotation = nil
+            }
+        }
+
+        /// Созданные полилинии — renderer определяется сравнением ссылок
+        /// (без подкласса MKPolyline: оптимизатор Swift 6.4.4 падает на его
+        /// init — CopyPropagation ICE, ручной тест 28.12).
+        private var traceLine: MKPolyline?
+        private var routeLine: MKPolyline?
+        private var heardLines: [MKPolyline] = []
+
+        private func addPolylines(_ mapView: MKMapView) {
+            var overlays: [MKOverlay] = []
+            traceLine = nil
+            routeLine = nil
+            heardLines = []
+            if let path = parent.traceRoute, path.points.count >= 2 {
+                let coords = path.points.map {
+                    CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
+                }
+                let line = MKPolyline(coordinates: coords, count: coords.count)
+                traceLine = line
+                overlays.append(line)
+            } else if let route = parent.routeLineCoordinates, route.count >= 2 {
+                let line = MKPolyline(coordinates: route, count: route.count)
+                routeLine = line
+                overlays.append(line)
+            }
+            for trace in parent.heardTraces {
+                let line = MKPolyline(coordinates: [trace.from, trace.to], count: 2)
+                heardLines.append(line)
+                overlays.append(line)
+            }
+            mapView.addOverlays(overlays)
+        }
+
+        // MARK: MKMapViewDelegate
+
+        func mapView(_ mapView: MKMapView,
+                     viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            if annotation is BalloonAnnotation {
+                return balloonView(mapView, annotation: annotation)
+            }
+            if let cluster = annotation as? ClusterAnnotation {
+                let id = "cluster"
+                let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id)
+                                as? ClusterMarkerView)
+                    ?? ClusterMarkerView(annotation: annotation, reuseIdentifier: id)
+                view.annotation = cluster
+                view.image = MapMarkerRenderer.clusterImage(count: cluster.group.members.count)
+                // Метка доступности (иначе аннотации — безымянные AXImage)
+                view.setAccessibilityLabel("Кластер: \(cluster.group.members.count) нод")
+                return view
+            }
+            if annotation is FocusPointAnnotation {
+                let id = "focus"
+                let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id)
+                                as? FocusMarkerView)
+                    ?? FocusMarkerView(annotation: annotation, reuseIdentifier: id)
+                view.annotation = annotation
+                view.image = MapMarkerRenderer.focusImage()
+                view.setAccessibilityLabel("Геопозиция")
+                return view
+            }
+            if let node = annotation as? NodeAnnotation {
+                let id = "node"
+                let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id)
+                                as? NodeMarkerView)
+                    ?? NodeMarkerView(annotation: annotation, reuseIdentifier: id)
+                view.annotation = node
+                if let pn = parent.positionedByNum[node.nodeNum] {
+                    view.image = MapMarkerRenderer.nodeImage(
+                        name: pn.name, isMine: pn.isMine, isSelected: pn.isSelected,
+                        hopBadge: pn.hopBadge)
+                    view.setAccessibilityLabel(pn.name)
+                }
+                return view
+            }
+            return nil
+        }
+
+        /// Балун — NSHostingView с карточкой (кнопки работают — нативное
+        /// AppKit-представление; в отличие от аннотаций SwiftUI Map).
+        private func balloonView(_ mapView: MKMapView,
+                                 annotation: MKAnnotation) -> MKAnnotationView {
+            let id = "balloon"
+            let view = (mapView.dequeueReusableAnnotationView(withIdentifier: id)
+                            as? BalloonMarkerView)
+                ?? BalloonMarkerView(annotation: annotation, reuseIdentifier: id)
+            view.annotation = annotation
+            view.subviews.forEach { $0.removeFromSuperview() }
+            guard let node = parent.balloonNode else { return view }
+            let card = NodeBalloonCard(
+                node: node,
+                meshNode: parent.meshNodeFor(node.nodeNum),
+                distanceText: parent.distanceTextFor(node.nodeNum),
+                onClose: parent.onBalloonClose,
+                onOpenChat: { self.parent.onBalloonOpenChat(node.nodeNum) })
+            let hosting = NSHostingView(rootView: card)
+            hosting.frame = NSRect(x: 0, y: 0, width: 250, height: 300)
+            view.addSubview(hosting)
+            return view
+        }
+
+        func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
+            // Диагностика пути клика (ручной тест через diagnostics.log):
+            // SwiftUI-аннотации на macOS не реагировали на тапы — этот
+            // нативный путь проверяется логом
+            if let cluster = view.annotation as? ClusterAnnotation {
+                Diagnostics.log("map: didSelect → кластер \(cluster.group.members.count) нод")
+                parent.onClusterTapped(cluster.group)
+            } else if let node = view.annotation as? NodeAnnotation {
+                Diagnostics.log("map: didSelect → нода \(node.nodeNum)")
+                if let pn = parent.positionedByNum[node.nodeNum] {
+                    parent.onNodeTapped(pn)
+                }
+            }
+            // Сбросить выделение (кастомные view — без кольца; состояние
+            // сбрасывается для повторных кликов)
+            mapView.deselectAnnotation(view.annotation, animated: false)
+        }
+
+        func mapView(_ mapView: MKMapView,
+                     regionDidChangeAnimated animated: Bool) {
+            parent.onRegionSettled(mapView.region)
+        }
+
+        func mapView(_ mapView: MKMapView,
+                     rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
+            guard let line = overlay as? MKPolyline else {
+                return MKOverlayRenderer(overlay: overlay)
+            }
+            let renderer = MKPolylineRenderer(polyline: line)
+            // Тип линии — сравнение ссылок с созданными полилиниями
+            // (см. addPolylines; без подкласса MKPolyline — ICE компилятора)
+            if overlay === traceLine {
+                renderer.strokeColor = .systemPurple
+                renderer.lineWidth = 2.5
+                renderer.lineDashPattern = [6, 4]
+            } else if overlay === routeLine {
+                renderer.strokeColor = .systemOrange
+                renderer.lineWidth = 2
+                renderer.lineDashPattern = [6, 4]
+            } else if heardLines.contains(where: { $0 === overlay }) {
+                renderer.strokeColor = .systemGreen
+                renderer.lineWidth = 1.8
+                renderer.lineDashPattern = [4, 3]
+            }
+            return renderer
+        }
+    }
+}
+
+// MARK: - Аннотации
+
+private final class NodeAnnotation: NSObject, MKAnnotation {
+    let nodeNum: UInt32
+    var coordinate: CLLocationCoordinate2D
+    init(nodeNum: UInt32, coordinate: CLLocationCoordinate2D) {
+        self.nodeNum = nodeNum
+        self.coordinate = coordinate
+    }
+}
+
+private final class ClusterAnnotation: NSObject, MKAnnotation {
+    let group: MapClustering.Group
+    var coordinate: CLLocationCoordinate2D {
+        CLLocationCoordinate2D(latitude: group.centroidLat, longitude: group.centroidLon)
+    }
+    var title: String? { "Кластер: \(group.members.count) нод" }
+    init(group: MapClustering.Group) {
+        self.group = group
+    }
+}
+
+private final class FocusPointAnnotation: NSObject, MKAnnotation {
+    var coordinate: CLLocationCoordinate2D
+    var title: String? { "Геопозиция" }
+    init(coordinate: CLLocationCoordinate2D) {
+        self.coordinate = coordinate
+    }
+}
+
+private final class BalloonAnnotation: NSObject, MKAnnotation {
+    let nodeNum: UInt32
+    var coordinate: CLLocationCoordinate2D
+    init(nodeNum: UInt32, coordinate: CLLocationCoordinate2D) {
+        self.nodeNum = nodeNum
+        self.coordinate = coordinate
+    }
+}
+
+// MARK: - Представления аннотаций
+
+/// Маркер ноды — image-based (клик гарантированно доходит до didSelect).
+private final class NodeMarkerView: MKAnnotationView {
+    override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+        super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+        canShowCallout = false
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        canShowCallout = false
+    }
+}
+
+/// Кружок кластера — image-based; тап → зум (didSelect).
+private final class ClusterMarkerView: MKAnnotationView {
+    override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+        super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+        canShowCallout = false
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        canShowCallout = false
+    }
+}
+
+/// Точка геопозиции — image-based.
+private final class FocusMarkerView: MKAnnotationView {
+    override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+        super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+        canShowCallout = false
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        canShowCallout = false
+    }
+}
+
+/// Балун — MKAnnotationView с NSHostingView (кнопки «Открыть чат»/«Закрыть»
+/// работают как нативные AppKit-контролы).
+private final class BalloonMarkerView: MKAnnotationView {
+    override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+        super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+        canShowCallout = false
+        frame = NSRect(x: 0, y: 0, width: 250, height: 300)
+        // Карточка над маркером нода (отрицательный offset — вверх)
+        centerOffset = CGPoint(x: 0, y: -170)
+    }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        canShowCallout = false
+        frame = NSRect(x: 0, y: 0, width: 250, height: 300)
+        centerOffset = CGPoint(x: 0, y: -170)
+    }
+}
+
+// MARK: - Отрисовка маркеров (AppKit; паритет с Android makeNodeIcon/
+// makeClusterIcon и SwiftUI-версиями macOS)
+
+private enum MapMarkerRenderer {
+    /// Маркер ноды: цветная точка с белой обводкой + имя в капсуле +
+    /// бейдж hop-а. Выбранная — красная и крупнее (16 против 12), своя —
+    /// зелёная, остальные — акцентный (паритет с dotColor macOS).
+    static func nodeImage(name: String, isMine: Bool, isSelected: Bool,
+                          hopBadge: Int?) -> NSImage {
+        let dotSize: CGFloat = isSelected ? 16 : 12
+        let strokeW: CGFloat = isSelected ? 2 : 1.5
+        let textSize: CGFloat = 11
+        let capPadH: CGFloat = 5
+        let capPadV: CGFloat = 2
+        let gap: CGFloat = 2
+        let shadowPad: CGFloat = 3
+        let badgeR: CGFloat = 7
+        let badgePad: CGFloat = hopBadge != nil ? badgeR + 1 : 0
+
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: textSize,
+                                     weight: isSelected ? .bold : .medium),
+            .foregroundColor: NSColor.white,
+        ]
+        let text = NSAttributedString(string: name, attributes: attrs)
+        let textSizeMeasured = text.size()
+        let capWidth = textSizeMeasured.width + capPadH * 2
+        let capHeight = textSizeMeasured.height + capPadV * 2
+        let width = max(dotSize, capWidth) + shadowPad * 2 + badgePad * 2
+        let height = dotSize + gap + capHeight + shadowPad * 2 + badgePad
+        // flipped: true — координаты сверху-влево (как Canvas Android)
+        return NSImage(size: NSSize(width: width, height: height), flipped: true) { _ in
+            let cx = width / 2
+            let dotTop = shadowPad + badgePad
+            let r = dotSize / 2
+            let color: NSColor = isSelected ? .systemRed
+                : (isMine ? .systemGreen : .controlAccentColor)
+            // Точка: тень + закрашенный круг + белая обводка
+            NSGraphicsContext.current?.saveGraphicsState()
+            let shadow = NSShadow()
+            shadow.shadowBlurRadius = 2
+            shadow.shadowOffset = NSSize(width: 0, height: -1)
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.33)
+            shadow.set()
+            color.setFill()
+            NSBezierPath(ovalIn: NSRect(x: cx - r + strokeW / 2,
+                                        y: dotTop + strokeW / 2,
+                                        width: dotSize - strokeW,
+                                        height: dotSize - strokeW)).fill()
+            NSGraphicsContext.current?.restoreGraphicsState()
+            color.setStroke()
+            NSBezierPath(ovalIn: NSRect(x: cx - r + strokeW / 2,
+                                        y: dotTop + strokeW / 2,
+                                        width: dotSize - strokeW,
+                                        height: dotSize - strokeW)).stroke()
+            // Капсула с именем
+            let capLeft = cx - capWidth / 2
+            let capTop = dotTop + dotSize + gap
+            let capRect = NSRect(x: capLeft, y: capTop, width: capWidth, height: capHeight)
+            NSColor(calibratedWhite: 0.16, alpha: 0.82).setFill()
+            NSBezierPath(roundedRect: capRect, xRadius: capHeight / 2,
+                         yRadius: capHeight / 2).fill()
+            text.draw(at: NSPoint(x: cx - textSizeMeasured.width / 2,
+                                  y: capTop + (capHeight - textSizeMeasured.height) / 2))
+            // Бейдж hop-а (сверху справа точки)
+            if let badge = hopBadge {
+                let bcx = cx + r * 0.75
+                let bcy = dotTop + r * 0.35
+                let badgeRect = NSRect(x: bcx - badgeR, y: bcy - badgeR,
+                                       width: badgeR * 2, height: badgeR * 2)
+                NSColor.systemPurple.setFill()
+                NSBezierPath(ovalIn: badgeRect).fill()
+                NSColor.white.setStroke()
+                let ring = NSBezierPath(ovalIn: badgeRect.insetBy(dx: 0.5, dy: 0.5))
+                ring.lineWidth = 1
+                ring.stroke()
+                let badgeAttrs: [NSAttributedString.Key: Any] = [
+                    .font: NSFont.systemFont(ofSize: 10, weight: .bold),
+                    .foregroundColor: NSColor.white,
+                ]
+                let badgeText = NSAttributedString(string: "\(badge)",
+                                                  attributes: badgeAttrs)
+                let bs = badgeText.size()
+                badgeText.draw(at: NSPoint(x: bcx - bs.width / 2, y: bcy - bs.height / 2))
+            }
+            return true
+        }
+    }
+
+    /// Кружок кластера: диаметр по тиру числа членов (MapClustering.
+    /// clusterSize) + белая обводка + число (паритет с Android
+    /// makeClusterIcon / macOS clusterView).
+    static func clusterImage(count: Int) -> NSImage {
+        let size = CGFloat(MapClustering.clusterSize(count: count))
+        let ring: CGFloat = 2
+        return NSImage(size: NSSize(width: size, height: size), flipped: true) { _ in
+            let c = NSPoint(x: size / 2, y: size / 2)
+            let r = size / 2 - ring / 2
+            let circle = NSBezierPath(ovalIn: NSRect(x: c.x - r, y: c.y - r,
+                                                     width: r * 2, height: r * 2))
+            NSColor.controlAccentColor.setFill()
+            circle.fill()
+            NSColor.white.setStroke()
+            circle.lineWidth = ring
+            circle.stroke()
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: size * 0.42, weight: .bold),
+                .foregroundColor: NSColor.white,
+            ]
+            let text = NSAttributedString(string: "\(count)", attributes: attrs)
+            let ts = text.size()
+            text.draw(at: NSPoint(x: c.x - ts.width / 2, y: c.y - ts.height / 2))
+            return true
+        }
+    }
+
+    /// Точка геопозиции: красный пин (SF Symbol) + подпись «Геопозиция»
+    /// в капсуле (паритет с SwiftUI-версией: mappin.circle.fill + Capsule).
+    static func focusImage() -> NSImage {
+        let label = "Геопозиция"
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11, weight: .medium),
+            .foregroundColor: NSColor.white,
+        ]
+        let text = NSAttributedString(string: label, attributes: attrs)
+        let ts = text.size()
+        let capWidth = ts.width + 10
+        let capHeight = ts.height + 4
+        let pinSize: CGFloat = 20
+        let width = max(pinSize, capWidth) + 6
+        let height = pinSize + 2 + capHeight + 6
+        return NSImage(size: NSSize(width: width, height: height), flipped: true) { _ in
+            let cx = width / 2
+            if let symbol = NSImage(systemSymbolName: "mappin.circle.fill",
+                                    accessibilityDescription: "Геопозиция")?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: pinSize,
+                                                                      weight: .regular)),
+               symbol.isTemplate {
+                NSColor.systemRed.set()
+                let rect = NSRect(x: cx - pinSize / 2, y: 3, width: pinSize, height: pinSize)
+                symbol.draw(in: rect)
+            }
+            let capTop = pinSize + 2 + 3
+            let capRect = NSRect(x: cx - capWidth / 2, y: capTop,
+                                 width: capWidth, height: capHeight)
+            NSColor(calibratedWhite: 0.16, alpha: 0.82).setFill()
+            NSBezierPath(roundedRect: capRect, xRadius: capHeight / 2,
+                         yRadius: capHeight / 2).fill()
+            text.draw(at: NSPoint(x: cx - ts.width / 2,
+                                  y: capTop + (capHeight - ts.height) / 2))
+            return true
+        }
+    }
+}
+
+// MARK: - Балун (порт balloonCard macOS / NodeBalloonInfoWindow Android)
+
+/// Балун с информацией о ноде (тап по маркеру на карте): имя, ID,
+/// расстояние/пеленг, хопы, позиция + кнопка «Открыть чат» и закрытие.
+/// Используется внутри NSHostingView в BalloonMarkerView — его кнопки
+/// работают (нативное AppKit-представление).
+fileprivate struct NodeBalloonCard: View {
+    let node: MapView.PositionedNode
+    let meshNode: MeshNode?
+    let distanceText: String?
+    let onClose: () -> Void
+    let onOpenChat: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                Text(node.name)
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button(action: onClose) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Закрыть")
+            }
+            if let meshNode {
+                Text(meshNode.nodeIDString)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                if let distanceText {
+                    Label(distanceText, systemImage: "ruler")
+                        .font(.caption)
+                }
+                // Хопы до ноды (NodeInfo.hops_away; 0 — слышим напрямую)
+                if let hops = meshNode.hopsAway {
+                    Label("\(hops) хоп.",
+                          systemImage: "point.3.connected.trianglepath.dotted")
+                        .font(.caption)
+                }
+                if meshNode.hasValidPosition, let lat = meshNode.latitude,
+                   let lon = meshNode.longitude {
+                    Text(String(format: "%.5f, %.5f", lat, lon))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Button(action: onOpenChat) {
+                Label("Открыть чат", systemImage: "bubble.left")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(10)
+        .frame(maxWidth: 230, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .shadow(radius: 4)
     }
 }
