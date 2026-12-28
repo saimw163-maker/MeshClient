@@ -1038,8 +1038,9 @@ class MeshSession(
         // позицию: нет GPS-источника и/или выключен fixed_position)
         Diagnostics.log("MeshSession: config position, fixed=${config.positionFixed?.toString() ?: "нет поля"} [MeshC]")
         // PositionConfig из дампа — кэш позиционных настроек (та же секция,
-        // что в ответе get_config{position})
-        config.positionConfig?.let { applyPositionConfigResponse(it) }
+        // что в ответе get_config{position}); fromDump — дамп не снимает
+        // pending get (P3-хвост ревью 06)
+        config.positionConfig?.let { applyPositionConfigResponse(it, fromDump = true) }
     }
 
     /** Кэш даунсемплинга heard-events: нода → ts последнего записанного
@@ -2732,6 +2733,15 @@ class MeshSession(
         get-запроса — список всё равно обновляем (данные валидны).
         Порт applyCannedMessagesResponse Swift. */
     private fun applyCannedMessagesResponse(raw: String) {
+        if (pendingCannedGet == null) {
+            // Запоздалый/незапрошенный ответ (pending get нет): кэш
+            // обновляется — данные валидны. Корреляция payload-ответов по
+            // packet_id невозможна (AdminMessage{11} не несёт request_id):
+            // запоздалый ответ может «украсть» pending нового get
+            // (A-during-B — дизайн-трейдoff, ревью 06 P3; impact ограничен:
+            // данные кэша валидны, busy снимается раньше таймаута).
+            Diagnostics.log("MeshSession: canned-ответ без pending get — кэш обновлён (запоздалый) [MeshC]")
+        }
         cannedGetTimeout?.invoke()
         cannedGetTimeout = null
         pendingCannedGet = null
@@ -3040,10 +3050,12 @@ class MeshSession(
 
     /** Ответ/дамп с PositionConfig (AdminMessage{6: Config{position}} или
         FromRadio.config): кэш обновляется всегда; pending get-запроса
-        снимается, если это был именно он. Вызывается и из config-дампа
-        (applyConfig) — при подключении секция приходит без запроса.
+        снимается, если это был именно он. fromDump=true — вызов из config-
+        дампа (секция приходит без запроса): pending НЕ снимается (P3-хвост
+        ревью 06 — дамп «крадёт» pending position-get; корреляция payload-
+        ответов по packet_id невозможна: AdminMessage{6} не несёт request_id).
         Порт applyPositionConfigResponse Swift. */
-    private fun applyPositionConfigResponse(pc: PositionConfigData) {
+    private fun applyPositionConfigResponse(pc: PositionConfigData, fromDump: Boolean = false) {
         positionConfig = RadioPositionConfig(
             positionBroadcastSecs = pc.positionBroadcastSecs,
             positionBroadcastSmartEnabled = pc.smartEnabled,
@@ -3060,6 +3072,12 @@ class MeshSession(
             gpsMode = pc.gpsMode,
         )
         Diagnostics.log("admin: позиционные настройки загружены (broadcast=${pc.positionBroadcastSecs} c) [MeshC]")
+        if (fromDump) {
+            if (pendingModuleGet?.second == ModuleConfigKind.POSITION) {
+                Diagnostics.log("MeshSession: config-дамп — pending position get не снят (дамп не ответ на get) [MeshC]")
+            }
+            return
+        }
         if (pendingModuleGet?.second == ModuleConfigKind.POSITION) {
             moduleGetTimeout?.invoke()
             moduleGetTimeout = null

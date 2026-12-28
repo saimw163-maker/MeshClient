@@ -1402,6 +1402,15 @@ public final class MeshSession: ObservableObject {
     /// таймаута get-запроса — список всё равно обновляем (данные валидны).
     private func applyCannedMessagesResponse(_ evt: MeshcFromRadioEvent) {
         var e = evt // изменяемая копия для C-аксессора
+        if pendingCannedGet == nil {
+            // Запоздалый/незапрошенный ответ (pending get нет): кэш
+            // обновляется — данные валидны. Корреляция payload-ответов по
+            // packet_id невозможна (AdminMessage{11} не несёт request_id):
+            // запоздалый ответ может «украсть» pending нового get
+            // (A-during-B — дизайн-трейдoff, ревью 06 P3; impact ограничен:
+            // данные кэша валидны, busy снимается раньше таймаута).
+            Diagnostics.log("MeshSession: canned-ответ без pending get — кэш обновлён (запоздалый) [MeshC]")
+        }
         cannedGetTimeoutCancel?()
         cannedGetTimeoutCancel = nil
         pendingCannedGet = nil
@@ -1763,9 +1772,11 @@ public final class MeshSession: ObservableObject {
 
     /// Ответ/дамп с PositionConfig (AdminMessage{6: Config{position}} или
     /// FromRadio.config): кэш обновляется всегда; pending get-запроса
-    /// снимается, если это был именно он. Вызывается и из config-дампа
-    /// (MESHC_EVT_CONFIG) — при подключении секция приходит без запроса.
-    private func applyPositionConfigResponse(_ evt: MeshcFromRadioEvent) {
+    /// снимается, если это был именно он. fromDump=true — вызов из config-
+    /// дампа (секция приходит без запроса): pending НЕ снимается (P3-хвост
+    /// ревью 06 — дамп «крадёт» pending position-get; корреляция payload-
+    /// ответов по packet_id невозможна: AdminMessage{6} не несёт request_id).
+    private func applyPositionConfigResponse(_ evt: MeshcFromRadioEvent, fromDump: Bool = false) {
         positionConfig = RadioPositionConfig(
             positionBroadcastSecs: evt.pos_cfg_broadcast_secs == UInt32.max ? 0 : evt.pos_cfg_broadcast_secs,
             positionBroadcastSmartEnabled: evt.pos_cfg_smart_enabled,
@@ -1781,6 +1792,12 @@ public final class MeshSession: ObservableObject {
             gpsEnGpio: evt.pos_cfg_gps_en_gpio == UInt32.max ? 0 : evt.pos_cfg_gps_en_gpio,
             gpsMode: evt.pos_cfg_gps_mode == UInt32.max ? 0 : evt.pos_cfg_gps_mode)
         Diagnostics.log("admin: позиционные настройки загружены (broadcast=\(positionConfig?.positionBroadcastSecs ?? 0) c) [MeshC]")
+        if fromDump {
+            if pendingModuleGet?.kind == .position {
+                Diagnostics.log("MeshSession: config-дамп — pending position get не снят (дамп не ответ на get) [MeshC]")
+            }
+            return
+        }
         if pendingModuleGet?.kind == .position {
             moduleGetTimeoutCancel?()
             moduleGetTimeoutCancel = nil
@@ -2529,9 +2546,10 @@ public final class MeshSession: ObservableObject {
                 Diagnostics.log("MeshSession: config position, fixed=\(evt.position_fixed != 0) [MeshC]")
             }
             // PositionConfig из дампа — кэш позиционных настроек
-            // (та же секция, что в ответе get_config{position})
+            // (та же секция, что в ответе get_config{position}); fromDump —
+            // дамп не снимает pending get (P3-хвост ревью 06)
             if evt.has_pos_config {
-                applyPositionConfigResponse(evt)
+                applyPositionConfigResponse(evt, fromDump: true)
             }
 
         case MESHC_EVT_METADATA:
