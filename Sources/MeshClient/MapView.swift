@@ -19,12 +19,15 @@ import MeshClientCore
 /// пустое состояние) — SwiftUI поверх карты (работают).
 struct MapView: View {
     @EnvironmentObject var session: MeshSession
-    /// Центрировано ли уже С ДАННЫМИ (нодами): до появления нод карта может
-    /// быть открыта (дамп рации ещё идёт) — центрирование откладывается до
-    /// первых нод (иначе «застревание» на мировом виде: centerOnAll с пустым
-    /// списком → фолбэк-регион, а повторного центрирования не было —
-    /// ручной тест 28.12, новый экземпляр сразу после рестарта).
-    @State private var centeredWithData = false
+    /// Ошибка экспорта позиций (alert; порт Toast Android MapScreen)
+    @State private var exportError: String?
+    /// Запрос «Показать все» (счётчик): координатор применяет fit-all при
+    /// изменении. ВЛАДЕЛЕЦ КАМЕРЫ — координатор (класс, живёт всё время
+    /// жизни NSView): @State-ссылка на MKMapView, записанная из замыкания,
+    /// захваченного до установки view в иерархию (makeNSView), НЕ
+    /// приживается — ручной тест 28.12: mapViewRef оставался nil →
+    /// зум по кластеру и центрирование не срабатывали.
+    @State private var centerRequest = 0
     /// Нода, для которой показан балун с информацией (тап по маркеру).
     /// Чат открывается кнопкой в балуне (запрос пользователя)
     @State private var balloonNodeNum: UInt32?
@@ -40,11 +43,6 @@ struct MapView: View {
     /// захваченную var из escape-замыкания — ссылка на класс через @State
     /// (экземпляр переживает переинициализации View).
     @State private var cameraDebouncer = CameraDebouncer()
-    /// Ошибка экспорта позиций (alert; порт Toast Android MapScreen)
-    @State private var exportError: String?
-    /// Ссылка на экземпляр MKMapView (ставится в makeNSView) — управление
-    /// камерой из SwiftUI («Показать все», центрирование при открытии/фокусе)
-    @State private var mapViewRef: MKMapView?
 
     fileprivate struct PositionedNode: Identifiable {
         /// id включает координаты — аннотация пересоздаётся при смене позиции
@@ -207,6 +205,42 @@ struct MapView: View {
         ]
     }
 
+    // MARK: - Данные камеры для координатора
+    //
+    // Центрирование/зум выполняет координатор (владелец MKMapView —
+    // см. centerRequest); сюда приходят снимки координат из сессии.
+
+    /// Координата своей ноды (дефолтное центрирование zoom 17).
+    private var ownNodeCoord: CLLocationCoordinate2D? {
+        guard let own = session.nodes[session.myNodeNum], own.hasValidPosition else { return nil }
+        return CLLocationCoordinate2D(latitude: own.latitude!, longitude: own.longitude!)
+    }
+
+    /// Первая нода с позицией (фолбэк центрирования, если своей нет).
+    private var firstNodeCoord: CLLocationCoordinate2D? {
+        positionedNodes.first?.coordinate
+    }
+
+    /// Координата точки геопозиции (приоритет центрирования).
+    private var focusPointCoord: CLLocationCoordinate2D? {
+        session.mapFocusPoint.map {
+            CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
+        }
+    }
+
+    /// Координата фокусной ноды.
+    private var focusNodeCoord: CLLocationCoordinate2D? {
+        guard let focus = session.mapFocusNodeNum,
+              let node = session.nodes[focus],
+              let lat = node.latitude, let lon = node.longitude else { return nil }
+        return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+    }
+
+    /// Координаты всех нод с позицией (fit-all «Показать все»).
+    private var allNodeCoords: [CLLocationCoordinate2D] {
+        positionedNodes.map { $0.coordinate }
+    }
+
     var body: some View {
         MeshMapView(
             clusterItems: clusterItems,
@@ -231,13 +265,6 @@ struct MapView: View {
                 // Android MapScreen (опрос boundingBox + окно 300 мс).
                 handleCameraSpan(region.span.longitudeDelta)
             },
-            onMapViewReady: { mapView in
-                mapViewRef = mapView
-                // Центрирование — на следующем runloop: makeNSView вызывается
-                // до вставки view в окно, setRegion до этого может быть
-                // проигнорирован; hasCentered защищает от двойного центрирования
-                DispatchQueue.main.async { ensureCentered() }
-            },
             onNodeTapped: { pn in
                 // Тап по маркеру ноды (didSelect): фокус + балун
                 // (порт macOS MapView.annotationView: клик по точке
@@ -246,11 +273,16 @@ struct MapView: View {
                 session.mapFocusNodeNum = pn.nodeNum
                 balloonNodeNum = (balloonNodeNum == pn.nodeNum) ? nil : pn.nodeNum
             },
-            onClusterTapped: { group in
-                // Тап по кластеру (didSelect): зум на ограничивающий
-                // прямоугольник членов
-                zoomToCluster(group)
-            },
+            // Данные камеры — координатор центрирует/зумит сам (он владелец
+            // MKMapView; @State-ссылка из SwiftUI-замыкания не приживается —
+            // см. centerRequest). Тап по кластеру обрабатывает координатор
+            // напрямую (didSelect → zoomToCluster).
+            ownNodeCoord: ownNodeCoord,
+            firstNodeCoord: firstNodeCoord,
+            focusPointCoord: focusPointCoord,
+            focusNodeCoord: focusNodeCoord,
+            allNodeCoords: allNodeCoords,
+            centerRequest: centerRequest,
         )
         .navigationTitle("Карта")
         .navigationSubtitle(heardOnly
@@ -271,8 +303,9 @@ struct MapView: View {
                 .toggleStyle(.button)
                 .help("Показывать на карте только ноды, слышанные за последний час; зелёные трассы — от своей ноды к каждой слышимой")
                 // «Показать все» — вписать все ноды с позициями в вид
+                // (координатор применяет fit-all по изменению счётчика)
                 Button {
-                    centerOnAll()
+                    centerRequest += 1
                 } label: {
                     Label("Показать все", systemImage: "scope")
                         .font(.caption.weight(.medium))
@@ -329,20 +362,8 @@ struct MapView: View {
         } message: {
             Text(exportError ?? "")
         }
-        .onAppear {
-            ensureCentered()
-        }
-        // Поздний дамп нод: карта открыта до подключения/дампа — центрируем,
-        // как только данные появились (если ещё не центрировали с данными)
-        .onChange(of: positionedNodes.count) {
-            ensureCentered()
-        }
-        .onChange(of: session.mapFocusNodeNum) {
-            centerOnFocus()
-        }
-        .onChange(of: session.mapFocusPoint) {
-            centerOnFocus()
-        }
+        // Центрирование/зум («Показать все», фокус, тап по кластеру) — в
+        // координаторе (applyCamera в sync): он владелец MKMapView.
     }
 
     // MARK: - Камера
@@ -370,132 +391,6 @@ struct MapView: View {
         }
     }
 
-    /// Центрирование при появлении нод: пока данных нет (дамп рации идёт) —
-    /// ждём (centeredWithData не ставится); как только ноды появились —
-    /// центрируем один раз (дефолтный вид zoom 17 по своей ноде или
-    /// centerOnFocus при заданном фокусе). onChange по числу нод
-    /// подхватывает поздний дамп (карта открыта до подключения).
-    private func ensureCentered() {
-        guard !centeredWithData, mapViewRef != nil else { return }
-        guard !positionedNodes.isEmpty else { return } // ждём данные
-        centeredWithData = true
-        if session.mapFocusPoint == nil, session.mapFocusNodeNum == nil {
-            centerOnDefault()
-        } else {
-            centerOnFocus()
-        }
-    }
-
-    /// Дефолтный вид при простом открытии карты: zoom 17 (уличный уровень),
-    /// центр — своя нода; если у своей нет позиции — первая нода с позицией.
-    /// Нет ни одной ноды с позицией — прежний дефолт (centerOnAll).
-    private func centerOnDefault() {
-        guard let mapView = mapViewRef else { return }
-        let center: CLLocationCoordinate2D?
-        if let own = session.nodes[session.myNodeNum], own.hasValidPosition {
-            center = CLLocationCoordinate2D(latitude: own.latitude!, longitude: own.longitude!)
-        } else {
-            center = positionedNodes.first?.coordinate
-        }
-        guard let c = center else {
-            centerOnAll()
-            return
-        }
-        mapView.setRegion(MKCoordinateRegion(center: c, span: zoom17Span(around: c, mapView: mapView)),
-                          animated: true)
-    }
-
-    /// Span региона, соответствующий zoom 17 при текущем размере карты
-    /// (Web Mercator: 1.40625° на пиксель на zoom 0; широта — с cos-поправкой).
-    /// Размер ещё неизвестен — фолбэк-спаны ≈ zoom 17 для типичной панели.
-    private func zoom17Span(around center: CLLocationCoordinate2D,
-                            mapView: MKMapView) -> MKCoordinateSpan {
-        let degPerPx = 1.40625 / pow(2.0, 17)
-        let size = mapView.bounds.size
-        guard size.width > 1, size.height > 1 else {
-            return MKCoordinateSpan(latitudeDelta: 0.006, longitudeDelta: 0.006)
-        }
-        let lonDelta = size.width * degPerPx
-        let latDelta = size.height * degPerPx * cos(center.latitude * .pi / 180)
-        return MKCoordinateSpan(latitudeDelta: max(latDelta, 0.001),
-                                longitudeDelta: max(lonDelta, 0.001))
-    }
-
-    private func centerOnFocus() {
-        guard let mapView = mapViewRef else { return }
-        // Точка геопозиции (из чата) имеет приоритет над фокусом-нодой
-        if let pt = session.mapFocusPoint {
-            mapView.setRegion(MKCoordinateRegion(
-                center: CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude),
-                span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)),
-                animated: true)
-            return
-        }
-        guard let focus = session.mapFocusNodeNum,
-              let node = session.nodes[focus],
-              let lat = node.latitude, let lon = node.longitude else {
-            centerOnAll()
-            return
-        }
-        mapView.setRegion(MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: lat, longitude: lon),
-            span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)),
-            animated: true)
-    }
-
-    private func centerOnAll() {
-        guard let mapView = mapViewRef else { return }
-        let nodes = positionedNodes
-        guard !nodes.isEmpty else {
-            mapView.setRegion(MKCoordinateRegion(
-                center: CLLocationCoordinate2D(latitude: 0, longitude: 0),
-                span: MKCoordinateSpan(latitudeDelta: 60, longitudeDelta: 60)),
-                animated: true)
-            return
-        }
-        if nodes.count == 1 {
-            mapView.setRegion(MKCoordinateRegion(
-                center: nodes[0].coordinate,
-                span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)),
-                animated: true)
-            return
-        }
-        let lats = nodes.map { $0.coordinate.latitude }
-        let lons = nodes.map { $0.coordinate.longitude }
-        let minLat = lats.min() ?? 0
-        let maxLat = lats.max() ?? 0
-        let minLon = lons.min() ?? 0
-        let maxLon = lons.max() ?? 0
-        let center = CLLocationCoordinate2D(
-            latitude: (minLat + maxLat) / 2,
-            longitude: (minLon + maxLon) / 2)
-        let span = MKCoordinateSpan(
-            latitudeDelta: max((maxLat - minLat) * 1.4, 0.02),
-            longitudeDelta: max((maxLon - minLon) * 1.4, 0.02))
-        mapView.setRegion(MKCoordinateRegion(center: center, span: span), animated: true)
-    }
-
-    /// Тап по кластеру: зум на ограничивающий прямоугольник членов с запасом
-    /// 20% (кластер умещается в одну ячейку — зум всегда осмысленный);
-    /// минимальный span ≈ уличный уровень. Паритет с Android zoomToCluster.
-    private func zoomToCluster(_ group: MapClustering.Group) {
-        guard let mapView = mapViewRef, !group.members.isEmpty else { return }
-        let lats = group.members.compactMap { $0.latitude }
-        let lons = group.members.compactMap { $0.longitude }
-        guard let minLat = lats.min(), let maxLat = lats.max(),
-              let minLon = lons.min(), let maxLon = lons.max() else { return }
-        let latSpan = max((maxLat - minLat) * 1.2, 0.004)
-        let lonSpan = max((maxLon - minLon) * 1.2, 0.004)
-        let region = MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2,
-                                           longitude: (minLon + maxLon) / 2),
-            span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan))
-        mapView.setRegion(region, animated: true)
-        Diagnostics.log(String(format: "map: cluster zoom (%d нод) → center=(%.4f,%.4f) span=(%.4f,%.4f)",
-                               group.members.count,
-                               region.center.latitude, region.center.longitude,
-                               latSpan, lonSpan))
-    }
 }
 
 // MARK: - MKMapView (NSViewRepresentable)
@@ -518,17 +413,25 @@ private struct MeshMapView: NSViewRepresentable {
     let onBalloonClose: () -> Void
     let onBalloonOpenChat: (UInt32) -> Void
     let onRegionSettled: (MKCoordinateRegion) -> Void
-    let onMapViewReady: (MKMapView) -> Void
     let onNodeTapped: (MapView.PositionedNode) -> Void
-    let onClusterTapped: (MapClustering.Group) -> Void
+    // Данные камеры — центрирование/зум выполняет координатор (он владелец
+    // MKMapView; @State-ссылка из SwiftUI-замыкания не приживается —
+    // ручной тест 28.12: ref=nil → зум/центрирование не срабатывали).
+    let ownNodeCoord: CLLocationCoordinate2D?
+    let firstNodeCoord: CLLocationCoordinate2D?
+    let focusPointCoord: CLLocationCoordinate2D?
+    let focusNodeCoord: CLLocationCoordinate2D?
+    let allNodeCoords: [CLLocationCoordinate2D]
+    let centerRequest: Int
 
     func makeNSView(context: Context) -> MKMapView {
         let mapView = MKMapView()
         mapView.mapType = .standard
         mapView.showsZoomControls = true
         mapView.delegate = context.coordinator
+        // Координатор владеет картой — центрирование/зум делает он (applyCamera
+        // в sync); колбэк «mapView готов» не нужен
         context.coordinator.mapView = mapView
-        onMapViewReady(mapView)
         return mapView
     }
 
@@ -558,6 +461,14 @@ private struct MeshMapView: NSViewRepresentable {
         /// сессии (~4 с): NSHostingView с кнопками не должен пересоздаваться
         /// (иначе кнопки «мигают»/сбрасываются при живом эфире).
         private var balloonAnnotation: BalloonAnnotation?
+
+        // MARK: Камера (владелец — координатор: класс живёт всё время жизни
+        // NSView; @State-ссылка из SwiftUI-замыкания, захваченного до
+        // установки view, не приживается — ручной тест 28.12: ref=nil →
+        // зум по кластеру и центрирование не срабатывали)
+        private var hasCentered = false
+        private var lastCenterRequest = 0
+        private var lastFocusKey: String?
 
         init(_ parent: MeshMapView) {
             self.parent = parent
@@ -596,6 +507,143 @@ private struct MeshMapView: NSViewRepresentable {
             syncBalloon(mapView)
             mapView.removeOverlays(mapView.overlays)
             addPolylines(mapView)
+            applyCamera()
+        }
+
+        // MARK: Камера (центрирование/зум)
+
+        /// Span региона под zoom 17 при текущем размере карты (Web Mercator:
+        /// 1.40625° на пиксель на zoom 0; широта — с cos-поправкой).
+        private func zoom17Span(around center: CLLocationCoordinate2D) -> MKCoordinateSpan {
+            let degPerPx = 1.40625 / pow(2.0, 17)
+            guard let mapView else {
+                return MKCoordinateSpan(latitudeDelta: 0.006, longitudeDelta: 0.006)
+            }
+            let size = mapView.bounds.size
+            guard size.width > 1, size.height > 1 else {
+                return MKCoordinateSpan(latitudeDelta: 0.006, longitudeDelta: 0.006)
+            }
+            let lonDelta = size.width * degPerPx
+            let latDelta = size.height * degPerPx * cos(center.latitude * .pi / 180)
+            return MKCoordinateSpan(latitudeDelta: max(latDelta, 0.001),
+                                    longitudeDelta: max(lonDelta, 0.001))
+        }
+
+        private func setRegion(_ region: MKCoordinateRegion) {
+            mapView?.setRegion(region, animated: true)
+        }
+
+        /// Дефолтное центрирование: точка геопозиции > фокус-нода > своя
+        /// нода (zoom 17) > первая нода (zoom 17) > fit-all.
+        private func applyInitialCenter() {
+            if let pt = parent.focusPointCoord {
+                Diagnostics.log(String(format: "map: centerOnFocus point=(%.4f, %.4f)", pt.latitude, pt.longitude))
+                setRegion(MKCoordinateRegion(center: pt,
+                                             span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)))
+                return
+            }
+            if let fn = parent.focusNodeCoord {
+                Diagnostics.log(String(format: "map: centerOnFocus node=(%.4f, %.4f)", fn.latitude, fn.longitude))
+                setRegion(MKCoordinateRegion(center: fn,
+                                             span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)))
+                return
+            }
+            if let own = parent.ownNodeCoord {
+                let span = zoom17Span(around: own)
+                Diagnostics.log(String(format: "map: centerOnDefault — center=(%.4f, %.4f) span=(%.4f, %.4f)",
+                                       own.latitude, own.longitude, span.latitudeDelta, span.longitudeDelta))
+                setRegion(MKCoordinateRegion(center: own, span: span))
+                return
+            }
+            if let first = parent.firstNodeCoord {
+                let span = zoom17Span(around: first)
+                setRegion(MKCoordinateRegion(center: first, span: span))
+                return
+            }
+            fitAllNodes()
+        }
+
+        /// «Показать все»: bbox всех нод ×1.4 (паритет с centerOnAll macOS).
+        private func fitAllNodes() {
+            let nodes = parent.allNodeCoords
+            guard !nodes.isEmpty else {
+                setRegion(MKCoordinateRegion(
+                    center: CLLocationCoordinate2D(latitude: 0, longitude: 0),
+                    span: MKCoordinateSpan(latitudeDelta: 60, longitudeDelta: 60)))
+                return
+            }
+            if nodes.count == 1 {
+                setRegion(MKCoordinateRegion(
+                    center: nodes[0],
+                    span: MKCoordinateSpan(latitudeDelta: 0.05, longitudeDelta: 0.05)))
+                return
+            }
+            let lats = nodes.map { $0.latitude }
+            let lons = nodes.map { $0.longitude }
+            let minLat = lats.min() ?? 0
+            let maxLat = lats.max() ?? 0
+            let minLon = lons.min() ?? 0
+            let maxLon = lons.max() ?? 0
+            let center = CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2,
+                                                longitude: (minLon + maxLon) / 2)
+            let span = MKCoordinateSpan(
+                latitudeDelta: max((maxLat - minLat) * 1.4, 0.02),
+                longitudeDelta: max((maxLon - minLon) * 1.4, 0.02))
+            Diagnostics.log(String(format: "map: centerOnAll — n=%d bbox=(%.4f..%.4f, %.4f..%.4f) span=(%.4f, %.4f)",
+                                   nodes.count, minLat, maxLat, minLon, maxLon,
+                                   span.latitudeDelta, span.longitudeDelta))
+            setRegion(MKCoordinateRegion(center: center, span: span))
+        }
+
+        /// Тап по кластеру: зум на ограничивающий прямоугольник членов
+        /// с запасом 20% (кластер умещается в одну ячейку — зум всегда
+        /// осмысленный); минимальный span ≈ уличный уровень. Паритет с
+        /// Android zoomToCluster.
+        func zoomToCluster(_ group: MapClustering.Group) {
+            guard let mapView, !group.members.isEmpty else { return }
+            let lats = group.members.compactMap { $0.latitude }
+            let lons = group.members.compactMap { $0.longitude }
+            guard let minLat = lats.min(), let maxLat = lats.max(),
+                  let minLon = lons.min(), let maxLon = lons.max() else { return }
+            let latSpan = max((maxLat - minLat) * 1.2, 0.004)
+            let lonSpan = max((maxLon - minLon) * 1.2, 0.004)
+            let region = MKCoordinateRegion(
+                center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2,
+                                               longitude: (minLon + maxLon) / 2),
+                span: MKCoordinateSpan(latitudeDelta: latSpan, longitudeDelta: lonSpan))
+            mapView.setRegion(region, animated: true)
+            Diagnostics.log(String(format: "map: cluster zoom (%d нод) → center=(%.4f,%.4f) span=(%.4f,%.4f)",
+                                   group.members.count,
+                                   region.center.latitude, region.center.longitude,
+                                   latSpan, lonSpan))
+        }
+
+        /// Камера в sync: запрос «Показать все» (centerRequest изменился) →
+        /// fit-all; смена фокуса → центрирование на фокус (сброшен →
+        /// fit-all, старое поведение centerOnFocus); первый sync с данными →
+        /// дефолтное центрирование (ждём дамп рации).
+        private func applyCamera() {
+            if parent.centerRequest != lastCenterRequest {
+                lastCenterRequest = parent.centerRequest
+                hasCentered = true
+                fitAllNodes()
+                return
+            }
+            let focusKey = [parent.focusPointCoord?.latitude, parent.focusPointCoord?.longitude,
+                            parent.focusNodeCoord?.latitude, parent.focusNodeCoord?.longitude]
+                .map { String(format: "%.5f", $0 ?? -999) }.joined(separator: "|")
+            if focusKey != lastFocusKey {
+                lastFocusKey = focusKey
+                if parent.focusPointCoord != nil || parent.focusNodeCoord != nil {
+                    applyInitialCenter()
+                } else if hasCentered {
+                    fitAllNodes()
+                }
+            }
+            if !hasCentered, !parent.allNodeCoords.isEmpty {
+                hasCentered = true
+                applyInitialCenter()
+            }
         }
 
         private func syncBalloon(_ mapView: MKMapView) {
@@ -610,9 +658,11 @@ private struct MeshMapView: NSViewRepresentable {
                                                    coordinate: balloon.coordinate)
                 balloonAnnotation = annotation
                 mapView.addAnnotation(annotation)
+                Diagnostics.log("map: балун открыт — нода \(balloon.nodeNum)")
             } else if let current = balloonAnnotation {
                 mapView.removeAnnotation(current)
                 balloonAnnotation = nil
+                Diagnostics.log("map: балун закрыт")
             }
         }
 
@@ -664,6 +714,12 @@ private struct MeshMapView: NSViewRepresentable {
                 view.image = MapMarkerRenderer.clusterImage(count: cluster.group.members.count)
                 // Метка доступности (иначе аннотации — безымянные AXImage)
                 view.setAccessibilityLabel("Кластер: \(cluster.group.members.count) нод")
+                // Диагностика hit-зоны (ручной тест 28.12: клик по кружку
+                // не доходил до didSelect — проверить frame/position)
+                Diagnostics.log(String(format: "map: cluster view — members=%d frame=%@ image=%@",
+                                       cluster.group.members.count,
+                                       NSStringFromRect(view.frame),
+                                       view.image != nil ? "yes" : "no"))
                 return view
             }
             if annotation is FocusPointAnnotation {
@@ -711,7 +767,14 @@ private struct MeshMapView: NSViewRepresentable {
                 onClose: parent.onBalloonClose,
                 onOpenChat: { self.parent.onBalloonOpenChat(node.nodeNum) })
             let hosting = NSHostingView(rootView: card)
-            hosting.frame = NSRect(x: 0, y: 0, width: 250, height: 300)
+            // РАЗМЕР ПО КОНТЕНТУ (fittingSize): фиксированный 250×300 давал
+            // невидимую зону hit-теста, перекрывавшую кластеры под балуном
+            // (клик по кружку не доходил до didSelect — ручной тест 28.12)
+            let fitting = hosting.fittingSize
+            hosting.frame = NSRect(origin: .zero, size: fitting)
+            view.frame = NSRect(origin: .zero, size: fitting)
+            // Карточка над маркером ноды с зазором 14 pt
+            view.centerOffset = CGPoint(x: 0, y: -(fitting.height / 2 + 14))
             view.addSubview(hosting)
             return view
         }
@@ -722,7 +785,8 @@ private struct MeshMapView: NSViewRepresentable {
             // нативный путь проверяется логом
             if let cluster = view.annotation as? ClusterAnnotation {
                 Diagnostics.log("map: didSelect → кластер \(cluster.group.members.count) нод")
-                parent.onClusterTapped(cluster.group)
+                // Зум — сразу у координатора (он владелец MKMapView)
+                zoomToCluster(cluster.group)
             } else if let node = view.annotation as? NodeAnnotation {
                 Diagnostics.log("map: didSelect → нода \(node.nodeNum)")
                 if let pn = parent.positionedByNum[node.nodeNum] {
