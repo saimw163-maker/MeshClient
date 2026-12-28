@@ -607,13 +607,18 @@ private val COLOR_ROUTE_LINE = 0xFFFF6D00.toInt()
     прямой «своя—целевая») и номерных бейджей hop-ов */
 private val COLOR_TRACE_ROUTE = 0xFF9C27B0.toInt()
 
-/** Трассы «в эфире» «своя нода → слышимые ноды» — яркий циан Cyan A400
- *  #00E5FF (запросы 28.12: зелёные сливались с картой, розовый выбран
- *  пользователем не был — циан: максимальный контраст с зеленью/землёй;
- *  нюанс: на синей воде циан может сливаться — осознанный выбор
- *  пользователя; отличим от оранжевой фокус-трассы #FF6D00 и фиолетовой
- *  трассы маршрута #9C27B0; паритет с macOS MapView #00E5FF) */
-private val COLOR_HEARD_TRACE = 0xFF00E5FF.toInt()
+/** Трассы «в эфире» «своя нода → слышимые ноды» — ярко-жёлтый #FFEA00
+ *  (запросы 28.12: зелёный/циан плохо читались на карте — тонкая пунктирная
+ *  линия теряется при любом цвете; решение: сплошная толстая линия + тёмная
+ *  оправа COLOR_HEARD_CASING — картографический стиль «casing», читается
+ *  на любом фоне; жёлтый — самый светлый, контрастен зелени/воде/серому;
+ *  отличим от оранжевой фокус-трассы #FF6D00 и фиолетовой трассы маршрута
+ *  #9C27B0; паритет с macOS MapView) */
+private val COLOR_HEARD_TRACE = 0xFFFFEA00.toInt()
+
+/** Оправа трасс «в эфире» — чёрная ~90% под жёлтой линией (контраст на
+ *  светлых тайлах; на тёмных почти невидима — там работает жёлтый) */
+private val COLOR_HEARD_CASING = 0xE6000000.toInt()
 
 /** Compose-цвет кнопки «В эфире» во включённом состоянии (#4CAF50 — цвет
     маркера своей ноды; трассы «в эфире» — циан, COLOR_HEARD_TRACE #00E5FF;
@@ -755,10 +760,14 @@ private fun addRouteLine(
 }
 
 /**
- * Зелёные трассы «своя нода → слышимые ноды» (режим «В эфире»; паритет с
+ * Трассы «в эфире» «своя нода → слышимые ноды» (режим «В эфире»; паритет с
  * macOS MapView.heardTraces): от позиции своей ноды к каждой переданной
  * ноде с позицией (своя нода не подключается к себе). Рисуется под
  * маркерами. Нет позиции своей ноды — трассы не рисуются (не от чего).
+ *
+ * Стиль «casing» (запросы 28.12 — тонкие пунктирные линии плохо видимы):
+ * два прохода — сначала тёмная оправа (6dp), сверху сплошная яркая линия
+ * (3.5dp); все оправы добавляются раньше всех ядер, чтобы ядра были поверх.
  */
 private fun addHeardTraces(mapView: MapView, session: MeshSession,
                            nodes: List<MeshNode>, density: Float) {
@@ -767,14 +776,25 @@ private fun addHeardTraces(mapView: MapView, session: MeshSession,
     val own = session.node(ownNum) ?: return
     if (!own.hasValidPosition) return
     val ownPoint = GeoPoint(own.latitude!!, own.longitude!!)
-    nodes.filter { it.num != ownNum }.forEach { node ->
+    val heard = nodes.filter { it.num != ownNum }
+    // Проход 1: тёмные оправы (контраст на светлых тайлах)
+    heard.forEach { node ->
+        val casing = Polyline(mapView)
+        casing.setPoints(listOf(ownPoint, GeoPoint(node.latitude!!, node.longitude!!)))
+        casing.outlinePaint.color = COLOR_HEARD_CASING
+        casing.outlinePaint.strokeWidth = 6f * density
+        casing.outlinePaint.strokeCap = Paint.Cap.ROUND
+        casing.outlinePaint.strokeJoin = Paint.Join.ROUND
+        mapView.overlays.add(casing)
+    }
+    // Проход 2: яркие сплошные ядра (поверх всех оправ)
+    heard.forEach { node ->
         val line = Polyline(mapView)
         line.setPoints(listOf(ownPoint, GeoPoint(node.latitude!!, node.longitude!!)))
         line.outlinePaint.color = COLOR_HEARD_TRACE
-        // Толщина 2.5dp (раньше 1.8) — яркая толстая линия лучше видна
-        // (запрос 28.12; паритет с macOS lineWidth 2.5)
-        line.outlinePaint.strokeWidth = 2.5f * density
-        line.outlinePaint.pathEffect = DashPathEffect(floatArrayOf(4f * density, 3f * density), 0f)
+        line.outlinePaint.strokeWidth = 3.5f * density
+        line.outlinePaint.strokeCap = Paint.Cap.ROUND
+        line.outlinePaint.strokeJoin = Paint.Join.ROUND
         mapView.overlays.add(line)
     }
 }

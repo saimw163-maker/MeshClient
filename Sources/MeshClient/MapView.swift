@@ -680,12 +680,14 @@ private struct MeshMapView: NSViewRepresentable {
         private var traceLine: MKPolyline?
         private var routeLine: MKPolyline?
         private var heardLines: [MKPolyline] = []
+        private var heardCasingLines: [MKPolyline] = []
 
         private func addPolylines(_ mapView: MKMapView) {
             var overlays: [MKOverlay] = []
             traceLine = nil
             routeLine = nil
             heardLines = []
+            heardCasingLines = []
             if let path = parent.traceRoute, path.points.count >= 2 {
                 let coords = path.points.map {
                     CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)
@@ -699,7 +701,13 @@ private struct MeshMapView: NSViewRepresentable {
                 overlays.append(line)
             }
             for trace in parent.heardTraces {
-                let line = MKPolyline(coordinates: [trace.from, trace.to], count: 2)
+                let coords = [trace.from, trace.to]
+                // Стиль «casing» (запросы 28.12 — тонкие пунктирные линии
+                // плохо видимы): тёмная оправа + сверху сплошное яркое ядро
+                let casing = MKPolyline(coordinates: coords, count: 2)
+                heardCasingLines.append(casing)
+                overlays.append(casing)
+                let line = MKPolyline(coordinates: coords, count: 2)
                 heardLines.append(line)
                 overlays.append(line)
             }
@@ -821,13 +829,17 @@ private struct MeshMapView: NSViewRepresentable {
                 renderer.strokeColor = .systemOrange
                 renderer.lineWidth = 2
                 renderer.lineDashPattern = [6, 4]
+            } else if heardCasingLines.contains(where: { $0 === overlay }) {
+                // Оправа трасс «в эфире» — тёмная, толще ядра (контраст на
+                // светлых тайлах; на тёмных почти невидима — работает ядро)
+                renderer.strokeColor = NSColor(red: 0, green: 0, blue: 0, alpha: 0.9)
+                renderer.lineWidth = 5.5
             } else if heardLines.contains(where: { $0 === overlay }) {
-                // Трассы «в эфире» — яркий циан #00E5FF (Cyan A400),
-                // паритет с Android COLOR_HEARD_TRACE (запросы 28.12:
-                // зелёный сливался с картой; выбор пользователя); толщина 2.5
-                renderer.strokeColor = NSColor(red: 0, green: 0.898, blue: 1, alpha: 1)
-                renderer.lineWidth = 2.5
-                renderer.lineDashPattern = [4, 3]
+                // Трассы «в эфире» — ярко-жёлтый #FFEA00 (паритет с Android
+                // COLOR_HEARD_TRACE; запросы 28.12: тонкие пунктирные линии
+                // плохо видимы — сплошная толстая линия + оправа); толщина 3
+                renderer.strokeColor = NSColor(red: 1, green: 0.918, blue: 0, alpha: 1)
+                renderer.lineWidth = 3
             }
             return renderer
         }
