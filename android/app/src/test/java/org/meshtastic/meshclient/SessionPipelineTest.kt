@@ -234,6 +234,9 @@ class SessionPipelineTest {
         session1.handleFromRadioBytes(myInfoPacket(42u))
         session1.setFixedPosition(latitude = 55.7558, longitude = 37.6173, altitude = 200)
         assertEquals(55.7558, session1.manualPosition!!.latitude, 1e-9)
+        // Дебаунс-запись (scheduleSave): flush перед «рестартом» — тест
+        // читает БД синхронно (прод-путь: flush при close() сервиса)
+        store.flushPending()
 
         // «Рестарт»: новая сессия на том же файле — позиция восстановлена
         val session2 = MeshSession(
@@ -283,6 +286,8 @@ class SessionPipelineTest {
         assertFalse(session1.isChannelMuted(0))
         session1.toggleChannelMuted(2)
         assertTrue(session1.isChannelMuted(2))
+        // Дебаунс-запись (scheduleSave): flush перед «рестартом»
+        store.flushPending()
 
         // «Рестарт»: новая сессия на том же файле — состояние из ChatStore
         val session2 = MeshSession(
@@ -406,6 +411,8 @@ class SessionPipelineTest {
         // Повторный nodeinfo той же ноды — без дубля
         session1.handleFromRadioBytes(nodeInfoPacket(num = 555u, latI = 0, lonI = 0))
         assertEquals(1, alerts)
+        // Дебаунс-запись (scheduleSave): flush перед «рестартом»
+        store.flushPending()
         // «Рестарт»: knownNodes из ChatStore — 555 уже не новая
         val session2 = MeshSession(
             transport = MeshSession.Transport { },
@@ -442,6 +449,9 @@ class SessionPipelineTest {
         assertNotNull(s1.manualPosition)
         s1.removeFixedPosition()
         assertNull(s1.manualPosition)
+        // Дебаунс-запись (scheduleSave): flush перед «рестартом» — иначе
+        // тест проходил бы вакуумно (ничего не записано = «фиксации нет»)
+        store.flushPending()
 
         val s2 = MeshSession(
             transport = MeshSession.Transport { },
@@ -849,6 +859,8 @@ class SessionPipelineTest {
         session1.handleFromRadioBytes(myInfoPacket(7u))
         session1.handleFromRadioBytes(textPacket(from = 777u, to = 7u, id = 100u, channel = 0u, text = "keep me"))
         assertEquals(1, session1.conversation(777u).size)
+        // Дебаунс-запись (scheduleSave): flush перед «рестартом»
+        store.flushPending()
 
         // Новая сессия на том же файле — сообщение восстановлено
         val session2 = MeshSession(
@@ -859,6 +871,8 @@ class SessionPipelineTest {
         assertEquals(1, session2.conversation(777u).size)
         session2.deleteMessage(session2.conversation(777u)[0], 777u)
         assertTrue(session2.conversation(777u).isEmpty())
+        // Дебаунс-запись (scheduleSave): flush перед «рестартом»
+        store.flushPending()
 
         // Ещё один «рестарт» — сообщение не вернулось
         val session3 = MeshSession(
@@ -918,6 +932,8 @@ class SessionPipelineTest {
         // По умолчанию выключено (новый/старый файл без поля)
         assertFalse(session1.showChannelPositions)
         session1.setShowChannelPositions(true)
+        // Дебаунс-запись (scheduleSave): flush перед «рестартом»
+        store.flushPending()
 
         // «Рестарт»: настройка восстановлена из архива
         val session2 = MeshSession(
@@ -1739,6 +1755,8 @@ class SessionPipelineTest {
         sessionWithStore.handleFromRadioBytes(textPacket(from = 555u, to = 7u, id = 100u, channel = 0u, text = "hi"))
         sessionWithStore.toggleFavorite(999u)
         sessionWithStore.toggleMuted(888u)
+        // Дебаунс-запись (scheduleSave): flush перед «рестартом»
+        store.flushPending()
 
         // Новая сессия на том же файле — непрочитанные и настройки восстановлены
         val session2 = MeshSession(

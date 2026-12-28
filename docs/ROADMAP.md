@@ -335,9 +335,12 @@ exclamationmark.triangle.fill в toolbar (GroupChatView.swift) — правил�
   (индексированная выборка), API впереди.
 - Android ChatStore: полная перезапись истории в main-потоке на каждое событие
   (сообщение/ACK/реакция) + load()/миграция при старте в main-потоке (ревью
-  0.11.0, finding 4): добавить debounce + single-thread executor (шов SqlBackend
-  уже есть; у macOS serial-очередь + debounce 0.6 с); также ChatStore.close() +
-  отложенное открытие (защита от краша в onCreate).
+  0.11.0, finding 4): ✅ частично выполнено 28.12 — persist() дебаунсится
+  (600 мс, паритет с macOS 0.6 с) + ОДИН поток записи (демон chatstore-write),
+  ChatStore.close() + flush при уничтожении сервиса; явный save() синхронный;
+  тесты +3 (130/130), pipeline-тесты переведены на flushPending. Остаток:
+  отложенное открытие / load() при старте вне main-потока (требует
+  async-восстановления сессии — риск гонок, отдельный инкремент).
 - Строки UI → локализационные файлы (план 1.0.0, п.3).
 - Ad-hoc подпись .app → стабильный self-signed в 0.10.0 (п. 3.1); Developer ID +
   нотификация — план 1.0.0, п.5.

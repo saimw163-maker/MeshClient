@@ -41,6 +41,52 @@ class ChatStoreTest {
         assertEquals("mesh", loaded.direct[7u]?.get(1)?.text)
     }
 
+    // ---- Дебаунс записи (ROADMAP техдолг, ревью 0.11.0 finding 4; паритет
+    // с macOS serial-очередь + 0.6 с): scheduleSave/flushPending/close ----
+
+    @Test
+    fun testScheduleSaveFlushPending() {
+        val file = File(tempDir.root, "chats.json")
+        val store = jdbcChatStore(file)
+        val archive = ChatStore.Archive()
+        archive.direct[7u] = mutableListOf(message(1u, "debounce"))
+        store.scheduleSave(archive)
+        store.flushPending() // сброс отложенной записи — как перед close()
+        val loaded = jdbcChatStore(file).load()
+        assertEquals(1, loaded.direct[7u]?.size)
+        assertEquals("debounce", loaded.direct[7u]?.get(0)?.text)
+    }
+
+    @Test
+    fun testScheduleSaveCoalescesToLatest() {
+        val file = File(tempDir.root, "chats.json")
+        val store = jdbcChatStore(file)
+        val first = ChatStore.Archive()
+        first.direct[7u] = mutableListOf(message(1u, "first"))
+        val last = ChatStore.Archive()
+        last.direct[7u] = mutableListOf(message(2u, "last"))
+        store.scheduleSave(first)
+        store.scheduleSave(last) // всплеск: последний снимок заменяет прежний
+        store.flushPending()
+        val loaded = jdbcChatStore(file).load()
+        assertEquals("last", loaded.direct[7u]?.get(0)?.text)
+    }
+
+    @Test
+    fun testCloseFlushesPendingAndRejectsFurtherSaves() {
+        val file = File(tempDir.root, "chats.json")
+        val store = jdbcChatStore(file)
+        val archive = ChatStore.Archive()
+        archive.direct[7u] = mutableListOf(message(1u, "on destroy"))
+        store.scheduleSave(archive)
+        store.close() // flush + закрытие БД (MeshtasticService.onDestroy)
+        store.scheduleSave(archive) // после close — молча отбрасывается, без краша
+        store.close() // идемпотентно
+        val loaded = jdbcChatStore(file).load()
+        assertEquals(1, loaded.direct[7u]?.size)
+        assertEquals("on destroy", loaded.direct[7u]?.get(0)?.text)
+    }
+
     @Test
     fun testSaveReplacesNotAccumulates() {
         // Полная замена: вторая запись заменяет первую (без накопления/дублей)

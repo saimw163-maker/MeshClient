@@ -7,6 +7,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 /**
  * Персистентность истории чатов (порт ChatStore.swift) — бэкенд SQLite
@@ -29,6 +33,27 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
     private val dbFile: File =
         File(file.absoluteFile.parentFile, file.nameWithoutExtension + ".db")
     private val backend: SqlBackend = backend ?: openAndroidSqlBackend(dbFile)
+
+    // ---- Дебаунс записи (ROADMAP техдолг, ревью 0.11.0 finding 4; паритет
+    // с macOS ChatStore: serial-очередь + debounce 0.6 с) ----
+    // Горячий путь (MeshSession.persist на каждое сообщение/ACK/реакцию)
+    // строит полный снимок Archive и вызывает scheduleSave: записи пакетуются
+    // в ОДИН демон-поток chatstore-write с ограниченным окном от первого
+    // события всплеска (непрерывный поток сообщений не голодает записью);
+    // main-поток разгружен от полной DELETE+re-истории на событие. Явный
+    // save() остаётся синхронным (тесты, разовые операции).
+    private val writeScheduler: ScheduledExecutorService =
+        Executors.newSingleThreadScheduledExecutor { r ->
+            Thread(r, "chatstore-write").apply { isDaemon = true }
+        }
+
+    /** Последний снимок scheduleSave (заменяется каждым событием всплеска). */
+    private var pendingArchive: Archive? = null
+    private var pendingTask: ScheduledFuture<*>? = null
+
+    /** close() вызван: scheduleSave молча отбрасывает (БД закрыта). */
+    @Volatile
+    private var closed = false
 
     /** chats.json — источник миграции (после миграции переименован в .migrated). */
     private val backupFile: File
@@ -396,6 +421,9 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
     }
 
     private companion object {
+        /** Окно дебаунса scheduleSave (паритет с macOS ChatStore — 0.6 с). */
+        const val PERSIST_DEBOUNCE_MS = 600L
+
         /** Русские описания таблиц и полей (зеркало macOS ChatStore.schemaDocsSQL). */
         val SCHEMA_DOCS = listOf(
             Triple("messages", "", "История сообщений чатов — личная и групповая переписка. Порядок внутри чата: по возрастанию id."),
@@ -827,12 +855,83 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
             Diagnostics.log("ChatStore: save пропущен — предыдущая load() упала, полная замена стёрла бы БД (защита от потери данных)")
             return
         }
+        saveInternal(archive)
+    }
+
+    /** сама запись (схема + транзакция). Отделена от save(): дебаунс-путь
+        (scheduleSave → writePending) вызывает её из потока chatstore-write. */
+    private fun saveInternal(archive: Archive) {
         try {
             ensureSchema()
             backend.transaction { writeAll(archive) }
         } catch (e: Exception) {
             Diagnostics.log("ChatStore: save error: ${e.message}")
         }
+    }
+
+    /**
+     * Дебаунс-запись горячего пути (паритет с macOS serial-очередь + 0.6 с):
+     * хранится последний снимок Archive, запись планируется через
+     * PERSIST_DEBOUNCE_MS после ПЕРВОГО события всплеска (окно ограничено —
+     * непрерывный поток не голодает записью). Запись — в демоне
+     * chatstore-write; следующий scheduleSave после старта записи
+     * открывает новое окно.
+     */
+    fun scheduleSave(archive: Archive) {
+        if (closed) return // хранилище закрыто (сервис уничтожен) — пишем молча
+        synchronized(this) {
+            pendingArchive = archive
+            if (pendingTask != null) return
+            try {
+                pendingTask = writeScheduler.schedule(
+                    { writePending() }, PERSIST_DEBOUNCE_MS, TimeUnit.MILLISECONDS)
+            } catch (e: Exception) {
+                // Планировщик уже остановлен (гонка с close) — пишем синхронно
+                pendingTask = null
+                val a = pendingArchive
+                pendingArchive = null
+                if (a != null) save(a)
+            }
+        }
+    }
+
+    /** Отложенная запись (поток планировщика или flushPending). Работа с БД —
+        ВНЕ лока ChatStore: запись не блокирует scheduleSave/save. */
+    private fun writePending() {
+        val archive = synchronized(this) {
+            pendingTask = null
+            val a = pendingArchive
+            pendingArchive = null
+            a
+        } ?: return
+        saveInternal(archive)
+    }
+
+    /** Сбросить отложенную запись синхронно в потоке вызова — перед close()
+        (уничтожение сервиса: последний всплеск событий гарантирован на диске). */
+    fun flushPending() {
+        val task = synchronized(this) { pendingTask }
+        task?.cancel(false)
+        writePending()
+    }
+
+    /** Закрыть хранилище: сбросить отложенную запись, остановить
+     *  планировщик, закрыть БД. Идемпотентно (MeshtasticService.onDestroy). */
+    fun close() {
+        synchronized(this) {
+            if (closed) return
+            closed = true
+        }
+        flushPending()
+        writeScheduler.shutdown()
+        try {
+            if (!writeScheduler.awaitTermination(2, TimeUnit.SECONDS)) {
+                Diagnostics.log("ChatStore: close — планировщик не завершился за 2 с")
+            }
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+        backend.close()
     }
 
     // ---- Чтение JSON (источник миграции: старый формат chats.json) ----

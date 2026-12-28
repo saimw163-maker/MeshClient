@@ -76,6 +76,10 @@ class MeshtasticService : Service() {
     lateinit var session: MeshSession
         private set
 
+    /** ChatStore — close() при уничтожении сервиса: flush отложенной
+        (дебаунс) записи + закрытие БД (ROADMAP техдолг, ревью 0.11.0 f.4). */
+    private var chatStore: ChatStore? = null
+
     /** Локатор GPS телефона («GPS телефона для своей ноды», Настройки →
         Координаты); null — GPS выключен. Запускается/останавливается через
         [setPhoneGpsEnabled] */
@@ -124,6 +128,7 @@ class MeshtasticService : Service() {
 
         ble = MeshtasticBle(this)
         val store = ChatStore(File(filesDir, "chats.json"))
+        chatStore = store
         session = MeshSession(
             transport = MeshSession.Transport { data -> ble.send(data) },
             store = store,
@@ -198,6 +203,11 @@ class MeshtasticService : Service() {
         mainHandler.removeCallbacks(pollRunnable)
         stopPhoneGpsLocator()
         ble.dispose()
+        // Закрыть ChatStore: flush отложенной (дебаунс) записи + закрытие БД —
+        // последний всплеск событий гарантированно на диске (ROADMAP техдолг,
+        // ревью 0.11.0 finding 4: «ChatStore.close()»)
+        chatStore?.close()
+        chatStore = null
         instance = null
     }
 

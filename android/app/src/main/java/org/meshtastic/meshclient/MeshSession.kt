@@ -3480,7 +3480,11 @@ class MeshSession(
                 // дампа/после обрыва таблицу channels не трогаем: сохранённые
                 // записи переживают переподключение — порт macOS persist)
                 archive.channelInfos = if (configReady) channels.toMap() else null
-                s.save(archive)
+                // Горячий путь записи: дебаунс (600 мс, паритет с macOS 0.6 с)
+                // + ОДИН поток chatstore-write — всплеск сообщений/ACK/реакций
+                // пакетуется в одну запись, main-поток разгружен (ROADMAP
+                // техдолг, ревью 0.11.0 finding 4). Явный save() — синхронный.
+                s.scheduleSave(archive)
             }
         }
     }
