@@ -298,9 +298,9 @@ struct MapView: View {
             // Действия карты — ОВЕРЛЕЙ, не .toolbar: macOS не рендерит
             // toolbar вложенного в HSplitView NavigationStack (кнопки
             // «Показать все» / «Экспорт позиций» были невидимы — ручной
-            // тест 28.12). Оверлей виден всегда (паритет с кнопками
-            // шапки Android MapScreen).
-            VStack(alignment: .trailing, spacing: 8) {
+            // тест 28.12). Оверлей виден всегда; кнопки В ОДИН РЯД
+            // (паритет с кнопками шапки Android MapScreen).
+            HStack(spacing: 8) {
                 // Режим «В эфире»: фильтр карты по слышимости за последний час
                 Toggle(isOn: $heardOnly) {
                     Label("В эфире", systemImage: "dot.radiowaves.left.and.right")
