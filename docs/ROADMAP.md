@@ -226,7 +226,7 @@ lockdown, PKC); история — открытый JSON без пагинаци
 
 | # | Пункт | Статус |
 |---|---|---|
-| 1 | **PSK-аудит каналов** (S): классификация none/defaultKey(0x01, AQ==)/weak(1 байт/нули)/ok + тексты предупреждений; редактор каналов (live-аудит ввода), заголовок чата канала (иконка/баннер), диалог канала. Векторы паритета: MeshCTests testPskAudit ↔ PskAuditTest.kt | ✅ |
+| 1 | **PSK-аудит каналов** (S): классификация none/defaultKey(0x01, AQ==)/weak(1 байт/нули)/ok + тексты предупреждений; редактор каналов (live-аудит ввода), заголовок чата канала (иконка/баннер — убрано 28.12, см. «Уточнение 28.12»), диалог канала. Векторы паритета: MeshCTests testPskAudit ↔ PskAuditTest.kt | ✅ |
 | 2 | **Очередь отправки в офлайне** (S–M): sendText без соединения не теряется — OfflineSend-очередь (личный текст needsAck / broadcast канала нет), flush при подключении через rate gate S9; pendingAcks на flush (следующий обрыв валит). Сценарии 16/17 паритета (каталог 17/17). v1: без персиста между рестартами | ✅ |
 | 3 | **Экспорт позиций GPX/KML** (S): чистый слой NodePositionsExport (обе платформы) + UI (MapView-меню/NSSavePanel; MapScreen-кнопка/SAF). Векторы: testNodePositionsExport ↔ NodePositionsExportTest.kt | ✅ |
 | 4 | **Глобальный поиск по всем чатам (FTS5)** (S–M): миграция user_version=2 (внешняя FTS5-таблица messages_fts + триггеры синхронизации с messages; rebuild при переходе v1→v2); search API (FTS5 MATCH, токены-префиксы, экранирование; LIKE-фолбэк при отсутствии FTS5 — Android minSdk 26, проба при старте); UI: macOS — секция «Сообщения» в sidebar (единое поле поиска с нодами/каналами), Android — секция над списком нод (открывает чат ноды/канала). Тесты: ChatStoreTest ↔ testChatStoreFtsAndTelemetry | ✅ |
@@ -275,6 +275,16 @@ telemetrySamples(nodeNum)).
   №1 остаётся rate-gate (окна прошивки + clock-шов) отдельным инкрементом.
 - Паритет-харнесс продолжил ловить реальные баги: сценарий 15 вскрыл
   отсутствующий failPendingOnDisconnect на Android (исправлено в 0.12.x-хвосте).
+
+### Уточнение 28.12 (по запросу): PSK-аудит — только в редакторе каналов
+
+Информация о ключе в чате канала не отображается: убраны Android-баннер
+headerWarning под шапкой (ChatScreen.kt) и macOS-значок
+exclamationmark.triangle.fill в toolbar (GroupChatView.swift) — правило
+паритета. Live-аудит ввода остаётся в форме редактирования канала
+(ChannelEditorView.swift; редактор каналов Screens.kt Android). Модельный
+слой PskAudit/pskWarning и тесты паритета не тронуты. Списки каналов
+ключевой информации не показывают ни на одной платформе. Коммит fefff8f.
 
 ---
 
