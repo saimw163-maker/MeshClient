@@ -35,6 +35,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -175,16 +176,23 @@ fun MeshClientApp() {
     // перекомпоновывает шапку. Чтение session только внутри lambda давало
     // singleton-lambda без подписок — имя не появлялось после подключения.
     val session = MeshtasticService.instance?.session
-    val ownerName = session?.takeIf { it.connected }?.let { s ->
+    // Имя рации показывается всегда, если своя нода известна (раньше —
+    // только при подключении); при потере связи — КРАСНЫМ (индикатор
+    // состояния, запрос 28.12). Скрывается только пока своя нода не
+    // известна (первое подключение). Данные имени берутся из сессии —
+    // при обрыве сессия ноды НЕ очищает (чистятся только при новом
+    // подключении — состояние другой рации не наследуем).
+    val ownerName = session?.let { s ->
         val my = s.node(s.myNodeNum)
         my?.longName?.takeIf { it.isNotBlank() }
             ?: my?.shortName?.takeIf { it.isNotBlank() }
     }
+    val ownerConnected = session?.connected == true
 
     Scaffold(
-        // Шапка вкладок: «MeshClient» + имя владельца своей ноды справа
-        // (после подключения; тот же источник, что у секции «Имя владельца
-        // (set_owner)» в настройках — база узлов). Системный ActionBar
+        // Шапка вкладок: «MeshClient» + имя рации своей ноды справа (тот же
+        // источник, что у секции «Имя владельца (set_owner)» в настройках —
+        // база узлов); при потере связи — красным. Системный ActionBar
         // скрыт (NoActionBar-тема) — у чатов своя шапка с именем ноды.
         topBar = {
             TopAppBar(
@@ -200,6 +208,10 @@ fun MeshClientApp() {
                         Text(
                             name,
                             style = MaterialTheme.typography.titleLarge,
+                            // При подключении цвет не задаём (наследование как
+                            // раньше); при обрыве связи — красный (error)
+                            color = if (ownerConnected) Color.Unspecified
+                            else MaterialTheme.colorScheme.error,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(end = 16.dp).widthIn(max = 160.dp),
