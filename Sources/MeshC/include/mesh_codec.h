@@ -550,7 +550,14 @@ typedef struct {
     /* PositionConfig (config.proto): из config-дампа (FromRadio.config →
        Config{position = 2}) или ответа AdminMessage{get_config_response = 6:
        Config{position}}. has_pos_config — секция получена; UINT32_MAX-
-       сентинелы «поле не передано» (эквивалент 0 при copy-modify-send). */
+       сентинелы «поле не передано» (эквивалент 0 при copy-modify-send).
+
+       Дизайн-трейдoff сентинела (P3-хвост ревью 06, задокументировано):
+       легитимное значение 0xFFFFFFFF (напр. position_flags) на проводе
+       неотличимо от «поле не передано» → JSON опустит ключ → сессия прочтёт
+       0 → copy-modify-send может затереть такой флаг. Принято осознанно:
+       явное presence для всех полей PositionConfig дороже выгоды; реальный
+       0xFFFFFFFF в конфигурации рации не встречается. */
     bool has_pos_config;
     uint32_t pos_cfg_broadcast_secs;           /* 1, UINT32_MAX = не передано */
     bool pos_cfg_smart_enabled;                /* 2 */

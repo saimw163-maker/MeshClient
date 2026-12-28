@@ -569,6 +569,17 @@ size_t meshc_enc_admin_get_module_config(uint8_t *buf, size_t cap,
     /* AdminMessage { get_module_config_request = 7: ModuleConfigType }.
         Ответ рации — ПОЛНАЯ секция модуля в AdminMessage{8: ModuleConfig}
         (handleGetModuleConfig); want_response уже в enc_admin_packet. */
+    /* Валидация module_type (P3-хвост ревью 06): прошивка на неизвестный
+        тип секцию не найдёт → ответа не будет → pending сессии завис бы до
+        таймаута. Отклоняем на энкодере: сессия получает 0 → lastError.
+        Допустимые типы — четыре секции, которые обрабатывает клиент
+        (MESHC_MC_*; proto ModuleConfigType 2/3/5/9). */
+    if (module_type != MESHC_MC_EXTNOTIF_CONFIG
+        && module_type != MESHC_MC_STOREFORWARD_CONFIG
+        && module_type != MESHC_MC_TELEMETRY_CONFIG
+        && module_type != MESHC_MC_NEIGHBORINFO_CONFIG) {
+        return 0;
+    }
     uint8_t admin_buf[16];
     MeshcWriter a;
     meshc_writer_init(&a, admin_buf, sizeof(admin_buf));
@@ -1200,7 +1211,10 @@ static void parse_position_config_body(const uint8_t *msg, size_t len,
             case 1:  evt->pos_cfg_broadcast_secs = (uint32_t)v; break;
             case 2:  evt->pos_cfg_smart_enabled = v != 0; break;
             case 3:  evt->pos_cfg_fixed_position = v != 0;
-                     evt->position_fixed = (int32_t)v; break;
+                     /* bool-поле: нормализуем 0/1 (P3-хвост ревью 06 —
+                        int32-каст uint64 обрезал бы некорректный варинт;
+                        -1 остаётся сентинелом «поле не передано») */
+                     evt->position_fixed = v != 0 ? 1 : 0; break;
             case 4:  evt->pos_cfg_gps_enabled = v != 0; break;
             case 5:  evt->pos_cfg_gps_update_interval = (uint32_t)v; break;
             case 6:  evt->pos_cfg_gps_attempt_time = (uint32_t)v; break;
@@ -1305,6 +1319,11 @@ static void parse_admin_message(const uint8_t *payload, size_t len,
                     if (pp == NULL) return;
                     evt->has_pos_config = true;
                     parse_position_config_body(pp, pn, evt);
+                    /* Дефолт-подстановка как в config-дампе (parse_config,
+                       sawPosition): секция есть, поле 3 не передано →
+                       position_fixed = 0 (иначе admin-путь и дамп-путь
+                       расходились бы: -1 сессия трактует как «нет секции») */
+                    if (evt->position_fixed == -1) evt->position_fixed = 0;
                 } else if (!meshc_reader_skip_field(&c, cw)) {
                     return;
                 }

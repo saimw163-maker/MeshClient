@@ -1554,6 +1554,36 @@ static void test_module_config(void) {
         CHECK(meshc_enc_admin_get_position_config(tiny, sizeof(tiny), PID, MY) == 0,
               "mc get position: переполнение → 0");
     }
+    /* Валидация module_type (P3-хвост ревью 06): неизвестный тип → 0 на
+       энкодере (иначе прошивка не ответила бы и pending сессии вис бы
+       до таймаута); валидные типы 2/3 — golden-байты */
+    {
+        static const uint32_t invalid_types[] = {0, 1, 4, 6, 99};
+        for (size_t i = 0; i < sizeof(invalid_types) / sizeof(invalid_types[0]); i++) {
+            snprintf(name, sizeof(name), "mc get: module_type %u → 0 (отклонён)",
+                     invalid_types[i]);
+            CHECK(meshc_enc_admin_get_module_config(buf, sizeof(buf), PID, MY,
+                                                    invalid_types[i]) == 0, name);
+        }
+        n = meshc_enc_admin_get_module_config(buf, sizeof(buf), PID, MY,
+                                              MESHC_MC_EXTNOTIF_CONFIG);
+        admin = extract_admin_payload(buf, n, &alen);
+        {
+            static const uint8_t golden_en[] = {0x38, 0x02};
+            CHECK(admin != NULL && alen == sizeof(golden_en)
+                  && memcmp(admin, golden_en, alen) == 0,
+                  "mc get extnotif: AdminMessage{7: 2} golden");
+        }
+        n = meshc_enc_admin_get_module_config(buf, sizeof(buf), PID, MY,
+                                              MESHC_MC_STOREFORWARD_CONFIG);
+        admin = extract_admin_payload(buf, n, &alen);
+        {
+            static const uint8_t golden_sf[] = {0x38, 0x03};
+            CHECK(admin != NULL && alen == sizeof(golden_sf)
+                  && memcmp(admin, golden_sf, alen) == 0,
+                  "mc get store_forward: AdminMessage{7: 3} golden");
+        }
+    }
 
     /* ---- 2. Установка: полные секции, proto3 default omission ---- */
     /* TelemetryConfig{device_update_interval=3600, environment_measurement_enabled=true}:
@@ -1835,6 +1865,43 @@ static void test_module_config(void) {
                   "pos decode: config-дамп распознан");
             CHECK(evt.pos_cfg_broadcast_secs == 3600 && evt.pos_cfg_fixed_position
                   && evt.position_fixed == 1, "pos decode: поля PositionConfig (дамп)");
+        }
+        /* P3-хвост ревью 06: дефолт-подстановка position_fixed в admin-пути
+           (секция есть, поле 3 не передано) — паритет с config-дампом */
+        {
+            uint8_t cfg_empty[16];
+            MeshcWriter cw2;
+            meshc_writer_init(&cw2, cfg_empty, sizeof(cfg_empty));
+            meshc_writer_put_message(&cw2, 2, NULL, 0); /* Config{position}: пустая секция */
+            uint8_t adm2[32];
+            MeshcWriter aw2;
+            meshc_writer_init(&aw2, adm2, sizeof(adm2));
+            meshc_writer_put_message(&aw2, 6, cfg_empty, cw2.len);
+            size_t frn2 = build_admin_response(fr, sizeof(fr), adm2, aw2.len);
+            ok = meshc_dec_from_radio(fr, frn2, &evt);
+            CHECK(ok && evt.has_pos_config && evt.position_fixed == 0,
+                  "pos decode: admin-путь, пустая секция → position_fixed = 0 (дефолт)");
+        }
+        /* P3-хвост ревью 06: некорректный варинт bool-поля (2^37) →
+           нормализация 0/1 вместо int32-обрезки */
+        {
+            uint8_t pos_big[16];
+            MeshcWriter pw3;
+            meshc_writer_init(&pw3, pos_big, sizeof(pos_big));
+            meshc_writer_put_tag(&pw3, 3, MESHC_WIRE_VARINT);
+            meshc_writer_put_varint(&pw3, 1ull << 37);
+            uint8_t cfg3[24];
+            MeshcWriter cw3;
+            meshc_writer_init(&cw3, cfg3, sizeof(cfg3));
+            meshc_writer_put_message(&cw3, 2, pos_big, pw3.len);
+            uint8_t adm3[40];
+            MeshcWriter aw3;
+            meshc_writer_init(&aw3, adm3, sizeof(adm3));
+            meshc_writer_put_message(&aw3, 6, cfg3, cw3.len);
+            size_t frn3 = build_admin_response(fr, sizeof(fr), adm3, aw3.len);
+            ok = meshc_dec_from_radio(fr, frn3, &evt);
+            CHECK(ok && evt.pos_cfg_fixed_position && evt.position_fixed == 1,
+                  "pos decode: большой варинт field 3 → position_fixed = 1 (норма)");
         }
     }
 
