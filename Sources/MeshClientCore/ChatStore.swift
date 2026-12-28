@@ -596,6 +596,38 @@ public final class ChatStore {
         for sql in Self.schemaViewsSQL { dbExec(sql) }
     }
 
+    /// Покрытие справочника схемы: таблицы/колонки БЕЗ русского описания в
+    /// schema_docs (пусто — полное покрытие). FTS5-теневые таблицы
+    /// (<имя>_data/_idx/_docsize/_config) исключены — внутреннее устройство
+    /// виртуальной таблицы, не схема пользователя. Публично для проверки
+    /// паритета с Android ChatStoreTest.testSchemaDocsCoverAllTablesAndColumns
+    /// (ревью 28.12: неэкранированные кавычки в schemaDocsSQL обнулили
+    /// справочник на живой БД — тест поймал бы такое и здесь).
+    public func undocumentedSchemaObjects() -> [String] {
+        var docs = Set<String>()
+        dbQuery("SELECT object_name, field_name FROM schema_docs") { stmt in
+            if let o = colText(stmt, 0), let f = colText(stmt, 1) {
+                docs.insert("\(o)\u{1}\(f)")
+            }
+        }
+        var fts: [String] = []
+        dbQuery("SELECT name FROM sqlite_master WHERE sql LIKE '%USING fts5%'") { stmt in
+            if let n = colText(stmt, 0) { fts.append(n) }
+        }
+        var missing: [String] = []
+        dbQuery("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'") { stmt in
+            guard let t = colText(stmt, 0) else { return }
+            if fts.contains(where: { t.hasPrefix($0 + "_") }) { return }
+            if !docs.contains("\(t)\u{1}") { missing.append("\(t) (таблица)") }
+            dbQuery("PRAGMA table_info(\(t))") { s2 in
+                if let c = colText(s2, 1), !docs.contains("\(t)\u{1}\(c)") {
+                    missing.append("\(t).\(c)")
+                }
+            }
+        }
+        return missing
+    }
+
     /// Строки schema_docs — русские описания таблиц и полей.
     private static let schemaDocsSQL = """
         INSERT INTO schema_docs (object_name, field_name, description) VALUES
@@ -676,7 +708,7 @@ public final class ChatStore {
         ('channels','name','Имя канала; пусто — неизвестно.'),
         ('channels','role','Роль канала: 0 — выключен, 1 — основной, 2 — вторичный (ChannelRole).'),
         ('channels','uplink','1 — uplink включён (сообщения уходят в mesh); 0 — выключен.'),
-        ('messages_fts','','Полнотекстовый индекс FTS5 по текстам сообщений (0.13.0 §4): внешняя content-таблица (content='messages'), синхронизируется триггерами; используется глобальным поиском search(); rebuild при миграции v1→v2.'),
+        ('messages_fts','','Полнотекстовый индекс FTS5 по текстам сообщений (0.13.0 §4): внешняя content-таблица (content=''messages''), синхронизируется триггерами; используется глобальным поиском search(); rebuild при миграции v1→v2.'),
         ('messages_fts','text','Текст сообщения (поисковая колонка).'),
         ('messages_fts','conv_key','Ключ чата («node:<номер>» / «chan:<индекс>»); UNINDEXED — не ищется, фильтрует результаты.'),
         ('messages_fts','packet_id','ID пакета Meshtastic; UNINDEXED — не ищется, открывает чат результата.'),

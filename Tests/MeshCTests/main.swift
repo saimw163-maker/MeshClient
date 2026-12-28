@@ -3300,6 +3300,26 @@ runTest("ChatStore (0.13.0 §4/§5): FTS5-поиск + персист телем
     try testChatStoreFtsAndTelemetry()
 }
 
+/// Покрытие справочника схемы: все таблицы/колонки имеют русское описание
+/// (паритет с Android ChatStoreTest.testSchemaDocsCoverAllTablesAndColumns;
+/// ревью 28.12: неэкранированные кавычки в schemaDocsSQL обнулили бы
+/// справочник на живой БД — тест поймал бы такое и здесь).
+func testChatStoreSchemaDocsCoverage() throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("meshctests-docs-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let store = ChatStore(fileURL: tmpDir.appendingPathComponent("chats.json"))
+    store.save(direct: [:], channels: [:], reactions: [:], unread: [:],
+               prefs: NodePrefs()) // инициализация схемы + schema_docs
+    let missing = store.undocumentedSchemaObjects()
+    check(missing.isEmpty,
+          "schema_docs: полное покрытие таблиц/полей (нет описаний: \(missing))")
+}
+runTest("ChatStore: покрытие schema_docs — все таблицы/колонки описаны (паритет с Android)") {
+    try testChatStoreSchemaDocsCoverage()
+}
+
 // ---- MapClustering: сеточная кластеризация карты (ROADMAP 1.0.0 п.7) ----
 // Вектор паритета: Android MapClustererTest.kt — сценарии 1:1.
 
