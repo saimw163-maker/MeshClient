@@ -935,10 +935,13 @@ private fun MessageBubble(
         horizontalAlignment = if (incoming) Alignment.Start else Alignment.End,
     ) {
         if (senderName != null) {
+            // Имя ноды — яркий контрастный шрифт (запрос 28.12): onSurface
+            // + SemiBold + 12.sp (раньше 11.sp secondary — сливалось)
             Text(
                 senderName,
-                fontSize = 11.sp,
-                color = MaterialTheme.colorScheme.secondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 2.dp),
             )
         }
@@ -985,10 +988,14 @@ private fun MessageBubble(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    // Дата/время и хопы — ярче меты (запрос 28.12):
+                    // onSurfaceVariant + Medium + 11.sp (раньше 10.sp
+                    // outline — самый тусклый уровень M3)
                     Text(
                         timeFormat.format(message.date),
-                        fontSize = 10.sp,
-                        color = MaterialTheme.colorScheme.outline,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     // Хопы: на всех сообщениях, где известна дистанция до
                     // второй стороны (входящие — от отправителя, исходящие —
@@ -996,8 +1003,9 @@ private fun MessageBubble(
                     if (hopsAway != null) {
                         Text(
                             "$hopsAway хоп.",
-                            fontSize = 10.sp,
-                            color = MaterialTheme.colorScheme.outline,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     if (!incoming) {

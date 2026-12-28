@@ -478,9 +478,13 @@ struct MessageBubble: View {
             if message.isIncoming { Spacer() }
             VStack(alignment: message.isIncoming ? .leading : .trailing, spacing: 2) {
                 if let senderName, message.isIncoming {
+                    // Имя ноды — яркий контрастный шрифт (запрос 28.12,
+                    // паритет с Android onSurface+SemiBold): .primary +
+                    // semibold + caption (раньше .caption2.bold() .secondary)
                     Text(senderName)
-                        .font(.caption2.bold())
-                        .foregroundStyle(.secondary)
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.primary)
                         .padding(.horizontal, 4)
                 }
                 bubbleContent
@@ -529,8 +533,11 @@ struct MessageBubble: View {
                         statusIcon
                     }
                 }
+                // Мета-строка ярче (запрос 28.12, паритет с Android):
+                // .secondary + medium (раньше .tertiary — самый тусклый)
                 .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .fontWeight(.medium)
+                .foregroundStyle(.secondary)
             }
             if !message.isIncoming { Spacer() }
         }
