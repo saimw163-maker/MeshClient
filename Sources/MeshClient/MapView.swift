@@ -286,29 +286,6 @@ struct MapView: View {
                             : (positionedNodes.isEmpty
                                ? "Нет узлов с позицией"
                                : "Узлов с позицией: \(positionedNodes.count)"))
-        .toolbar {
-            ToolbarItem {
-                Button {
-                    centerOnAll()
-                } label: {
-                    Label("Показать все", systemImage: "scope")
-                }
-                .help("Вписать все узлы с позициями в вид")
-                .disabled(positionedNodes.isEmpty)
-            }
-            // Экспорт позиций нод (0.13.0 §3): GPX/KML для полевых сценариев
-            // (порт Android MapScreen «📤 Позиции»)
-            ToolbarItem {
-                Menu {
-                    Button("GPX (маршрутные точки)") { exportPositions(.gpx) }
-                    Button("KML (Google Earth)") { exportPositions(.kml) }
-                } label: {
-                    Label("Экспорт позиций", systemImage: "square.and.arrow.up")
-                }
-                .help("Экспорт позиций нод с координатами (GPX/KML)")
-                .disabled(allPositionedNodes.isEmpty)
-            }
-        }
         .alert("Ошибка экспорта", isPresented: Binding(
             get: { exportError != nil },
             set: { if !$0 { exportError = nil } }
@@ -318,13 +295,41 @@ struct MapView: View {
             Text(exportError ?? "")
         }
         .overlay(alignment: .topTrailing) {
-            // Режим «В эфире»: фильтр карты по слышимости за последний час
-            Toggle(isOn: $heardOnly) {
-                Label("В эфире", systemImage: "dot.radiowaves.left.and.right")
-                    .font(.caption.weight(.medium))
+            // Действия карты — ОВЕРЛЕЙ, не .toolbar: macOS не рендерит
+            // toolbar вложенного в HSplitView NavigationStack (кнопки
+            // «Показать все» / «Экспорт позиций» были невидимы — ручной
+            // тест 28.12). Оверлей виден всегда (паритет с кнопками
+            // шапки Android MapScreen).
+            VStack(alignment: .trailing, spacing: 8) {
+                // Режим «В эфире»: фильтр карты по слышимости за последний час
+                Toggle(isOn: $heardOnly) {
+                    Label("В эфире", systemImage: "dot.radiowaves.left.and.right")
+                        .font(.caption.weight(.medium))
+                }
+                .toggleStyle(.button)
+                .help("Показывать на карте только ноды, слышанные за последний час; зелёные трассы — от своей ноды к каждой слышимой")
+                // «Показать все» — вписать все ноды с позициями в вид
+                Button {
+                    centerOnAll()
+                } label: {
+                    Label("Показать все", systemImage: "scope")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .help("Вписать все узлы с позициями в вид")
+                .disabled(positionedNodes.isEmpty)
+                // Экспорт позиций нод (0.13.0 §3): GPX/KML для полевых
+                // сценариев (порт Android MapScreen «📤 Позиции»)
+                Menu {
+                    Button("GPX (маршрутные точки)") { exportPositions(.gpx) }
+                    Button("KML (Google Earth)") { exportPositions(.kml) }
+                } label: {
+                    Label("Экспорт позиций", systemImage: "square.and.arrow.up")
+                        .font(.caption.weight(.medium))
+                }
+                .help("Экспорт позиций нод с координатами (GPX/KML)")
+                .disabled(allPositionedNodes.isEmpty)
             }
-            .toggleStyle(.button)
-            .help("Показывать на карте только ноды, слышанные за последний час; зелёные трассы — от своей ноды к каждой слышимой")
             .padding(10)
         }
         .overlay(alignment: .topLeading) {
