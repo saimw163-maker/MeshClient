@@ -1746,6 +1746,30 @@ class SessionPipelineTest {
     }
 
     @Test
+    fun testSessionPreloadedArchiveSkipsStoreLoad() {
+        // Async-старт сервиса (ROADMAP техдолг: «load() при старте вне
+        // main-потока»): стор загружен в потоке mesh-startup, снимок передан
+        // сессии — init сессии не делает I/O. Состояние взято из снимка, а
+        // не из стора (стор здесь ПУСТ: при вызове load() чат был бы пуст)
+        val file = File.createTempFile("preloaded-archive", ".json")
+        file.deleteOnExit()
+        val store = jdbcChatStore(file)
+        val archive = ChatStore.Archive()
+        archive.direct[1234u] = mutableListOf(
+            ChatMessage(packetID = 7u, fromNode = 555u, text = "из снимка",
+                        isIncoming = true),
+        )
+        val session = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            preloadedArchive = archive,
+        )
+        val msgs = session.conversation(1234u)
+        assertEquals(1, msgs.size)
+        assertEquals("из снимка", msgs[0].text)
+    }
+
+    @Test
     fun testIncomingMessageHook() {
         // Хук входящих сообщений (уведомления foreground-сервиса, этап 5)
         session.handleFromRadioBytes(myInfoPacket(7u))

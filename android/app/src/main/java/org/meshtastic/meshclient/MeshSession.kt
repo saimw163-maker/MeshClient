@@ -40,6 +40,12 @@ class MeshSession(
     private val scheduler: DelayScheduler = mainLooperScheduler(),
     /** Часы rate-limitera (S9): инъектируемы для детерминированных JVM-тестов */
     private val rateClock: () -> Long = { System.currentTimeMillis() },
+    /** Снимок архива, загруженный сервисом при старте ВНЕ main-потока:
+        init сессии не делает I/O — состояние восстанавливается из снимка
+        (ROADMAP техдолг: «load() при старте вне main-потока»; async-старт
+        MeshtasticService). null — сессия загружает стор сама (тесты,
+        прямое конструирование). */
+    preloadedArchive: ChatStore.Archive? = null,
 ) {
 
     /** BLE-транспорт (в продакшене — MeshtasticBle; в тестах — fake) */
@@ -327,7 +333,9 @@ class MeshSession(
     init {
         store?.let { s ->
             synchronized(this) {
-                val archive = s.load()
+                // Снимок от сервиса (async-старт) — без I/O в init; иначе
+                // сессия грузит стор сама (тесты, прямое конструирование)
+                val archive = preloadedArchive ?: s.load()
                 conversations.putAll(archive.direct)
                 channelMessages.putAll(archive.channels)
                 reactions.putAll(archive.reactions)

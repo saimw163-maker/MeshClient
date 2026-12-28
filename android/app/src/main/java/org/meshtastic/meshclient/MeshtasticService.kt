@@ -16,6 +16,7 @@ import android.os.Looper
 import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
+import java.util.concurrent.Executors
 
 /**
  * Foreground-сервис Meshtastic (этап 5 Android-порта).
@@ -80,6 +81,31 @@ class MeshtasticService : Service() {
         (дебаунс) записи + закрытие БД (ROADMAP техдолг, ревью 0.11.0 f.4). */
     private var chatStore: ChatStore? = null
 
+    /** Поток старта (ROADMAP техдолг: «load() при старте вне main-потока»):
+        открытие ChatStore + схема + миграции + load() выполняются ЗДЕСЬ —
+        на большой БД main-поток onCreate больше не блокируется записью/
+        чтением истории. Сборка сессии и обвязка BLE — в main-потоке после
+        load (posted). */
+    private val startupExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "mesh-startup").apply { isDaemon = true }
+    }
+
+    /** Quick-reply, полученный до готовности сессии (onStartCommand может
+        прийти раньше завершения старта) — применяется после её создания */
+    private var pendingQuickReply: Intent? = null
+
+    /** Запрос подключения, полученный до готовности сессии (тап UI по
+        найденной рации) — применяется после её создания */
+    private var pendingConnectAddress: String? = null
+
+    /** Сервис уничтожен (onDestroy) — posted-блок async-старта не строит
+        сессию. ВАЖНО: не проверять здесь `instance` — instance присваивается
+        в этом же posted-блоке ПОСЛЕ проверки (уничтожен-до-старта иначе
+        срабатывал бы всегда и сессия не строилась бы никогда — device-баг
+        28.12: UI вис на «Запуск BLE-сервиса…» */
+    @Volatile
+    private var destroyed = false
+
     /** Локатор GPS телефона («GPS телефона для своей ноды», Настройки →
         Координаты); null — GPS выключен. Запускается/останавливается через
         [setPhoneGpsEnabled] */
@@ -98,6 +124,11 @@ class MeshtasticService : Service() {
     private var pollCount = 0
     private val pollRunnable = object : Runnable {
         override fun run() {
+            // Сессия ещё не создана (async-старт) — тик пропускаем
+            if (!this@MeshtasticService::session.isInitialized) {
+                mainHandler.postDelayed(this, 1_000)
+                return
+            }
             bumpUi()  // poll 1с: временные состояния («в эфире»)
             pollCount++
             if (pollCount % 5 == 0) {
@@ -123,69 +154,119 @@ class MeshtasticService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        instance = this
         createNotificationChannels()
 
         ble = MeshtasticBle(this)
-        val store = ChatStore(File(filesDir, "chats.json"))
-        chatStore = store
-        session = MeshSession(
-            transport = MeshSession.Transport { data -> ble.send(data) },
-            store = store,
-        )
-
-        // Уведомления о входящих сообщениях
-        session.onIncomingMessage = { message, _ -> onIncomingMessage(message) }
-        session.onTracerouteFinished = { name, body -> onTracerouteFinished(name, body) }
-        session.onAlert = { name, body, _ -> onNodeAlert(name, body) }
-
-        // Мост UI: любое изменение сессии → bump версии для Compose +
-        // обновление уведомления подключения (заряд рации приходит через
-        // nodeinfo своей ноды ПОСЛЕ подключения — текст обновляется по мере
-        // поступления данных)
-        session.onChange = {
-            bumpUi()
-            refreshConnectionNotification()
-        }
-        mainHandler.postDelayed(pollRunnable, 1_000)
-
-        ble.onFromRadioData = { data -> session.handleFromRadioBytes(data) }
-        ble.onConnectionChanged = { connected ->
-            session.handleConnectionChanged(connected)
-            refreshConnectionNotification()
-        }
-        ble.onError = { message ->
-            Diagnostics.log("service: BLE error: $message")
-            // дублируем в секцию «Устройство и подключение» («Ошибка») —
-            // видно прямо в приложении, не только в уведомлении
-            session.reportExternalError(message)
-            updateServiceNotification("Ошибка BLE: $message")
-        }
-        ble.onStateChanged = { state ->
-            Diagnostics.log("service: BLE state = $state")
-            bumpUi()
-        }
-        // Мгновенный мост сканирования: каждый найденный рации → StateFlow
-        // (список для Compose) + тик (прочие экраны)
+        // Мост сканирования — сразу (discoveredState не зависит от сессии —
+        // список найденных раций виден немедленно); запуск BLE — лёгкий,
+        // без файлового I/O. Подключения до готовности сессии невозможны:
+        // connectTo ставится в очередь, auto-connect — после ready
         ble.onDiscovered = { list ->
             discoveredState.value = list
             bumpUi()
         }
         ble.start()
+        mainHandler.postDelayed(pollRunnable, 1_000)
 
-        // Авто-подключение к последней рации (пережидаем смерть процесса)
-        val lastAddress = prefs.getString(KEY_LAST_ADDRESS, null)
-        if (lastAddress != null) {
-            Diagnostics.log("service: авто-подключение к $lastAddress")
-            ble.connectByAddress(lastAddress)
-        }
-        // GPS телефона для своей ноды: автостарт, если настройка включена
-        // и разрешение на геолокацию выдано (иначе — выключаем)
-        if (session.phoneGpsEnabled) {
-            val hasPerm = checkSelfPermission(
-                android.Manifest.permission.ACCESS_FINE_LOCATION
-            ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-            if (hasPerm) startPhoneGpsLocator() else session.setPhoneGpsEnabled(false)
+        // Старт ВНЕ main-потока (ROADMAP техдолг: «load() при старте вне
+        // main-потока»): открытие ChatStore + схема + миграции + load —
+        // в потоке mesh-startup; сборка сессии и обвязка BLE — в main
+        // после load. `instance` присваивается ТОЛЬКО после готовности
+        // сессии — UI уже гейтится по instance == null («Запуск BLE-сервиса»
+        // в Navigation): async-старт не требует изменений в UI. До ready
+        // сессии нет — данные рации не могут прийти (обвязка BLE ниже).
+        startupExecutor.execute {
+            var store: ChatStore? = null
+            var archive: ChatStore.Archive? = null
+            try {
+                val s = ChatStore(File(filesDir, "chats.json"))
+                store = s
+                archive = s.load() // открытие + схема + миграции + чтение
+            } catch (e: Exception) {
+                // Не удалось открыть БД (битый файл и т.п.): сессия работает
+                // без персиста (деградация) — раньше такое уронило бы
+                // onCreate в main-потоке
+                Diagnostics.log("service: startup: стор не открылся: ${e.message}")
+                store = null
+                archive = null
+            }
+            val finalStore = store
+            val finalArchive = archive
+            mainHandler.post {
+                if (destroyed) {
+                    // Сервис уничтожен до завершения старта — стор закрываем
+                    // здесь (onDestroy его уже не увидит: chatStore не был
+                    // присвоен)
+                    try {
+                        finalStore?.close()
+                    } catch (_: Exception) {
+                    }
+                    return@post
+                }
+                chatStore = finalStore
+                session = MeshSession(
+                    transport = MeshSession.Transport { data -> ble.send(data) },
+                    store = finalStore,
+                    preloadedArchive = finalArchive,
+                )
+                instance = this // UI: сессия готова
+
+                // Уведомления о входящих сообщениях
+                session.onIncomingMessage = { message, _ -> onIncomingMessage(message) }
+                session.onTracerouteFinished = { name, body -> onTracerouteFinished(name, body) }
+                session.onAlert = { name, body, _ -> onNodeAlert(name, body) }
+
+                // Мост UI: любое изменение сессии → bump версии для Compose +
+                // обновление уведомления подключения (заряд рации приходит через
+                // nodeinfo своей ноды ПОСЛЕ подключения — текст обновляется по мере
+                // поступления данных)
+                session.onChange = {
+                    bumpUi()
+                    refreshConnectionNotification()
+                }
+
+                ble.onFromRadioData = { data -> session.handleFromRadioBytes(data) }
+                ble.onConnectionChanged = { connected ->
+                    session.handleConnectionChanged(connected)
+                    refreshConnectionNotification()
+                }
+                ble.onError = { message ->
+                    Diagnostics.log("service: BLE error: $message")
+                    // дублируем в секцию «Устройство и подключение» («Ошибка») —
+                    // видно прямо в приложении, не только в уведомлении
+                    session.reportExternalError(message)
+                    updateServiceNotification("Ошибка BLE: $message")
+                }
+                ble.onStateChanged = { state ->
+                    Diagnostics.log("service: BLE state = $state")
+                    bumpUi()
+                }
+
+                // Авто-подключение к последней рации (пережидаем смерть процесса)
+                val lastAddress = prefs.getString(KEY_LAST_ADDRESS, null)
+                if (lastAddress != null) {
+                    Diagnostics.log("service: авто-подключение к $lastAddress")
+                    ble.connectByAddress(lastAddress)
+                }
+                // GPS телефона для своей ноды: автостарт, если настройка включена
+                // и разрешение на геолокацию выдано (иначе — выключаем)
+                if (session.phoneGpsEnabled) {
+                    val hasPerm = checkSelfPermission(
+                        android.Manifest.permission.ACCESS_FINE_LOCATION
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                    if (hasPerm) startPhoneGpsLocator() else session.setPhoneGpsEnabled(false)
+                }
+
+                // Запросы, полученные до готовности сессии
+                pendingConnectAddress?.let { address ->
+                    pendingConnectAddress = null
+                    connectTo(address)
+                }
+                pendingQuickReply?.let { intent ->
+                    pendingQuickReply = null
+                    handleQuickReply(intent)
+                }
+            }
         }
     }
 
@@ -200,9 +281,15 @@ class MeshtasticService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         Diagnostics.log("service: onDestroy")
+        // Флаг первым: posted-блок async-старта (main-поток) увидит его и
+        // не будет строить сессию уничтоженного сервиса
+        destroyed = true
         mainHandler.removeCallbacks(pollRunnable)
         stopPhoneGpsLocator()
         ble.dispose()
+        // Остановить поток старта: если load ещё идёт — posted-блок увидит
+        // instance !== this и закроет стор сам (chatStore сюда не попал)
+        startupExecutor.shutdown()
         // Закрыть ChatStore: flush отложенной (дебаунс) записи + закрытие БД —
         // последний всплеск событий гарантированно на диске (ROADMAP техдолг,
         // ревью 0.11.0 finding 4: «ChatStore.close()»)
@@ -214,6 +301,11 @@ class MeshtasticService : Service() {
     /** Подключиться к рации по адресу (сохраняет адрес для авто-reconnect) */
     fun connectTo(address: String) {
         prefs.edit().putString(KEY_LAST_ADDRESS, address).apply()
+        if (!this::session.isInitialized) {
+            // Сессия ещё не создана (async-старт) — применяем после ready
+            pendingConnectAddress = address
+            return
+        }
         ble.connectByAddress(address)
     }
 
@@ -222,6 +314,11 @@ class MeshtasticService : Service() {
         сообщение прочитано (порт quickReply macOS UNTextInputNotificationAction) */
     private fun handleQuickReply(intent: Intent) {
         if (intent.action != ACTION_QUICK_REPLY) return
+        if (!this::session.isInitialized) {
+            // Сессия ещё не создана (async-старт) — применяем после ready
+            pendingQuickReply = intent
+            return
+        }
         val results = RemoteInput.getResultsFromIntent(intent) ?: return
         val text = results.getCharSequence(EXTRA_REPLY_TEXT)?.toString()?.trim()
         if (text.isNullOrEmpty()) return

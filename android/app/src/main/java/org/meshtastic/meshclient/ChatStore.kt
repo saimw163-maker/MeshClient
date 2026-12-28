@@ -38,12 +38,26 @@ internal const val HEARD_RETENTION_SEC = 30 * 86400
  * (openAndroidSqlBackend), в JVM-юнит-тестах — sqlite-jdbc (JdbcSqlBackend,
  * test source set). Схема / conv_key / миграция — зеркало macOS ChatStore 1:1.
  */
-class ChatStore(file: File, backend: SqlBackend? = null) {
+class ChatStore(file: File, backendOverride: SqlBackend? = null) {
 
     private val file: File = file
     private val dbFile: File =
         File(file.absoluteFile.parentFile, file.nameWithoutExtension + ".db")
-    private val backend: SqlBackend = backend ?: openAndroidSqlBackend(dbFile)
+
+    /** Бэкенд открывается при первом обращении (ленивое открытие):
+        конструктор ChatStore в onCreate сервиса не должен делать файловый
+        I/O в main-потоке — старт сервиса (открытие + схема + миграции +
+        load) вынесен на отдельный поток (ROADMAP техдолг: «load() при
+        старте вне main-потока»). Тесты передают JdbcSqlBackend явно —
+        для них I/O при конструировании не было и нет. */
+    private val injectedBackend: SqlBackend? = backendOverride
+    @Volatile
+    private var backendRef: SqlBackend? = null
+    private val backend: SqlBackend
+        get() = backendRef ?: synchronized(this) {
+            backendRef
+                ?: (injectedBackend ?: openAndroidSqlBackend(dbFile)).also { backendRef = it }
+        }
 
     // ---- Дебаунс записи (ROADMAP техдолг, ревью 0.11.0 finding 4; паритет
     // с macOS ChatStore: serial-очередь + debounce 0.6 с) ----
@@ -1059,7 +1073,9 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
         }
-        backend.close()
+        // Бэкенд мог не открываться (сервис уничтожен до первого доступа
+        // к БД — ленивое открытие)
+        backendRef?.close()
     }
 
     // ---- Чтение JSON (источник миграции: старый формат chats.json) ----
