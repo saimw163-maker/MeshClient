@@ -16,8 +16,10 @@ import java.io.File
  * Значения строк: Long (INTEGER), Double (REAL), String (TEXT), null (NULL) —
  * единый формат для обоих бэкендов (Android Cursor.getType / JDBC getObject).
  *
- * public — шов торчит в публичном конструкторе ChatStore(file, backend) (тесты
- * передают JdbcSqlBackend); паритет с macOS MeshtasticTransport (public protocol).
+ * public — шов торчит в публичном конструкторе ChatStore(file, backendFactory)
+ * (тесты передают фабрику JdbcSqlBackend — открывается на подготовленном
+ * пути: рабочий файл в режимах шифрования at rest, долг D2); паритет с
+ * macOS MeshtasticTransport (public protocol).
  */
 interface SqlBackend {
     /** Оператор без параметров (DDL, DELETE без WHERE и т.п.). */

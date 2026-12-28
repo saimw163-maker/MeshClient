@@ -132,7 +132,13 @@ public final class ChatStore {
     /// fileURL — переопределение пути (юнит-тесты: временный файл вместо
     /// Application Support); nil — стандартный путь приложения. База SQLite
     /// — chats.db рядом с chats.json.
-    public init(fileURL: URL? = nil) {
+    ///
+    /// Шифрование at rest (долг D2): персистентный chats.db — контейнер
+    /// MCHDBE1; рабочий открытый SQLite — chats.db.work (время работы
+    /// приложения). encryption nil → ChatStore.defaultEncryption (прод —
+    /// .keychain; юнит-тесты выставляют .none один раз при старте).
+    public init(fileURL: URL? = nil, encryption: StoreEncryption? = nil) {
+        self.encryption = encryption ?? ChatStore.defaultEncryption
         if let fileURL {
             self.fileURL = fileURL
             self.dbURL = fileURL.deletingPathExtension().appendingPathExtension("db")
@@ -147,6 +153,30 @@ public final class ChatStore {
         self.fileURL = dir.appendingPathComponent("chats.json")
         self.dbURL = dir.appendingPathComponent("chats.db")
     }
+
+    /// Режим по умолчанию: .keychain (прод). Юнит-тесты (MeshCTests)
+    /// выставляют .none один раз при старте — существующие вызовы
+    /// ChatStore(fileURL:) не трогают; D2-тесты передают .cipher(...) явно.
+    public static var defaultEncryption: StoreEncryption = .keychain
+
+    /// Режим шифрования этого хранилища (долг D2)
+    private let encryption: StoreEncryption
+    /// Рабочий открытый SQLite (chats.db.work) — в режимах шифрования;
+    /// в .none открывается сам dbURL (поведение как до D2)
+    private var workURL: URL {
+        dbURL.appendingPathExtension("work")
+    }
+    /// Путь открытого SQLite (устанавливает prepareDBFile)
+    private var dbOpenPath: URL?
+    /// Активный шир (ключ/.cipher); nil — режим .none или prepare не удался
+    private var activeCipher: DbCipher?
+    /// Шифрование активно: синхронизации контейнера разрешены. false —
+    /// .none или fail-open (миграция на шифрование не удалась — открытый
+    /// файл не шифруем на месте; повтор при следующем запуске)
+    private var encryptionActive = false
+    /// Новая БД: контейнер синхронизировать после установки схемы
+    private var pendingFirstSync = false
+    private let sharedKeychainCipher = KeychainDbCipher()
 
     // MARK: - SQLite helpers (все вызовы — на serial queue)
 
@@ -238,11 +268,15 @@ public final class ChatStore {
     /// Открыть базу + создать схему (идемпотентно)
     private func ensureDB() -> Bool {
         if db != nil { return true }
+        // Шифрование at rest (долг D2): подготовить файл (дешифровка/миграция/
+        // новый) до открытия SQLite. Ошибка — false (load() ставит loadFailed:
+        // запись пропускается, данные на диске целы)
+        guard prepareDBFile() else { return false }
         var handle: OpaquePointer?
-        guard sqlite3_open_v2(dbURL.path, &handle,
+        guard sqlite3_open_v2(dbOpenPath?.path ?? dbURL.path, &handle,
                               SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX,
                               nil) == SQLITE_OK, let handle else {
-            Diagnostics.log("ChatStore: не удалось открыть БД \(dbURL.path)")
+            Diagnostics.log("ChatStore: не удалось открыть БД \(dbOpenPath?.path ?? dbURL.path)")
             sqlite3_close(handle)
             return false
         }
@@ -288,7 +322,103 @@ public final class ChatStore {
         for sql in schema where !dbExec(sql) { return false }
         guard migrateIfNeeded() else { return false }
         installSchemaDocs()
+        // Новая зашифрованная БД: контейнер — сразу (и до первого сообщения)
+        if pendingFirstSync {
+            pendingFirstSync = false
+            syncContainerLocked()
+        }
         return true
+    }
+
+    // MARK: - Шифрование at rest (долг D2)
+
+    /// Подготовка файла БД перед открытием (вызывается из ensureDB на serial
+    /// очереди — до первого SQLite-оператора):
+    /// - .none — открываем dbURL как раньше (чистый SQLite, поведение до D2);
+    /// - контейнер MCHDBE1 есть — дешифруем в рабочий файл (атомарно);
+    /// - открытый legacy-файл — миграция: контейнер (с верификацией) вместо
+    ///   открытого файла, открытые байты в рабочий файл; сбой шифра/ключа —
+    ///   fail-open (открытый файл как раньше; миграция повторится);
+    /// - файла нет — новая БД: рабочий файл создаст SQLite, контейнер
+    ///   синхронизируется после установки схемы (pendingFirstSync).
+    /// Ошибка дешифровки/нераспознанный файл — false: ensureDB не откроет БД,
+    /// load() поставит loadFailed (защита от потери данных — save пропускается).
+    private func prepareDBFile() -> Bool {
+        if dbOpenPath != nil { return true } // уже подготовлено (идемпотентно;
+        // ensureDB зовётся многократно; неудача — повтор при след. load())
+        switch encryption {
+        case .none:
+            dbOpenPath = dbURL
+            return true
+        case .keychain:
+            activeCipher = sharedKeychainCipher
+        case .cipher(let cipher):
+            activeCipher = cipher
+        }
+        guard let cipher = activeCipher else { return false }
+        encryptionActive = true
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: dbURL.path),
+           let data = try? Data(contentsOf: dbURL) {
+            if DbContainer.isContainer(data) {
+                do {
+                    let plain = try cipher.decrypt(data)
+                    try plain.write(to: workURL, options: .atomic)
+                    dbOpenPath = workURL
+                    return true
+                } catch {
+                    Diagnostics.log("ChatStore: дешифровка БД не удалась — \(error) (данные на диске целы; запись пропускается до починки)")
+                    return false
+                }
+            } else if DbContainer.isPlaintextSqlite(data) {
+                do {
+                    let container = try cipher.encrypt(data)
+                    // Верификация миграции: дешифровка контейнера == открытые байты
+                    guard try cipher.decrypt(container) == data else {
+                        throw DbCipherError.authenticationFailed
+                    }
+                    try container.write(to: dbURL, options: .atomic)
+                    try data.write(to: workURL, options: .atomic)
+                    dbOpenPath = workURL
+                    Diagnostics.log("ChatStore: открытая БД мигрирована в зашифрованный контейнер \(dbURL.lastPathComponent)")
+                    return true
+                } catch {
+                    // Fail-open: ключ/шир недоступен — работаем с открытым
+                    // файлом как раньше; синхронизации отключены (открытый
+                    // файл не шифруем на месте); миграция — при след. запуске
+                    Diagnostics.log("ChatStore: миграция на шифрование не удалась — \(error); работаем открытым файлом до починки")
+                    encryptionActive = false
+                    activeCipher = nil
+                    dbOpenPath = dbURL
+                    return true
+                }
+            } else {
+                Diagnostics.log("ChatStore: файл БД не распознан (ни контейнер MCHDBE1, ни открытый SQLite) — БД не открыта")
+                return false
+            }
+        }
+        // Файла нет — новая БД (рабочий файл создаст SQLite)
+        dbOpenPath = workURL
+        pendingFirstSync = true
+        return true
+    }
+
+    /// Синхронизация рабочего файла в персистентный контейнер (долг D2):
+    /// после каждой точки записи (полная замена истории, телеметрия,
+    /// heard-events, закрытие). Best-effort: ошибка — лог (контейнер
+    /// отстаёт; рабочий открытый файл и память сессии — источник истины,
+    /// данные не теряются). В .none/fail-open-режиме — no-op.
+    private func syncContainerLocked() {
+        guard encryptionActive, let cipher = activeCipher,
+              let openPath = dbOpenPath,
+              let plain = try? Data(contentsOf: openPath) else { return }
+        do {
+            let container = try cipher.encrypt(plain)
+            try container.write(to: dbURL, options: .atomic)
+        } catch {
+            Diagnostics.log("ChatStore: синхронизация контейнера не удалась — \(error)")
+        }
     }
 
     // MARK: - Миграции схемы (якорь user_version; ревью 0.11.0 finding 5)
@@ -497,6 +627,9 @@ public final class ChatStore {
                 bindInt(stmt, 3, rssi.flatMap { Int64($0) })
                 bindDouble(stmt, 4, snr)
             }
+            // Долг D2: контейнер синхронизируется (heard-events — редкие,
+            // даунсемплинг ≤1/10 мин на ноду)
+            syncContainerLocked()
         }
     }
 
@@ -570,6 +703,9 @@ public final class ChatStore {
         queue.async { [weak self] in
             guard let self, self.ensureDB() else { return }
             self.insertTelemetryLocked(s)
+            // Долг D2: контейнер синхронизируется (телеметрия — пакеты рации,
+            // не горячий путь)
+            self.syncContainerLocked()
         }
     }
 
@@ -1109,6 +1245,8 @@ public final class ChatStore {
         }
         if ok {
             dbExec("COMMIT")
+            // Долг D2: контейнер синхронизируется после каждой записи
+            syncContainerLocked()
         } else {
             dbExec("ROLLBACK")
         }

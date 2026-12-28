@@ -38,7 +38,11 @@ internal const val HEARD_RETENTION_SEC = 30 * 86400
  * (openAndroidSqlBackend), в JVM-юнит-тестах — sqlite-jdbc (JdbcSqlBackend,
  * test source set). Схема / conv_key / миграция — зеркало macOS ChatStore 1:1.
  */
-class ChatStore(file: File, backendOverride: SqlBackend? = null) {
+class ChatStore(
+    file: File,
+    backendFactory: ((File) -> SqlBackend)? = null,
+    encryption: StoreEncryption = defaultEncryption,
+) {
 
     private val file: File = file
     private val dbFile: File =
@@ -48,16 +52,40 @@ class ChatStore(file: File, backendOverride: SqlBackend? = null) {
         конструктор ChatStore в onCreate сервиса не должен делать файловый
         I/O в main-потоке — старт сервиса (открытие + схема + миграции +
         load) вынесен на отдельный поток (ROADMAP техдолг: «load() при
-        старте вне main-потока»). Тесты передают JdbcSqlBackend явно —
-        для них I/O при конструировании не было и нет. */
-    private val injectedBackend: SqlBackend? = backendOverride
+        старте вне main-потока»). Тесты передают фабрику JdbcSqlBackend —
+        она открывается на ПОДГОТОВЛЕННОМ пути (после prepareDbFile:
+        рабочий файл в режимах шифрования), для них I/O при конструировании
+        не было и нет. */
+    private val injectedFactory: ((File) -> SqlBackend)? = backendFactory
     @Volatile
     private var backendRef: SqlBackend? = null
+
+    /** Путь открытого SQLite: в режимах шифрования — рабочий файл
+        (dbFile.work, открытый на время работы приложения), в None — сам
+        dbFile (поведение как до D2). Устанавливает prepareDbFile. */
+    @Volatile
+    private var dbPath: File? = null
     private val backend: SqlBackend
         get() = backendRef ?: synchronized(this) {
-            backendRef
-                ?: (injectedBackend ?: openAndroidSqlBackend(dbFile)).also { backendRef = it }
+            backendRef ?: run {
+                val path = dbPath ?: dbFile
+                (injectedFactory?.invoke(path) ?: openAndroidSqlBackend(path))
+                    .also { backendRef = it }
+            }
         }
+
+    /** Режим шифрования at rest (долг D2; дефолт — companion) */
+    private val storeEncryption: StoreEncryption = encryption
+    /** Активный шир (None/fail-open — null; синхронизации no-op) */
+    private var activeCipher: DbCipher? = null
+    /** Шифрование активно: синхронизации контейнера разрешены */
+    private var encryptionActive = false
+    /** Новая БД: контейнер синхронизировать после установки схемы */
+    private var pendingFirstSync = false
+
+    /** Рабочий открытый SQLite (chats.db.work) — в режимах шифрования */
+    private val workFile: File
+        get() = File(dbFile.absoluteFile.parentFile, dbFile.name + ".work")
 
     // ---- Дебаунс записи (ROADMAP техдолг, ревью 0.11.0 finding 4; паритет
     // с macOS ChatStore: serial-очередь + debounce 0.6 с) ----
@@ -161,8 +189,12 @@ class ChatStore(file: File, backendOverride: SqlBackend? = null) {
      *  v5 — heard-events: время ↔ активность видимых нод. */
     private val schemaVersion = 5
 
-    private fun ensureSchema() {
-        if (schemaInstalled) return
+    private fun ensureSchema(): Boolean {
+        if (schemaInstalled) return true
+        // Шифрование at rest (долг D2): подготовить файл (дешифровка/
+        // миграция/новый) до первого SQLite-оператора. Ошибка — false:
+        // БД не открыта, load() ставит loadFailed (защита от потери данных)
+        if (!prepareDbFile()) return false
         backend.exec(
             "CREATE TABLE IF NOT EXISTS messages (" +
                 "id INTEGER PRIMARY KEY AUTOINCREMENT, conv_key TEXT NOT NULL, " +
@@ -193,7 +225,114 @@ class ChatStore(file: File, backendOverride: SqlBackend? = null) {
                 "alt INTEGER, last_heard TEXT)")
         installSchemaDocs()
         migrateIfNeeded()
+        // Новая зашифрованная БД: контейнер — сразу (и до первого сообщения)
+        if (pendingFirstSync) {
+            pendingFirstSync = false
+            syncContainer()
+        }
         schemaInstalled = true
+        return true
+    }
+
+    /**
+     * Подготовка файла БД перед открытием (шифрование at rest, долг D2;
+     * паритет с macOS ChatStore.prepareDBFile):
+     * - None — открываем dbFile как раньше (чистый SQLite, поведение до D2);
+     * - контейнер MCHDBE1 есть — дешифруем в рабочий файл (атомарно);
+     * - открытый legacy-файл — миграция: контейнер (с верификацией) вместо
+     *   открытого файла, открытые байты в рабочий файл; сбой шифра/ключа —
+     *   fail-open (открытый файл как раньше; синхронизации отключены,
+     *   миграция повторится при следующем запуске);
+     * - файла нет — новая БД: рабочий файл создаст SQLite, контейнер
+     *   синхронизируется после установки схемы (pendingFirstSync).
+     * Ошибка дешифровки/нераспознанный файл — false: БД не открыта,
+     * load() ставит loadFailed (защита от потери данных — save пропускается).
+     */
+    private fun prepareDbFile(): Boolean {
+        if (dbPath != null) return true // уже подготовлено (идемпотентно)
+        val cipher: DbCipher = when (val enc = storeEncryption) {
+            is StoreEncryption.KeyStore -> AndroidKeyStoreDbCipher()
+            is StoreEncryption.Cipher -> enc.cipher
+            is StoreEncryption.None -> {
+                dbPath = dbFile
+                return true
+            }
+        }
+        activeCipher = cipher
+        encryptionActive = true
+        if (dbFile.exists()) {
+            val data = try {
+                dbFile.readBytes()
+            } catch (e: Exception) {
+                Diagnostics.log("ChatStore: файл БД не читается — ${e.message}")
+                return false
+            }
+            when {
+                DbContainer.isContainer(data) -> {
+                    return try {
+                        val plain = cipher.decrypt(data)
+                        workFile.writeAtomicBytes(plain)
+                        dbPath = workFile
+                        true
+                    } catch (e: Exception) {
+                        Diagnostics.log("ChatStore: дешифровка БД не удалась — ${e.message} (данные на диске целы; запись пропускается до починки)")
+                        false
+                    }
+                }
+                DbContainer.isPlaintextSqlite(data) -> {
+                    return try {
+                        val container = cipher.encrypt(data)
+                        // Верификация миграции: дешифровка контейнера == открытые байты
+                        if (!cipher.decrypt(container).contentEquals(data)) {
+                            throw DbCipherException("верификация миграции не прошла")
+                        }
+                        dbFile.writeAtomicBytes(container)
+                        workFile.writeAtomicBytes(data)
+                        dbPath = workFile
+                        Diagnostics.log("ChatStore: открытая БД мигрирована в зашифрованный контейнер ${dbFile.name}")
+                        true
+                    } catch (e: Exception) {
+                        // Fail-open: открытый файл как раньше; синхронизации
+                        // отключены (открытый файл не шифруем на месте);
+                        // миграция — при следующем запуске
+                        Diagnostics.log("ChatStore: миграция на шифрование не удалась — ${e.message}; работаем открытым файлом до починки")
+                        encryptionActive = false
+                        activeCipher = null
+                        dbPath = dbFile
+                        true
+                    }
+                }
+                else -> {
+                    Diagnostics.log("ChatStore: файл БД не распознан (ни контейнер MCHDBE1, ни открытый SQLite) — БД не открыта")
+                    false
+                }
+            }
+        }
+        // Файла нет — новая БД (рабочий файл создаст SQLite)
+        dbPath = workFile
+        pendingFirstSync = true
+        return true
+    }
+
+    /**
+     * Синхронизация рабочего файла в персистентный контейнер (долг D2;
+     * паритет с macOS syncContainerLocked): после каждой точки записи
+     * (полная замена истории, телеметрия, heard-events, закрытие).
+     * Best-effort: ошибка — лог (контейнер отстаёт; открытый рабочий файл
+     * и память сессии — источник истины, данные не теряются). В None/
+     * fail-open-режиме — no-op.
+     */
+    private fun syncContainer() {
+        if (!encryptionActive) return
+        val cipher = activeCipher ?: return
+        val openPath = dbPath ?: return
+        try {
+            val plain = openPath.readBytes()
+            val container = cipher.encrypt(plain)
+            dbFile.writeAtomicBytes(container)
+        } catch (e: Exception) {
+            Diagnostics.log("ChatStore: синхронизация контейнера не удалась — ${e.message}")
+        }
     }
 
     /** FTS5 доступна (проба при каждом старте: minSdk 26 — на Android 8.0
@@ -309,11 +448,14 @@ class ChatStore(file: File, backendOverride: SqlBackend? = null) {
     fun addHeardEvent(nodeNum: UInt, tsSec: Long, rssi: Int? = null, snr: Double? = null) {
         if (closed) return
         try {
-            ensureSchema()
+            if (!ensureSchema()) return
             backend.run(
                 "INSERT OR IGNORE INTO node_heard_events (node_num, ts, rssi, snr) " +
                     "VALUES (?,?,?,?)",
                 listOf(nodeNum.toLong(), tsSec, rssi?.toLong(), snr))
+            // Долг D2: контейнер синхронизируется (heard-events — редкие,
+            // даунсемплинг ≤1/10 мин на ноду)
+            syncContainer()
         } catch (e: Exception) {
             Diagnostics.log("ChatStore: addHeardEvent error: ${e.message}")
         }
@@ -321,7 +463,7 @@ class ChatStore(file: File, backendOverride: SqlBackend? = null) {
 
     /** heard-события (свежие первыми); nodeNum == null — все ноды. */
     fun heardEvents(nodeNum: UInt? = null, limit: Int = 100): List<HeardEvent> {
-        ensureSchema()
+        if (!ensureSchema()) return emptyList()
         val result = mutableListOf<HeardEvent>()
         val sql = if (nodeNum != null) {
             "SELECT node_num, ts, rssi, snr FROM node_heard_events " +
@@ -359,7 +501,7 @@ class ChatStore(file: File, backendOverride: SqlBackend? = null) {
     /** Поиск по всем чатам и каналам (FTS5; без FTS5 — LIKE, паритет с
      *  macOS). Запрос: токены кавычкируются и трактуются как префиксы. */
     fun search(query: String, limit: Int = 50): List<SearchHit> {
-        ensureSchema()
+        if (!ensureSchema()) return emptyList()
         val tokens = query.split(Regex("\\s+")).filter { it.isNotEmpty() }
         if (tokens.isEmpty()) return emptyList()
         val hits = mutableListOf<SearchHit>()
@@ -427,7 +569,7 @@ class ChatStore(file: File, backendOverride: SqlBackend? = null) {
 
     /** Вставка образца телеметрии (ретенция per-node — самые свежие N). */
     fun addTelemetrySample(s: TelemetrySample) {
-        ensureSchema()
+        if (!ensureSchema()) return
         backend.run(
             "INSERT INTO telemetry_samples (node_num, ts, kind, battery, voltage, " +
                 "env_voltage, channel_utilization, air_util_tx, uptime_seconds, " +
@@ -449,11 +591,14 @@ class ChatStore(file: File, backendOverride: SqlBackend? = null) {
                 "ORDER BY ts DESC, id DESC LIMIT ?)",
             listOf(s.nodeNum.toLong(), s.nodeNum.toLong(),
                 telemetryRetentionPerNode.toLong()))
+        // Долг D2: контейнер синхронизируется (телеметрия — пакеты рации,
+        // не горячий путь)
+        syncContainer()
     }
 
     /** Samples ноды (свежие первыми) — для графиков (0.14?) и тестов. */
     fun telemetrySamples(nodeNum: UInt, limit: Int = 500): List<TelemetrySample> {
-        ensureSchema()
+        if (!ensureSchema()) return emptyList()
         val out = mutableListOf<TelemetrySample>()
         backend.query(
             "SELECT node_num, ts, kind, battery, voltage, env_voltage, " +
@@ -522,6 +667,11 @@ class ChatStore(file: File, backendOverride: SqlBackend? = null) {
     }
 
     private companion object {
+        /** Режим шифрования at rest по умолчанию (долг D2): KeyStore (прод).
+            Юнит-тесты: jdbcChatStore передаёт None явно; D2-тесты —
+            Cipher(TestDbCipher()). */
+        var defaultEncryption: StoreEncryption = StoreEncryption.KeyStore
+
         /** Окно дебаунса scheduleSave (паритет с macOS ChatStore — 0.6 с). */
         const val PERSIST_DEBOUNCE_MS = 600L
 
@@ -980,7 +1130,12 @@ class ChatStore(file: File, backendOverride: SqlBackend? = null) {
 
     fun load(): Archive {
         return try {
-            ensureSchema()
+            if (!ensureSchema()) {
+                // БД не открыта (дешифровка/распознавание — долг D2):
+                // loadFailed — save пропускается, данные на диске целы
+                loadFailed = true
+                return Archive()
+            }
             migrateFromJsonIfNeeded()
             val archive = readArchive()
             loadFailed = false
@@ -1004,8 +1159,10 @@ class ChatStore(file: File, backendOverride: SqlBackend? = null) {
         (scheduleSave → writePending) вызывает её из потока chatstore-write. */
     private fun saveInternal(archive: Archive) {
         try {
-            ensureSchema()
+            if (!ensureSchema()) return
             backend.transaction { writeAll(archive) }
+            // Долг D2: контейнер синхронизируется после каждой записи
+            syncContainer()
         } catch (e: Exception) {
             Diagnostics.log("ChatStore: save error: ${e.message}")
         }
@@ -1073,6 +1230,9 @@ class ChatStore(file: File, backendOverride: SqlBackend? = null) {
         } catch (e: InterruptedException) {
             Thread.currentThread().interrupt()
         }
+        // Долг D2: последняя синхронизация контейнера (best-effort — если
+        // рабочий файл менялся после последней точки записи)
+        syncContainer()
         // Бэкенд мог не открываться (сервис уничтожен до первого доступа
         // к БД — ленивое открытие)
         backendRef?.close()

@@ -3,6 +3,10 @@ import MeshC
 import MeshCEmulator
 import MeshClientCore
 
+// Паритет-харнесс: БД без шифрования at rest (долг D2) — харнесс герметичен
+// (Keychain в прогоне не нужен); прод-путь — .keychain (дефолт ChatStore)
+ChatStore.defaultEncryption = .none
+
 // MARK: - Паритет-харнесс macOS (волна 1: docs/analysis/09 §3.1.4)
 
 /// Прогоняет сценарии Tests/Scenarios/*.json через MeshSession.swift

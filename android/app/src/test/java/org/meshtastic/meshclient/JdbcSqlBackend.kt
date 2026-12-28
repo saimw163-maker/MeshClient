@@ -100,6 +100,9 @@ internal class JdbcSqlBackend(private val conn: java.sql.Connection) : SqlBacken
  * Путь к БД — зеркало прод-вывода в ChatStore (chats.json → chats.db рядом).
  */
 internal fun jdbcChatStore(jsonFile: File): ChatStore {
-    val dbFile = File(jsonFile.absoluteFile.parentFile, jsonFile.nameWithoutExtension + ".db")
-    return ChatStore(jsonFile, JdbcSqlBackend.open(dbFile))
+    // Юнит-тесты: БД без шифрования at rest (долг D2) — поведение как до D2
+    // (AndroidKeyStore в JVM-тестах недоступен); D2-тесты передают
+    // StoreEncryption.Cipher(TestDbCipher()) явно. Фабрика открывается на
+    // подготовленном пути ChatStore (после prepareDbFile)
+    return ChatStore(jsonFile, { JdbcSqlBackend.open(it) }, StoreEncryption.None)
 }

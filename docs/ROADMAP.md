@@ -288,6 +288,50 @@ exclamationmark.triangle.fill в toolbar (GroupChatView.swift) — правил�
 
 ---
 
+## 0.14.0 — «Хвосты ревью и долга» (реализован, 28.12; готов к релизу)
+
+Закрытие «хвостов ревью и долга»: P2/P3-хвост ревью кода (06), техдолг
+(08: C9-таймауты set, D2-шифрование at rest, Android ChatStore-поток) +
+вынутый вперёд пункт async-старта. Правило паритета и соглашение
+внедрения — как всегда. Доработка MCP приостановлена по решению
+владельца (фаза 1 реализована; см. «MCP» ниже).
+
+### Выполнено
+
+| # | Пункт | Статус |
+|---|---|---|
+| 1 | **Таймауты set-операций** (canned/модули, 10 с — ревью 06 P3 / техдолг C9): при потере ACK busy не виснет — статус «нет подтверждения сохранения (ACK не пришёл)» (рация могла применить set); ACK/NAK и обрыв отменяют таймер; canceller через SessionScheduler/DelayScheduler (шов B8). Тесты: MeshCTests B8-4/B8-5 (ManualScheduler), Android SessionPipelineTest (+2) и ModuleConfigPipelineTest (+2, ManualScheduler в файле) | ✅ |
+| 2 | **Гейт ADMIN_APP — late-ответы** (A7/P3): PositionConfig из config-дампа не снимает pending position-get (флаг fromDump — дамп не ответ на get; кэш обновляется, данные валидны); canned-ответ без pending get — явный лог «запоздалый» (кэш обновляется). Корреляция payload-ответов по packet_id невозможна (AdminMessage{6/11} не несёт request_id) — гонка A-during-B задокументирована как дизайн-трейдoff (impact ограничен: данные кэша валидны, busy снимается раньше таймаута) | ✅ |
+| 3 | **MeshC** (P3-хвост): `meshc_enc_admin_get_module_config` — валидация module_type {2,3,5,9} (неизвестный тип → 0 на энкодере: прошивка не ответила бы, pending вис бы до таймаута; golden-тесты); `position_fixed` — нормализация 0/1 вместо int32-каста + дефолт-подстановка в admin-пути (секция есть, поле 3 не передано → 0 — паритет с config-дампом); коллизия сентинела UINT32_MAX задокументирована (mesh_codec.h). C-тесты +3 сценария | ✅ |
+| 4 | **P3-полировка**: легенда «Маршрут: прямая связь» больше не мертва — требование бейджа убрано (MapView/MapScreen), прямой маршрут рисуется трассой; + оверлей легенды на Android (TraceRoutePath.legend не вызывалась — паритет с macOS); Android ⚡/📍/☺ — disabled при отключении (паритет macOS) + TalkBack-описания; кнопка canned «Обновить с рации» (паритет текстов); pendingExport сбрасывается после SAF-отмены (не «залипает»); гигиена подписи: `codesign --verify --strict` в sign_app.sh (сборка падает на невалидной подписи), валидация MESHC_SIGN_IDENTITY (инъекция в openssl.cnf), кавычки в печатаемой sudo-команде, подсказка unlock-keychain, `*.pem` в .gitignore, CONTRIBUTING — срок жизни сертификата/сброс keychain/TCC | ✅ |
+| 5 | **Android ChatStore — открытие вне main-потока** (техдолг 08 + async-старт сервиса): ленивое открытие бэкенда (конструктор ChatStore — без файлового I/O) + старт сервиса в потоке mesh-startup (открытие + схема + миграции + load); сессия собирается с `preloadedArchive` — init без I/O; шов тестов ChatStore(file, backendFactory) — фабрика открывается на подготовленном пути; `instance` присваивается только после готовности сессии (UI уже гейтится по нему — «Запуск BLE-сервиса», изменений в UI нет); poll/quick-reply/connect гейтятся до ready (quick-reply и connect — в очередь); сбой открытия БД — деградированная сессия без персиста (раньше уронило бы onCreate в main). Тест: testSessionPreloadedArchiveSkipsStoreLoad | ✅ |
+| 6 | **D2 — шифрование истории at rest** (техдолг 08/D2): chats.db — контейнер MCHDBE1 (magic(7) + nonce(12) + AES-256-GCM файла); ключ — Keychain (macOS) / AndroidKeyStore (Android, неэкспортируемый; вместо androidx EncryptedFile — без новой зависимости, тот же формат); открытый SQLite — рабочий файл chats.db.work (время работы приложения; трейдoff без SQLCipher — задокументирован); синхронизация контейнера после каждой записи (полная замена, телеметрия, heard-events, закрытие/close); одноразовая миграция открытой БД с верификацией; чужой ключ/битый тег — fail-closed (loadFailed: чтение пустое, запись пропускается — данные целы); сбой миграции — fail-open (открытый файл как раньше, повтор при след. запуске); golden-вектор формата — побайтовый паритет macOS ↔ Android. Device-находки (M32, 28.12): AndroidKeyStore **не разрешает caller-provided IV** в ENCRYPT_MODE («Caller-provided IV not permitted») — IV генерирует keystore (init без GCMParameterSpec, cipher.iv после doFinal), раскладка контейнера не меняется, дешифровка с сохранённым IV разрешена; провайдер «AndroidKeyStore» **не предоставляет сервис Cipher** («does not provide AES/GCM/NoPadding») — Cipher берётся провайдером по умолчанию (делегирование keystore-ключу). Тесты: MeshCTests D2 (контейнер/round-trip/миграция/fail-closed/golden) + Android DbCipherTest (1:1); AndroidKeyStore — device-верификация (в JVM недоступен — TestDbCipher) | ✅ |
+
+Тесты на 28.12: C-ядро 800k+ / MeshCTests 1 200 822 / Android 152 /
+паритет — все зелёные.
+
+### P3-хвост — осознанно не вошло (выборочно)
+
+Пересчёт computed-свойств MapView (микрооптимизация); UTF-8-обрезка
+canned в copy_str на 511 B (недостижимо штатно); паттерн Kotlin
+Assume.assumeTrue без dylib (existing-конвенция); топбар чата 5 иконок
+(дизайн); версия-параметр секций (безвреден); Toast показывает
+предложенное имя вместо uri (suggestedFilename — предложение, реальное
+имя зависит от провайдера); ⚠️ «дёргает refresh при пустом списке» (macOS) —
+загрузка по требованию оставлена (ограничена новым таймаутом set/get).
+
+### MCP (приостановлен по решению владельца)
+
+Фаза 1 реализована (`tools/mcp-meshclient/` — Kotlin/JVM, MCP SDK 0.17.0,
+9 read-инструментов + 2 ресурса; docs/analysis/10). **Важно после D2**:
+chats.db — контейнер MCHDBE1 — серверу фазы 1 нужно обновление (читать
+chats.db.work при работающем приложении либо добавить поддержку
+шифратора; формат/ключи — см. DbCipher.swift/DbCipher.kt). Фазы 2–3
+(WAL-миграция, write-инструменты через приложение) — отложены вместе с
+разработкой MCP.
+
+---
+
 ## 1.0.0 — «Платформа»
 
 | # | Фича | Что даёт | Компоненты | Объём |
@@ -307,7 +351,10 @@ exclamationmark.triangle.fill в toolbar (GroupChatView.swift) — правил�
 
 - **PKC: secure-каналы и защищённый admin** — curve25519 + AES, верификация
   ключей, публичные ключи нод в UI; самая тяжёлая часть — L.
-- **Шифрование истории at rest**: Keychain (macOS) / EncryptedFile (Android) — S–M.
+- ~~**Шифрование истории at rest**: Keychain (macOS) / EncryptedFile
+  (Android) — S–M.~~ ✅ 28.12 (0.14.0, п.6 таблицы выше: MCHDBE1-контейнер
+  AES-256-GCM, Keychain/AndroidKeyStore; вместо EncryptedFile — прямой
+  AndroidKeyStore без новой зависимости, формат контейнера общий).
 - **Экспорт/импорт конфигурации рации** (`backup/restore/remove_backup_preferences`) — M.
 - **Lockdown / пароль рации** (`lockdown_auth`, `lock_now`) — M.
 

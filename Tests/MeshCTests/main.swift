@@ -6,6 +6,13 @@ import MeshC
 import MeshClientCore
 import MeshtasticProto
 import SwiftProtobuf
+import CryptoKit
+
+// Юнит-тесты: БД без шифрования at rest (долг D2) — поведение как до D2
+// (Keychain в тест-процессе недоступен/недетерминирован). D2-тесты
+// контейнера передают encryption: .cipher(TestDbCipher(...)) явно.
+// Прод-путь (MeshSession → ChatStore()) — .keychain (дефолт).
+ChatStore.defaultEncryption = .none
 
 // ---- Мини-харнес ----
 
@@ -3407,6 +3414,167 @@ func testChatStoreHeardEvents() throws {
 }
 runTest("ChatStore: heard-events — время ↔ активность нод (паритет с Android)") {
     try testChatStoreHeardEvents()
+}
+
+// ---- Шифрование БД at rest (долг D2) ----
+// Контейнер MCHDBE1: magic(7) + nonce(12) + AES-256-GCM(файл). Вектор
+// паритета: Android DbCipherTest/ChatStoreTest — golden-вектор формата
+// (ключ 0x01×32, nonce 0x02×12, «GoldenVector») и сценарии 1:1.
+
+/// Golden-вектор формата контейнера (побайтовый паритет macOS ↔ Android):
+/// ключ 0x01×32, nonce 0x02×12, открытый текст "GoldenVector"
+let dbGoldenHex = "4d43484442453102020202020202020202020240b9a52d2f399798b0b8d3ba061bc6cf6ffb07c3adf14c0d89d5338e"
+
+func dataFromHex(_ hex: String) -> Data {
+    var data = Data(capacity: hex.count / 2)
+    var i = hex.startIndex
+    while i < hex.endIndex {
+        let next = hex.index(i, offsetBy: 2)
+        data.append(UInt8(hex[i..<next], radix: 16)!)
+        i = next
+    }
+    return data
+}
+
+func testDbContainerRoundTrip() throws {
+    let cipher = TestDbCipher()
+    let plain = Data("MeshClient chats.db — тест контейнера".utf8)
+    let container = try cipher.encrypt(plain)
+    check(DbContainer.isContainer(container), "D2: контейнер распознан по магии")
+    check(!DbContainer.isPlaintextSqlite(container), "D2: контейнер — не открытый SQLite")
+    check(try cipher.decrypt(container) == plain, "D2: round-trip шифр→дешифр")
+    // Чужой ключ — аутентификация не проходит
+    let other = TestDbCipher()
+    do {
+        _ = try other.decrypt(container)
+        check(false, "D2: чужой ключ должен отклоняться")
+    } catch {
+        check(true, "")
+    }
+    // Битый тег — отклоняется
+    var broken = container
+    broken[broken.count - 1] ^= 0xFF
+    do {
+        _ = try cipher.decrypt(broken)
+        check(false, "D2: битый тег должен отклоняться")
+    } catch {
+        check(true, "")
+    }
+    // Не-контейнер — отклоняется
+    do {
+        _ = try cipher.decrypt(Data("не контейнер".utf8))
+        check(false, "D2: не-контейнер должен отклоняться")
+    } catch {
+        check(true, "")
+    }
+}
+runTest("D2: контейнер MCHDBE1 — round-trip + чужой ключ/битый тег/мусор") {
+    try testDbContainerRoundTrip()
+}
+
+func testDbContainerGoldenVector() throws {
+    // Побайтовый паритет с Android DbContainerTest: фиксированные
+    // ключ/nonce → детерминированный контейнер (общий golden)
+    let key = SymmetricKey(data: Data(repeating: 0x01, count: 32))
+    let nonce = try AES.GCM.Nonce(data: Data(repeating: 0x02, count: 12))
+    let cipher = TestDbCipher(key: key, nonce: nonce)
+    let plain = Data("GoldenVector".utf8)
+    let expected = dataFromHex(dbGoldenHex)
+    let got = try cipher.encrypt(plain)
+    check(got == expected, "D2 golden: контейнер == эталон (получено \(got.map { String(format: "%02x", $0) }.joined()))")
+    check(try cipher.decrypt(expected) == plain, "D2 golden: эталон дешифруется")
+}
+runTest("D2: golden-вектор контейнера (паритет формата с Android)") {
+    try testDbContainerGoldenVector()
+}
+
+/// Файл-хелпер D2-тестов: зашифрованный стор + данные
+func testChatStoreEncryptedRoundTrip() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("meshctests-d2-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fileURL = dir.appendingPathComponent("chats.json")
+    let cipher = TestDbCipher()
+    let date = Date(timeIntervalSince1970: 1_700_000_100)
+
+    // Запись в зашифрованное хранилище
+    let store = ChatStore(fileURL: fileURL, encryption: .cipher(cipher))
+    let msg = ChatMessage(packetID: 21, fromNode: 5, text: "зашифрованный текст",
+                          date: date, isIncoming: true, status: .delivered, channelIndex: 0)
+    store.save(direct: [5: [msg]], channels: [:], reactions: [:], unread: [:],
+               prefs: NodePrefs(favorites: [5]))
+    store.flushNow()
+
+    // На диске — контейнер (магия), открытый SQLite — в рабочем файле
+    let dbURL = fileURL.deletingPathExtension().appendingPathExtension("db")
+    let diskData = try Data(contentsOf: dbURL)
+    check(DbContainer.isContainer(diskData), "D2 round-trip: chats.db — контейнер")
+    check(!DbContainer.isPlaintextSqlite(diskData), "D2 round-trip: на диске нет открытого SQLite")
+    let workURL = dbURL.appendingPathExtension("work")
+    check(FileManager.default.fileExists(atPath: workURL.path), "D2 round-trip: рабочий файл есть")
+
+    // Чтение свежим экземпляром (тот же шир) — данные целы
+    let fresh = ChatStore(fileURL: fileURL, encryption: .cipher(cipher))
+    let l = fresh.load()
+    check(l.direct[5]?.count == 1 && l.direct[5]?.first?.text == "зашифрованный текст",
+          "D2 round-trip: данные восстановлены")
+    check(l.nodePrefs.favorites == [5], "D2 round-trip: настройки восстановлены")
+
+    // Другой шир — данные не читаются (fail-closed: loadFailed, запись
+    // пропускается — контейнер цел)
+    let wrong = ChatStore(fileURL: fileURL, encryption: .cipher(TestDbCipher()))
+    let empty = wrong.load()
+    check(empty.direct.isEmpty, "D2 round-trip: чужой шир — пустой архив")
+    wrong.save(direct: [9: [ChatMessage(packetID: 1, fromNode: 1, text: "x",
+                                        date: date, isIncoming: true,
+                                        status: .sending, channelIndex: 0)]],
+               channels: [:], reactions: [:], unread: [:], prefs: NodePrefs())
+    wrong.flushNow()
+    let afterDisk = try Data(contentsOf: dbURL)
+    check(afterDisk == diskData, "D2 round-trip: после неудачной записи контейнер не тронут")
+}
+runTest("D2: ChatStore — шифрованный round-trip + fail-closed при чужом шире") {
+    try testChatStoreEncryptedRoundTrip()
+}
+
+func testChatStoreMigrateFromPlaintext() throws {
+    let dir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("meshctests-d2-mig-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let fileURL = dir.appendingPathComponent("chats.json")
+    let date = Date(timeIntervalSince1970: 1_700_000_200)
+
+    // Старое хранилище (до D2): открытый SQLite
+    let legacy = ChatStore(fileURL: fileURL, encryption: .none)
+    let msg = ChatMessage(packetID: 31, fromNode: 7, text: "legacy",
+                          date: date, isIncoming: true, status: .delivered, channelIndex: 0)
+    legacy.save(direct: [7: [msg]], channels: [:], reactions: [:], unread: [:],
+                prefs: NodePrefs(favorites: [7]))
+    legacy.flushNow()
+    let dbURL = fileURL.deletingPathExtension().appendingPathExtension("db")
+    let legacyData = try Data(contentsOf: dbURL)
+    check(DbContainer.isPlaintextSqlite(legacyData), "D2 миграция: до — открытый SQLite")
+
+    // Тот же файл — зашифрованным хранилищем: миграция + данные целы
+    let cipher = TestDbCipher()
+    let migrated = ChatStore(fileURL: fileURL, encryption: .cipher(cipher))
+    let l = migrated.load()
+    check(l.direct[7]?.count == 1 && l.direct[7]?.first?.text == "legacy",
+          "D2 миграция: данные перенесены")
+    check(l.nodePrefs.favorites == [7], "D2 миграция: настройки перенесены")
+    let afterData = try Data(contentsOf: dbURL)
+    check(DbContainer.isContainer(afterData), "D2 миграция: chats.db — контейнер")
+    check(!DbContainer.isPlaintextSqlite(afterData), "D2 миграция: открытого SQLite на диске нет")
+    check(try cipher.decrypt(afterData).count > 0, "D2 миграция: контейнер дешифруется")
+
+    // Повторное открытие (идемпотентность): данные те же
+    let again = ChatStore(fileURL: fileURL, encryption: .cipher(cipher))
+    check(again.load().direct[7]?.first?.text == "legacy", "D2 миграция: повторное открытие")
+}
+runTest("D2: миграция открытой БД в контейнер (паритет с Android)") {
+    try testChatStoreMigrateFromPlaintext()
 }
 
 // ---- MapClustering: сеточная кластеризация карты (ROADMAP 1.0.0 п.7) ----
