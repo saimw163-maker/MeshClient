@@ -416,34 +416,41 @@ struct MapView: View {
             if balloonNodeNum == node.nodeNum {
                 balloonCard(node)
             }
-            Circle()
-                .fill(dotColor(node))
-                .frame(width: node.isSelected ? 16 : 12,
-                       height: node.isSelected ? 16 : 12)
-                .overlay(Circle().strokeBorder(Color.white, lineWidth: node.isSelected ? 2 : 1.5))
-                .shadow(radius: 1)
-                // Бейдж hop-а маршрута трассировки («1», «2», …) — маленький
-                // номерной кружок сверху справа точки (фича 2.4; совмещён с
-                // существующим маркером ноды, тап по точке не ломает)
-                .overlay(alignment: .topTrailing) {
-                    if let badge = node.hopBadge {
-                        Text("\(badge)")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 14, height: 14)
-                            .background(Circle().fill(.purple))
-                            .overlay(Circle().strokeBorder(Color.white, lineWidth: 1))
-                            .offset(x: 7, y: -5)
-                            .allowsHitTesting(false)
+            // Button(.plain), не onTapGesture: на macOS MapKit тапы по
+            // содержимому аннотаций через систему жестов до карты доходят
+            // не всегда (ручной тест 28.12 — тот же фикс, что у кластера);
+            // Button обрабатывает клик нативно
+            Button {
+                // Фокус на ноде снимает фокус точки геопозиции;
+                // клик по точке переключает балун (чат — кнопка в балуне)
+                session.mapFocusPoint = nil
+                session.mapFocusNodeNum = node.nodeNum
+                balloonNodeNum = (balloonNodeNum == node.nodeNum) ? nil : node.nodeNum
+            } label: {
+                Circle()
+                    .fill(dotColor(node))
+                    .frame(width: node.isSelected ? 16 : 12,
+                           height: node.isSelected ? 16 : 12)
+                    .overlay(Circle().strokeBorder(Color.white, lineWidth: node.isSelected ? 2 : 1.5))
+                    .shadow(radius: 1)
+                    // Бейдж hop-а маршрута трассировки («1», «2», …) — маленький
+                    // номерной кружок сверху справа точки (фича 2.4; совмещён с
+                    // существующим маркером ноды, тап по точке не ломает)
+                    .overlay(alignment: .topTrailing) {
+                        if let badge = node.hopBadge {
+                            Text("\(badge)")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 14, height: 14)
+                                .background(Circle().fill(.purple))
+                                .overlay(Circle().strokeBorder(Color.white, lineWidth: 1))
+                                .offset(x: 7, y: -5)
+                                .allowsHitTesting(false)
+                        }
                     }
-                }
-                .onTapGesture {
-                    // Фокус на ноде снимает фокус точки геопозиции;
-                    // клик по точке переключает балун (чат — кнопка в балуне)
-                    session.mapFocusPoint = nil
-                    session.mapFocusNodeNum = node.nodeNum
-                    balloonNodeNum = (balloonNodeNum == node.nodeNum) ? nil : node.nodeNum
-                }
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
             Text(node.name)
                 .font(.caption2.weight(node.isSelected ? .bold : .medium))
                 .padding(.horizontal, 5)
@@ -524,19 +531,26 @@ struct MapView: View {
     private func clusterView(_ group: MapClustering.Group) -> some View {
         let count = group.members.count
         let size = MapClustering.clusterSize(count: count)
-        ZStack {
-            Circle()
-                .fill(Color.accentColor)
-                .frame(width: size, height: size)
-                .overlay(Circle().strokeBorder(Color.white, lineWidth: 2))
-                .shadow(radius: 1)
-            Text("\(count)")
-                .font(.system(size: size * 0.42, weight: .bold))
-                .foregroundStyle(.white)
-        }
-        .onTapGesture {
+        // Button(.plain), не onTapGesture: на macOS MapKit тапы по
+        // содержимому аннотаций через систему жестов до карты доходят не
+        // всегда (тап по кластеру не зумил — ручной тест 28.12); Button
+        // обрабатывает клик нативно (паттерн кнопки «Открыть чат» в балуне)
+        Button {
             zoomToCluster(group)
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(Color.accentColor)
+                    .frame(width: size, height: size)
+                    .overlay(Circle().strokeBorder(Color.white, lineWidth: 2))
+                    .shadow(radius: 1)
+                Text("\(count)")
+                    .font(.system(size: size * 0.42, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            .contentShape(Circle())
         }
+        .buttonStyle(.plain)
         .accessibilityLabel("Кластер: \(count) нод")
     }
 
