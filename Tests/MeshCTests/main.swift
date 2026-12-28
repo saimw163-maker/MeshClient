@@ -3057,6 +3057,73 @@ runTest("B8: таймаут get_module_config (ManualScheduler) — «рация
     testModuleGetTimeoutManualScheduler()
 }
 
+/// B8-4: таймаут ACK/NAK set_canned (10 с, P3-хвост ревью 06): busy не
+/// виснет при потере ACK — статус «нет подтверждения сохранения» (рация
+/// могла применить set); после таймаута новые операции возможны.
+func testCannedSetTimeoutManualScheduler() {
+    MainActor.assumeIsolated {
+        let fx = makeTimeoutFixture()
+        let mark = fx.sched.mark()   // watermark до действия (см. B8-1)
+        fx.session.setCannedMessages(["X"])
+        pumpMain()
+        check(fx.session.cannedMessagesBusy, "canned set timeout: busy после set_canned")
+
+        fx.sched.fireNewerThan(mark)
+        pumpMain()
+        check(!fx.session.cannedMessagesBusy, "canned set timeout: busy снят по таймауту")
+        check(fx.session.statusText.contains("нет подтверждения сохранения"),
+              "canned set timeout: статус «нет подтверждения сохранения»")
+
+        // busy снят — новый get проходит гейт (не завис)
+        fx.session.refreshCannedMessages()
+        pumpMain()
+        check(fx.session.cannedMessagesBusy, "canned set timeout: новый get после таймаута")
+    }
+}
+runTest("B8: таймаут ACK set_canned (ManualScheduler) — busy не завис") {
+    testCannedSetTimeoutManualScheduler()
+}
+
+/// B8-5: таймаут ACK/NAK set_module_config (10 с, P3-хвост ревью 06):
+/// busy не виснет при потере ACK. Кэш телеметрии — golden-ответ
+/// AdminMessage{8: ModuleConfig{6: TelemetryConfig{1: 3600, 2: 7200, 3: true}}}
+/// (те же байты, что в C-тестах декода).
+func testModuleSetTimeoutManualScheduler() {
+    MainActor.assumeIsolated {
+        let fx = makeTimeoutFixture()
+        let mcResp = Data([
+            0x12, 0x1C,
+            0x0D, 0x00, 0x00, 0x00, 0x00,           // from=0 (гейт источника P1.3)
+            0x22, 0x10,                             // decoded (LEN 16)
+            0x08, 0x06,                             // Data.portnum=6 ADMIN_APP
+            0x12, 0x0C,                             // Data.payload (LEN 12)
+            0x42, 0x0A,                             // AdminMessage{8: ModuleConfig} (LEN 10)
+            0x32, 0x08,                             // ModuleConfig{6: TelemetryConfig} (LEN 8)
+            0x08, 0x90, 0x1C,                       // device_update_interval=3600
+            0x10, 0xA0, 0x38,                       // environment_update_interval=7200
+            0x18, 0x01,                             // environment_measurement_enabled=true
+            0x35, 0x00, 0x00, 0x00, 0x00,           // id=0
+        ])
+        fx.ble.emitFromRadio(mcResp)
+        pumpMain()
+        check(fx.session.telemetryConfig != nil, "module set timeout: кэш телеметрии загружен")
+
+        let mark = fx.sched.mark()
+        fx.session.setTelemetryConfig(fx.session.telemetryConfig!)
+        pumpMain()
+        check(fx.session.moduleConfigBusy, "module set timeout: busy после set_module_config")
+
+        fx.sched.fireNewerThan(mark)
+        pumpMain()
+        check(!fx.session.moduleConfigBusy, "module set timeout: busy снят по таймауту")
+        check(fx.session.statusText.contains("нет подтверждения сохранения"),
+              "module set timeout: статус «нет подтверждения сохранения»")
+    }
+}
+runTest("B8: таймаут ACK set_module_config (ManualScheduler) — busy не завис") {
+    testModuleSetTimeoutManualScheduler()
+}
+
 /// B8-3: ACK-таймаут (60 с, долг S6 — паритет с Android ManualScheduler-
 /// тестом): сообщение «⏳» → failed «нет подтверждения доставки»;
 /// самоочистка ссылки — повторный фаер no-op.

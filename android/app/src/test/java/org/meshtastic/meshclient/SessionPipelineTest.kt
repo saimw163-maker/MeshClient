@@ -1687,6 +1687,63 @@ class SessionPipelineTest {
         assertFalse(session.cannedMessagesBusy)
     }
 
+    // ---- Таймауты set-операций (P3-хвост ревью 06) ----
+    // У set_canned/set_module_config не было таймаута — при потере ACK busy
+    // повисал бы навсегда. Теперь 10 с (симметрично таймауту get): статус
+    // «нет подтверждения сохранения» (рация могла применить set — это не
+    // «рация не ответила»); ACK отменяет таймаут. Локальные сессии с
+    // ManualScheduler (паттерн testAckTimeoutMarksFailed).
+
+    @Test
+    fun testCannedSetTimeoutReleasesBusy() {
+        val sched = ManualScheduler()
+        val localSent = mutableListOf<ByteArray>()
+        val session = MeshSession(
+            transport = MeshSession.Transport { localSent.add(it) },
+            store = null,
+            scheduler = sched,
+            rateClock = { 0L },
+        )
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        val mark = sched.mark()
+        session.setCannedMessages(listOf("X"))
+        assertTrue(session.cannedMessagesBusy)
+        // ACK не пришёл → таймаут снимает busy, статус — «нет подтверждения»
+        sched.fireNewerThan(mark)
+        assertFalse(session.cannedMessagesBusy)
+        assertTrue("Статус таймаута: ${session.statusText}",
+            session.statusText.contains("нет подтверждения сохранения"))
+        // busy снят — новый get проходит гейт (busy не завис)
+        localSent.clear()
+        session.refreshCannedMessages()
+        assertEquals(1, localSent.size)
+    }
+
+    @Test
+    fun testCannedSetAckCancelsTimeout() {
+        val sched = ManualScheduler()
+        val localSent = mutableListOf<ByteArray>()
+        val session = MeshSession(
+            transport = MeshSession.Transport { localSent.add(it) },
+            store = null,
+            scheduler = sched,
+            rateClock = { 0L },
+        )
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        localSent.clear() // connect+my_info шлют config-запрос — не в выборке
+        val mark = sched.mark()
+        session.setCannedMessages(listOf("X"))
+        val pkt = decodePacket(localSent[0])
+        // ACK по request_id — штатный статус; таймаут отменён: поздний фаер
+        // его не перетирает
+        session.handleFromRadioBytes(routingPacket(requestID = pkt.id, errorReason = null))
+        assertFalse(session.cannedMessagesBusy)
+        assertEquals("Быстрые сообщения сохранены", session.statusText)
+        sched.fireNewerThan(mark)
+        assertEquals("Быстрые сообщения сохранены", session.statusText)
+    }
 
     @Test
     fun testIncomingMessageHook() {
@@ -1870,7 +1927,13 @@ class SessionPipelineTest {
     /** Последний отправленный пакет: ToRadio → FromRadio → JNI decode → событие */
     private fun decodeSentPacket(): MeshEvent.MeshPacketEvent {
         assertEquals("ожидался один отправленный пакет", 1, sent.size)
-        val fromRadio = wrapToRadioAsFromRadio(sent[0])
+        return decodePacket(sent[0])
+    }
+
+    /** Локальный вариант: декод пакета из произвольного списка отправок
+        (тесты с локальной сессией — таймауты set-операций) */
+    private fun decodePacket(toRadio: ByteArray): MeshEvent.MeshPacketEvent {
+        val fromRadio = wrapToRadioAsFromRadio(toRadio)
         val json = MeshCBridge.nativeDecodeFromRadio(fromRadio)
         assertNotNull("закодированный пакет должен декодироваться", json)
         val event = MeshEventParser.parse(json!!)

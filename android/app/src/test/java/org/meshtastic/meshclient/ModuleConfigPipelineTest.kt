@@ -28,7 +28,29 @@ class ModuleConfigPipelineTest {
 
     private lateinit var sent: MutableList<ByteArray>
     private lateinit var session: MeshSession
-    private val noOpScheduler = DelayScheduler { _, _ -> {} }
+
+    /** Ручной планировщик (зеркало SessionPipelineTest.ManualScheduler):
+        таймауты set-операций фаерятся явно из теста (watermark mark +
+        fireNewerThan — не задевая задачи, запланированные setup'ом) */
+    private val sched = ManualScheduler()
+    private class ManualScheduler : DelayScheduler {
+        private class Task(val index: Int, val block: () -> Unit) { var cancelled = false }
+        private val pending = mutableListOf<Task>()
+        private var nextIndex = 0
+        /** Водяной знак запланированных задач */
+        fun mark(): Int = nextIndex
+        override fun schedule(delayMs: Long, block: () -> Unit): () -> Unit {
+            val t = Task(nextIndex++, block)
+            pending.add(t)
+            return { t.cancelled = true; pending.remove(t) }
+        }
+        /** Фаерит незаcancelled-задачи, запланированные не раньше watermark */
+        fun fireNewerThan(markIndex: Int) {
+            val toRun = pending.filter { !it.cancelled && it.index >= markIndex }.toList()
+            pending.removeAll(toRun)
+            toRun.forEach { it.block() }
+        }
+    }
 
     @Before
     fun setUp() {
@@ -44,7 +66,7 @@ class ModuleConfigPipelineTest {
         session = MeshSession(
             transport = MeshSession.Transport { sent.add(it) },
             store = null,
-            scheduler = noOpScheduler,
+            scheduler = sched,
         )
     }
 
@@ -217,6 +239,56 @@ class ModuleConfigPipelineTest {
         assertNotNull(session.lastError)
         assertTrue("NAK-ошибка: ${session.lastError}",
             session.lastError!!.contains("отклонила"))
+    }
+
+    // ---- Таймауты ACK set-операций (P3-хвост ревью 06) ----
+    // Без таймаута busy повисал бы навсегда при потере ACK (для модулей
+    // обычно спасал перезапуск рации после ACK, но при потере ACK без
+    // перезапуска — нет). 10 с, симметрично таймауту get.
+
+    @Test
+    fun testModuleSetTimeoutReleasesBusy() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        session.refreshModuleConfig(ModuleConfigKind.TELEMETRY)
+        session.handleFromRadioBytes(moduleConfigResponsePacket(6, telemetrySection(3600u, 7200u), 30u))
+
+        sent.clear()
+        val mark = sched.mark()
+        session.setTelemetryConfig(session.telemetryConfig!!.copy(deviceUpdateInterval = 900u))
+        assertTrue(session.moduleConfigBusy)
+
+        // ACK не пришёл → таймаут снимает busy, статус — «нет подтверждения»
+        sched.fireNewerThan(mark)
+        assertFalse(session.moduleConfigBusy)
+        assertTrue("Статус таймаута: ${session.statusText}",
+            session.statusText.contains("нет подтверждения сохранения"))
+
+        // busy снят — новый get проходит гейт (busy не завис)
+        sent.clear()
+        session.refreshModuleConfig(ModuleConfigKind.TELEMETRY)
+        assertEquals(1, sent.size)
+    }
+
+    @Test
+    fun testModuleSetAckCancelsTimeout() {
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        session.refreshModuleConfig(ModuleConfigKind.TELEMETRY)
+        session.handleFromRadioBytes(moduleConfigResponsePacket(6, telemetrySection(3600u, 7200u), 31u))
+
+        sent.clear()
+        val mark = sched.mark()
+        session.setTelemetryConfig(session.telemetryConfig!!.copy(deviceUpdateInterval = 900u))
+        val pkt = decodeSentPacket()
+
+        // ACK по request_id — штатный статус; таймаут отменён: поздний фаер
+        // (включая 3-секундный refresh после ACK) статус не перетирает
+        session.handleFromRadioBytes(routingPacket(requestID = pkt.id, errorReason = null))
+        assertFalse(session.moduleConfigBusy)
+        val statusAfterAck = session.statusText
+        sched.fireNewerThan(mark)
+        assertEquals(statusAfterAck, session.statusText)
     }
 
     @Test

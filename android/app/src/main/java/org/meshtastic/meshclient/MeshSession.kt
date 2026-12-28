@@ -298,6 +298,11 @@ class MeshSession(
     private var cannedGetTimeout: (() -> Unit)? = null
     /** packetID установки быстрых сообщений (ожидание ACK/NAK в adminRequests) */
     private var pendingCannedSet: UInt? = null
+    /** Таймер ожидания ACK/NAK установки быстрых сообщений (P3-хвост ревью
+        06: при потере ACK busy повисал бы навсегда — 10 с, симметрично
+        таймауту get; рация могла применить set, поэтому статус — «нет
+        подтверждения», а не «рация не ответила»). Порт MeshSession.swift */
+    private var cannedSetTimeout: (() -> Unit)? = null
     /** packetID ожидающего ответа get_module_config/get_config (корреляция
         ADMIN_APP-ответа по kind секции; один get одновременно) */
     private var pendingModuleGet: Pair<UInt, ModuleConfigKind>? = null
@@ -306,6 +311,10 @@ class MeshSession(
     private var moduleGetTimeout: (() -> Unit)? = null
     /** packetID ожидания ACK/NAK установки конфига модуля (в adminRequests) */
     private var pendingModuleSet: Pair<UInt, ModuleConfigKind>? = null
+    /** Таймаут ожидания ACK/NAK установки конфига модуля (P3-хвост ревью 06:
+        страховка от потерянного ACK — обычно после ACK рация перезагружается
+        и обрыв чистит pending; 10 с, симметрично таймауту get) */
+    private var moduleSetTimeout: (() -> Unit)? = null
     /** Отложенный best-effort перезапрос модуля после ACK (canceller):
         прошивка может клампит значения; при обрыве — отменяется */
     private var moduleSetRefresh: (() -> Unit)? = null
@@ -607,6 +616,8 @@ class MeshSession(
                 moduleGetTimeout?.invoke()
                 moduleGetTimeout = null
                 pendingModuleSet = null
+                moduleSetTimeout?.invoke()
+                moduleSetTimeout = null
                 moduleSetRefresh?.invoke()
                 moduleSetRefresh = null
                 // Кэш быстрых сообщений — сброс (как модульные: состояние
@@ -644,6 +655,8 @@ class MeshSession(
                 // остаётся: при переподключении UI перезапросит по требованию)
                 cannedGetTimeout?.invoke()
                 cannedGetTimeout = null
+                cannedSetTimeout?.invoke()
+                cannedSetTimeout = null
                 pendingCannedGet = null
                 pendingCannedSet = null
                 cannedMessagesBusy = false
@@ -652,6 +665,8 @@ class MeshSession(
                 // подключение: состояние другой рации не наследуем)
                 moduleGetTimeout?.invoke()
                 moduleGetTimeout = null
+                moduleSetTimeout?.invoke()
+                moduleSetTimeout = null
                 moduleSetRefresh?.invoke()
                 moduleSetRefresh = null
                 pendingModuleGet = null
@@ -1138,6 +1153,8 @@ class MeshSession(
                     // после установки — не «Канал сохранён»)
                     pendingModuleSet?.takeIf { it.first == requestID }?.let { (_, kind) ->
                         pendingModuleSet = null
+                        moduleSetTimeout?.invoke()
+                        moduleSetTimeout = null
                         moduleConfigBusy = false
                         if (errorReason != null && errorReason != 0) {
                             Diagnostics.log("admin NAK (${kind.label}): ${routingErrorText(errorReason)} [MeshC]")
@@ -1154,6 +1171,8 @@ class MeshSession(
                     // Быстрые сообщения: свой текст статуса (не «Канал сохранён»)
                     if (requestID == pendingCannedSet) {
                         pendingCannedSet = null
+                        cannedSetTimeout?.invoke()
+                        cannedSetTimeout = null
                         cannedMessagesBusy = false
                         if (errorReason != null && errorReason != 0) {
                             Diagnostics.log("admin NAK (быстрые сообщения): ${routingErrorText(errorReason)} [MeshC]")
@@ -2691,6 +2710,18 @@ class MeshSession(
             Diagnostics.log("admin: set_canned_messages (${messages.size} шт., " +
                 "${joinedBytes.size} байт) [MeshC]")
             statusText = "Сохраняю быстрые сообщения на рации…"
+            // Таймаут ACK/NAK (P3-хвост ревью 06): при потере ACK busy не виснет
+            cannedSetTimeout?.invoke()
+            cannedSetTimeout = scheduler.schedule(10_000) {
+                synchronized(this) {
+                    if (pendingCannedSet != packetID) return@synchronized
+                    pendingCannedSet = null
+                    cannedMessagesBusy = false
+                    statusText = "Быстрые сообщения: нет подтверждения сохранения (ACK не пришёл)"
+                    Diagnostics.log("MeshSession: set_canned — нет ACK за 10 с [MeshC]")
+                }
+                notifyChanged()
+            }
         }
         notifyChanged()
     }
@@ -2782,6 +2813,20 @@ class MeshSession(
         transport.send(encoded)
         Diagnostics.log("admin: set_module_config ${kind.label} packet=$packetID [MeshC]")
         statusText = "Сохраняю ${kind.label} на рации…"
+        // Таймаут ACK/NAK (P3-хвост ревью 06): страховка от потерянного ACK
+        // (после успешного ACK рация обычно перезагружается — pending чистит обрыв)
+        moduleSetTimeout?.invoke()
+        moduleSetTimeout = scheduler.schedule(10_000) {
+            synchronized(this) {
+                val ms = pendingModuleSet ?: return@synchronized
+                if (ms.first != packetID) return@synchronized
+                pendingModuleSet = null
+                moduleConfigBusy = false
+                statusText = "${kind.label}: нет подтверждения сохранения (ACK не пришёл)"
+                Diagnostics.log("MeshSession: set_module_config ${kind.label} — нет ACK за 10 с [MeshC]")
+            }
+            notifyChanged()
+        }
     }
 
     /** Установка конфига модуля телеметрии: полная TelemetryConfig-секция
