@@ -98,6 +98,50 @@ class ChatStoreTest {
     }
 
     @Test
+    fun testHeardEventsAddQueryDedup() {
+        // heard-events (v5): запись, выборка, дедупликация PK (node_num, ts)
+        val file = File.createTempFile("meshclient-heard-test", ".json")
+        file.deleteOnExit()
+        val store = jdbcChatStore(file)
+        val now = System.currentTimeMillis() / 1000
+        store.addHeardEvent(42u, now)
+        store.addHeardEvent(42u, now) // точный дубликат — PK (node_num, ts)
+        store.addHeardEvent(43u, now - 60)
+        val all = store.heardEvents(limit = 10)
+        assertEquals("дедупликация: та же нода+ts → одна строка", 2, all.size)
+        val byNode = store.heardEvents(nodeNum = 42u)
+        assertEquals(1, byNode.size)
+        assertEquals(42u, byNode[0].nodeNum)
+        assertEquals(now, byNode[0].tsSec)
+        // свежие первыми
+        val ordered = store.heardEvents(limit = 10)
+        assertTrue(ordered[0].tsSec >= ordered.last().tsSec)
+    }
+
+    @Test
+    fun testHeardEventsRetention() {
+        // ретенция 30 дней: старое событие удаляется при инициализации
+        // схемы нового экземпляра (ensureSchema → DELETE ts < cutoff)
+        val file = File.createTempFile("meshclient-heard-ret-test", ".json")
+        file.deleteOnExit()
+        val dbFile = File(file.absoluteFile.parentFile, file.nameWithoutExtension + ".db")
+        val store = jdbcChatStore(file)
+        store.save(ChatStore.Archive()) // ensureSchema (таблица пуста — очистка no-op)
+        // старое событие (древнее 30 дней) — прямой вставкой в БД
+        val raw = JdbcSqlBackend.open(dbFile)
+        val oldTs = System.currentTimeMillis() / 1000 - HEARD_RETENTION_SEC - 3600
+        raw.run(
+            "INSERT OR IGNORE INTO node_heard_events (node_num, ts, rssi, snr) VALUES (?,?,?,?)",
+            listOf(42L, oldTs, null, null))
+        raw.close()
+        // новый экземпляр — ensureSchema должен удалить старое событие
+        val store2 = jdbcChatStore(file)
+        val events = store2.heardEvents(nodeNum = 42u)
+        assertTrue("retention: старое событие должно быть удалено",
+                   events.none { it.tsSec == oldTs })
+    }
+
+    @Test
     fun testScheduleSaveFlushPending() {
         val file = File(tempDir.root, "chats.json")
         val store = jdbcChatStore(file)

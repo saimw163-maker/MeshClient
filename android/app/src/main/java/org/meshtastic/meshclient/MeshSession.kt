@@ -1027,6 +1027,21 @@ class MeshSession(
         config.positionConfig?.let { applyPositionConfigResponse(it) }
     }
 
+    /** Кэш даунсемплинга heard-events: нода → ts последнего записанного
+     *  события (сек). ≤1 события на ноду за HEARD_EVENT_INTERVAL_SEC —
+     *  плотный эфир (250+ нод) не засорит таблицу node_heard_events. */
+    private val lastHeardEventSec = HashMap<UInt, Long>()
+
+    /** Записать heard-событие (время ↔ активность ноды, v5); даунсемплинг
+     *  по кэшу. Вызывается из synchronized-блока handlePacketEvent
+     *  (мутация кэша — под тем же замком, thread-safe). */
+    private fun recordHeardEvent(nodeNum: UInt, nowSec: Long = System.currentTimeMillis() / 1000) {
+        val last = lastHeardEventSec[nodeNum] ?: 0L
+        if (nowSec - last < HEARD_EVENT_INTERVAL_SEC) return
+        lastHeardEventSec[nodeNum] = nowSec
+        store?.addHeardEvent(nodeNum, nowSec)
+    }
+
     private fun handlePacketEvent(pkt: MeshEvent.MeshPacketEvent) {
         // S3: любой входящий пакет обновляет lastHeard известной ноды —
         // индикаторы «в эфире»/«слышу за час» и алерт «не слышна N часов»
@@ -1037,6 +1052,10 @@ class MeshSession(
             synchronized(this) {
                 nodes[pkt.from]?.let { node ->
                     nodes[pkt.from] = node.copy(lastHeard = Date())
+                    // heard-event (v5): время ↔ активность видимых нод —
+                    // даунсемплинг ≤1 на ноду за 10 мин (кэш выше);
+                    // внутри synchronized — thread-safe
+                    recordHeardEvent(pkt.from)
                 }
             }
         }

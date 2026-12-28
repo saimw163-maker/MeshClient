@@ -3320,6 +3320,28 @@ runTest("ChatStore: покрытие schema_docs — все таблицы/ко�
     try testChatStoreSchemaDocsCoverage()
 }
 
+/// heard-events (v5): запись, выборка, дедупликация PK (node_num, ts) —
+/// паритет с Android ChatStoreTest.testHeardEventsAddQueryDedup.
+func testChatStoreHeardEvents() throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("meshctests-heard-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let store = ChatStore(fileURL: tmpDir.appendingPathComponent("chats.json"))
+    let now = Int64(Date().timeIntervalSince1970)
+    store.addHeardEvent(nodeNum: 42, tsSec: now)
+    store.addHeardEvent(nodeNum: 42, tsSec: now) // точный дубликат — PK (node_num, ts)
+    store.addHeardEvent(nodeNum: 43, tsSec: now - 60)
+    let all = store.heardEvents(limit: 10)
+    check(all.count == 2, "heard-events: дедупликация та же нода+ts → одна строка (получено \(all.count))")
+    let byNode = store.heardEvents(nodeNum: 42)
+    check(byNode.count == 1 && byNode[0].nodeNum == 42 && byNode[0].tsSec == now,
+          "heard-events: выборка по ноде")
+}
+runTest("ChatStore: heard-events — время ↔ активность нод (паритет с Android)") {
+    try testChatStoreHeardEvents()
+}
+
 // ---- MapClustering: сеточная кластеризация карты (ROADMAP 1.0.0 п.7) ----
 // Вектор паритета: Android MapClustererTest.kt — сценарии 1:1.
 

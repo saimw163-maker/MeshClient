@@ -297,6 +297,12 @@ public final class ChatStore {
     /// с Android-пробой). Недоступна — глобальный поиск падает на LIKE.
     private var ftsAvailable = true
 
+    /// Даунсемплинг heard-events: ≤1 события на ноду за интервал (сек).
+    /// Паритет с Android HEARD_EVENT_INTERVAL_SEC (top-level const).
+    public static let heardEventIntervalSec: Int64 = 600
+    /// Ретенция heard-events (30 дней). Паритет с Android HEARD_RETENTION_SEC.
+    public static let heardRetentionSec: Int64 = 30 * 86400
+
     /// Инкрементальные миграции: v1→v2 (FTS5-глобальный поиск, 0.13.0 §4),
     /// v2→v3 (персист телеметрии, 0.13.0 §5). Идемпотентно: DDL — IF NOT
     /// EXISTS; rebuild FTS защищён версией (на больших БД дорогой — только
@@ -369,6 +375,27 @@ public final class ChatStore {
             """) && dbExec("PRAGMA user_version = 4")
             if !ok { return false }
         }
+        if version < 5 {
+            // heard-events: время ↔ активность видимых нод (схема v5) —
+            // ≤1 события на ноду в 10 мин (даунсемплинг кэшем сессии),
+            // ретенция 30 дней; rssi/snr зарезервированы (NULL пока)
+            let ok = dbExec("""
+                CREATE TABLE IF NOT EXISTS node_heard_events (
+                    node_num INTEGER NOT NULL,
+                    ts INTEGER NOT NULL,
+                    rssi INTEGER,
+                    snr REAL,
+                    PRIMARY KEY (node_num, ts))
+            """) && dbExec("CREATE INDEX IF NOT EXISTS idx_heard_ts ON node_heard_events(ts)")
+                && dbExec("PRAGMA user_version = 5")
+            if !ok { return false }
+        }
+        // Ретенция heard-events (30 дней) — один раз на экземпляр (ensureDB
+        // открывает БД единственный раз); очистка использует idx_heard_ts
+        let heardCutoff = Int64(Date().timeIntervalSince1970) - Self.heardRetentionSec
+        dbRun("DELETE FROM node_heard_events WHERE ts < ?") { stmt in
+            sqlite3_bind_int64(stmt, 1, heardCutoff)
+        }
         return true
     }
 
@@ -436,6 +463,66 @@ public final class ChatStore {
                 })
             }
             return hits
+        }
+    }
+
+    // MARK: - heard-events: время ↔ активность нод (v5)
+
+    /// heard-событие: ноду услышали в момент tsSec (Unix epoch, секунды).
+    public struct HeardEvent {
+        public let nodeNum: UInt32
+        public let tsSec: Int64
+        public let rssi: Int?
+        public let snr: Double?
+
+        public init(nodeNum: UInt32, tsSec: Int64, rssi: Int?, snr: Double?) {
+            self.nodeNum = nodeNum
+            self.tsSec = tsSec
+            self.rssi = rssi
+            self.snr = snr
+        }
+    }
+
+    /// Записать heard-событие (ноду услышали). Даунсемплинг (≤1 на ноду за
+    /// heardEventIntervalSec) — на стороне сессии (кэш); здесь лишь
+    /// INSERT OR IGNORE (PK (node_num, ts) дедуплицирует точные дубликаты).
+    /// rssi/snr — зарезервированы (NULL пока: в точке «услышал» недоступны).
+    public func addHeardEvent(nodeNum: UInt32, tsSec: Int64,
+                              rssi: Int? = nil, snr: Double? = nil) {
+        queue.sync {
+            guard ensureDB() else { return }
+            dbRun("INSERT OR IGNORE INTO node_heard_events (node_num, ts, rssi, snr) VALUES (?,?,?,?)") { stmt in
+                bindInt(stmt, 1, Int64(nodeNum))
+                bindInt(stmt, 2, tsSec)
+                bindInt(stmt, 3, rssi.flatMap { Int64($0) })
+                bindDouble(stmt, 4, snr)
+            }
+        }
+    }
+
+    /// heard-события (свежие первыми); nodeNum == nil — все ноды.
+    public func heardEvents(nodeNum: UInt32? = nil, limit: Int = 100) -> [HeardEvent] {
+        queue.sync {
+            guard ensureDB() else { return [] }
+            var result: [HeardEvent] = []
+            let sql = nodeNum != nil
+                ? "SELECT node_num, ts, rssi, snr FROM node_heard_events WHERE node_num = ? ORDER BY ts DESC LIMIT ?"
+                : "SELECT node_num, ts, rssi, snr FROM node_heard_events ORDER BY ts DESC LIMIT ?"
+            dbQuery(sql, { stmt in
+                if let nodeNum {
+                    bindInt(stmt, 1, Int64(nodeNum))
+                    bindInt(stmt, 2, Int64(limit))
+                } else {
+                    bindInt(stmt, 1, Int64(limit))
+                }
+            }) { stmt in
+                result.append(HeardEvent(
+                    nodeNum: colInt(stmt, 0).flatMap { UInt32(exactly: $0) } ?? 0,
+                    tsSec: colInt(stmt, 1) ?? 0,
+                    rssi: colInt(stmt, 2).flatMap { Int(exactly: $0) },
+                    snr: colDouble(stmt, 3)))
+            }
+            return result
         }
     }
 
@@ -715,7 +802,12 @@ public final class ChatStore {
         ('schema_docs','','Справочник русских описаний таблиц и полей (эта таблица); пересоздаётся при каждом экземпляре ChatStore (самолечение для существующих БД).'),
         ('schema_docs','object_name','Имя таблицы; пустой field_name — описание таблицы.'),
         ('schema_docs','field_name','Имя поля; пусто — описание уровня таблицы.'),
-        ('schema_docs','description','Описание на русском языке.')
+        ('schema_docs','description','Описание на русском языке.'),
+        ('node_heard_events','','События «услышал ноду» (время ↔ активность видимых нод, схема v5): ≤1 события на ноду в 10 мин (даунсемплинг кэшем сессии), ретенция 30 дней. Снимок last_heard в nodes историю не хранит; сырые rx-события не персистятся.'),
+        ('node_heard_events','node_num','Номер ноды (известная нода — источник сущности node_info).'),
+        ('node_heard_events','ts','Время события (Unix epoch, секунды).'),
+        ('node_heard_events','rssi','Уровень сигнала, dBm — зарезервировано (пока NULL: в точке «услышал» недоступен).'),
+        ('node_heard_events','snr','Отношение сигнал/шум, дБ — зарезервировано (пока NULL).')
         """
 
     /// Представления с русскими именами и колонками — для просмотра в DBeaver.

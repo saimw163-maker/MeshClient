@@ -13,6 +13,17 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 
 /**
+ * Даунсемплинг heard-events: ≤1 события на ноду за интервал (сек). Общая
+ * константа ChatStore (справочник/ретенция) и MeshSession (кэш даунсемплинга
+ * recordHeardEvent) — паритет с macOS ChatStore.heardEventIntervalSec.
+ */
+internal const val HEARD_EVENT_INTERVAL_SEC = 600
+
+/** Ретенция heard-events (30 дней) — очистка в ensureSchema (раз на
+ *  экземпляр); используется и тестами. */
+internal const val HEARD_RETENTION_SEC = 30 * 86400
+
+/**
  * Персистентность истории чатов (порт ChatStore.swift) — бэкенд SQLite
  * (ROADMAP 1.0.0 п.2, этап A3, инкремент 2 — Android).
  *
@@ -132,8 +143,9 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
     /** Версия схемы — якорь для будущих ALTER TABLE-миграций
      *  (PRAGMA user_version; ревью 0.11.0, finding 5).
      *  v2 — FTS5-глобальный поиск (0.13.0 §4); v3 — персист телеметрии
-     *  (0.13.0 §5); v4 — конфигурация каналов без PSK (0.13.1). */
-    private val schemaVersion = 4
+     *  (0.13.0 §5); v4 — конфигурация каналов без PSK (0.13.1);
+     *  v5 — heard-events: время ↔ активность видимых нод. */
+    private val schemaVersion = 5
 
     private fun ensureSchema() {
         if (schemaInstalled) return
@@ -244,6 +256,80 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
                     "role INTEGER NOT NULL DEFAULT 0, uplink INTEGER NOT NULL DEFAULT 1)")
             backend.exec("PRAGMA user_version = 4")
         }
+        if (readUserVersion() < 5) {
+            // heard-events: время ↔ активность видимых нод (снимок
+            // last_heard историю не хранит; сырые rx-события не персистятся).
+            // Даунсемплинг ≤1 события на ноду в 10 мин (кэш сессии),
+            // ретенция 30 дней. rssi/snr — зарезервированы (NULL пока).
+            backend.exec(
+                "CREATE TABLE IF NOT EXISTS node_heard_events (" +
+                    "node_num INTEGER NOT NULL, ts INTEGER NOT NULL, " +
+                    "rssi INTEGER, snr REAL, PRIMARY KEY (node_num, ts))")
+            backend.exec("CREATE INDEX IF NOT EXISTS idx_heard_ts ON node_heard_events(ts)")
+            backend.exec("PRAGMA user_version = 5")
+        }
+        // Ретенция heard-events (30 дней) — один раз на экземпляр; очистка
+        // использует idx_heard_ts (таблица ограничена даунсемплингом)
+        backend.run(
+            "DELETE FROM node_heard_events WHERE ts < ?",
+            listOf(System.currentTimeMillis() / 1000 - HEARD_RETENTION_SEC))
+    }
+
+    // ---- heard-events: время ↔ активность нод (v5) ----
+
+    /** heard-событие: ноду услышали в момент tsSec (Unix epoch, секунды). */
+    data class HeardEvent(
+        val nodeNum: UInt,
+        val tsSec: Long,
+        val rssi: Int?,
+        val snr: Double?,
+    )
+
+    /**
+     * Записать heard-событие (ноду услышали). Даунсемплинг (≤1 на ноду за
+     * HEARD_EVENT_INTERVAL_SEC) — на стороне сессии (кэш); здесь лишь
+     * вставка (INSERT OR IGNORE — PK (node_num, ts) дедуплицирует точные
+     * дубликаты). rssi/snr — зарезервированы (NULL пока: в точке «услышал»
+     * недоступны).
+     */
+    fun addHeardEvent(nodeNum: UInt, tsSec: Long, rssi: Int? = null, snr: Double? = null) {
+        if (closed) return
+        try {
+            ensureSchema()
+            backend.run(
+                "INSERT OR IGNORE INTO node_heard_events (node_num, ts, rssi, snr) " +
+                    "VALUES (?,?,?,?)",
+                listOf(nodeNum.toLong(), tsSec, rssi?.toLong(), snr))
+        } catch (e: Exception) {
+            Diagnostics.log("ChatStore: addHeardEvent error: ${e.message}")
+        }
+    }
+
+    /** heard-события (свежие первыми); nodeNum == null — все ноды. */
+    fun heardEvents(nodeNum: UInt? = null, limit: Int = 100): List<HeardEvent> {
+        ensureSchema()
+        val result = mutableListOf<HeardEvent>()
+        val sql = if (nodeNum != null) {
+            "SELECT node_num, ts, rssi, snr FROM node_heard_events " +
+                "WHERE node_num = ? ORDER BY ts DESC LIMIT ?"
+        } else {
+            "SELECT node_num, ts, rssi, snr FROM node_heard_events " +
+                "ORDER BY ts DESC LIMIT ?"
+        }
+        val args = if (nodeNum != null) {
+            listOf(nodeNum.toLong(), limit.toLong())
+        } else {
+            listOf(limit.toLong())
+        }
+        backend.query(sql, args) { row ->
+            result += HeardEvent(
+                nodeNum = (row[0] as Long).toUInt(),
+                tsSec = row[1] as Long,
+                rssi = (row[2] as Long?)?.toInt(),
+                snr = row[3] as Double?,
+            )
+        }
+        return result
     }
 
     // ---- Глобальный поиск по всем чатам (0.13.0 §4) ----
@@ -513,6 +599,11 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
             Triple("schema_docs", "object_name", "Имя таблицы; пустой field_name — описание таблицы."),
             Triple("schema_docs", "field_name", "Имя поля; пусто — описание уровня таблицы."),
             Triple("schema_docs", "description", "Описание на русском языке."),
+            Triple("node_heard_events", "", "События «услышал ноду» (время ↔ активность видимых нод, схема v5): ≤1 события на ноду в 10 мин (даунсемплинг кэшем сессии), ретенция 30 дней. Снимок last_heard в nodes историю не хранит; сырые rx-события не персистятся."),
+            Triple("node_heard_events", "node_num", "Номер ноды (известная нода — источник сущности node_info)."),
+            Triple("node_heard_events", "ts", "Время события (Unix epoch, секунды)."),
+            Triple("node_heard_events", "rssi", "Уровень сигнала, dBm — зарезервировано (пока NULL: в точке «услышал» недоступен)."),
+            Triple("node_heard_events", "snr", "Отношение сигнал/шум, дБ — зарезервировано (пока NULL)."),
         )
 
         /** Представления с русскими именами и колонками — для просмотра в DBeaver. */

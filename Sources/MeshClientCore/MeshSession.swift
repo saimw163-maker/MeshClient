@@ -2519,6 +2519,21 @@ public final class MeshSession: ObservableObject {
         }
     }
 
+    /// Кэш даунсемплинга heard-events: нода → ts последнего записанного
+    /// события (сек). ≤1 события на ноду за ChatStore.heardEventIntervalSec —
+    /// плотный эфир (250+ нод) не засорит таблицу node_heard_events.
+    private var lastHeardEventSec: [UInt32: Int64] = [:]
+
+    /// Записать heard-событие (время ↔ активность ноды, v5); даунсемплинг
+    /// по кэшу. Вызывается из handlePacketEvent (main actor — thread-safe).
+    private func recordHeardEvent(_ nodeNum: UInt32,
+                                  nowSec: Int64 = Int64(Date().timeIntervalSince1970)) {
+        let last = lastHeardEventSec[nodeNum] ?? 0
+        if nowSec - last < ChatStore.heardEventIntervalSec { return }
+        lastHeardEventSec[nodeNum] = nowSec
+        store.addHeardEvent(nodeNum: nodeNum, tsSec: nowSec)
+    }
+
     private func handlePacketEvent(_ evt: MeshcFromRadioEvent) {
         // S3: любой входящий пакет обновляет lastHeard известной ноды —
         // индикаторы «в эфире»/«слышу за час» и алерт «не слышна N часов»
@@ -2528,6 +2543,9 @@ public final class MeshSession: ObservableObject {
         if evt.pkt_from != myNodeNum, var node = nodes[evt.pkt_from] {
             node.lastHeard = Date()
             nodes[evt.pkt_from] = node
+            // heard-event (v5): время ↔ активность видимых нод —
+            // даунсемплинг ≤1 на ноду за 10 мин (кэш выше)
+            recordHeardEvent(evt.pkt_from)
         }
         switch evt.pkt_portnum {
         case UInt32(MESHC_PORT_TEXT_MESSAGE):
