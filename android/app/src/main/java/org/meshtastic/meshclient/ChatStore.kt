@@ -397,8 +397,10 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
      * Дискрипторы схемы для сторонних инструментов (DBeaver и т.п.): таблица
      * schema_docs (объект/поле/описание) + rus-представления над таблицами.
      * Приложение эти объекты не использует; создание идемпотентно и
-     * best-effort (ошибка не ломает открытие БД). Наполнение — только если
-     * таблица пуста (один раз на БД).
+     * best-effort (ошибка не ломает открытие БД). Наполнение пересоздаётся
+     * при каждом экземпляре (самолечение): условное «только если таблица
+     * пуста» не добавило бы новые описания на существующих БД (пробел
+     * telemetry_samples/channels — ревью 28.12); ~60 строк — дёшево.
      */
     private fun installSchemaDocs() {
         runCatching {
@@ -406,13 +408,12 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
                 "CREATE TABLE IF NOT EXISTS schema_docs (" +
                     "object_name TEXT NOT NULL, field_name TEXT NOT NULL, " +
                     "description TEXT NOT NULL)")
-            if (countTable("schema_docs") == 0L) {
-                for ((obj, field, desc) in SCHEMA_DOCS) {
-                    backend.run(
-                        "INSERT INTO schema_docs (object_name, field_name, description) " +
-                            "VALUES (?,?,?)",
-                        listOf(obj, field, desc))
-                }
+            backend.exec("DELETE FROM schema_docs")
+            for ((obj, field, desc) in SCHEMA_DOCS) {
+                backend.run(
+                    "INSERT INTO schema_docs (object_name, field_name, description) " +
+                        "VALUES (?,?,?)",
+                    listOf(obj, field, desc))
             }
             for (sql in SCHEMA_VIEWS) backend.exec(sql)
         }.onFailure {
@@ -476,6 +477,42 @@ class ChatStore(file: File, backend: SqlBackend? = null) {
             Triple("nodes", "longitude", "Долгота последней известной позиции; NULL — не задана."),
             Triple("nodes", "alt", "Высота последней известной позиции, метры; NULL — не задана."),
             Triple("nodes", "last_heard", "Когда ноду последний раз слышали (ISO8601, UTC); NULL — не слышали/неизвестно."),
+            Triple("telemetry_samples", "", "Сэмплы телеметрии рации (0.13.0 §5): по строке на пакет TELEMETRY_APP. Под графики трендов батареи/напряжения/температуры (кандидат 0.14); ретенция 500 сэмплов на ноду при вставке."),
+            Triple("telemetry_samples", "id", "Номер строки (первичный ключ, автоинкремент)."),
+            Triple("telemetry_samples", "node_num", "Номер ноды — отправителя пакета телеметрии."),
+            Triple("telemetry_samples", "ts", "Время пакета (Unix epoch, секунды; tel_time пакета или время приёма)."),
+            Triple("telemetry_samples", "kind", "Вид пакета: 1 — метрики устройства (DeviceMetrics), 2 — окружение (EnvironmentMetrics), 3 — питание (PowerMetrics)."),
+            Triple("telemetry_samples", "battery", "Уровень батареи, проценты (DeviceMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "voltage", "Напряжение батареи, вольты (DeviceMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "env_voltage", "Напряжение датчика, вольты (EnvironmentMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "channel_utilization", "Загрузка канала, проценты 0–100 (DeviceMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "air_util_tx", "Эфирное время на передачу, проценты 0–100 (DeviceMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "uptime_seconds", "Аптайм ноды, секунды (DeviceMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "temperature", "Температура воздуха, °C (EnvironmentMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "humidity", "Влажность, проценты (EnvironmentMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "pressure", "Атмосферное давление, гПа (EnvironmentMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "gas_resistance", "Сопротивление газа, МОм (EnvironmentMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "current", "Ток, амперы (EnvironmentMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "iaq", "Индекс качества воздуха (IAQ, EnvironmentMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "ch1_voltage", "Напряжение канала 1, вольты (PowerMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "ch1_current", "Ток канала 1, амперы (PowerMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "ch2_voltage", "Напряжение канала 2, вольты (PowerMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "ch2_current", "Ток канала 2, амперы (PowerMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "ch3_voltage", "Напряжение канала 3, вольты (PowerMetrics); NULL — нет данных."),
+            Triple("telemetry_samples", "ch3_current", "Ток канала 3, амперы (PowerMetrics); NULL — нет данных."),
+            Triple("channels", "", "Конфигурация каналов БЕЗ PSK (0.13.1): имена/роли для списка каналов до подключения (паттерн таблицы nodes). PSK не персистится (решение: без новой экспозиции ключей в БД)."),
+            Triple("channels", "idx", "Индекс канала (первичный ключ)."),
+            Triple("channels", "name", "Имя канала; пусто — неизвестно."),
+            Triple("channels", "role", "Роль канала: 0 — выключен, 1 — основной, 2 — вторичный (ChannelRole)."),
+            Triple("channels", "uplink", "1 — uplink включён (сообщения уходят в mesh); 0 — выключен."),
+            Triple("messages_fts", "", "Полнотекстовый индекс FTS5 по текстам сообщений (0.13.0 §4): внешняя content-таблица (content='messages'), синхронизируется триггерами; используется глобальным поиском search(); rebuild при миграции v1→v2."),
+            Triple("messages_fts", "text", "Текст сообщения (поисковая колонка)."),
+            Triple("messages_fts", "conv_key", "Ключ чата («node:<номер>» / «chan:<индекс>»); UNINDEXED — не ищется, фильтрует результаты."),
+            Triple("messages_fts", "packet_id", "ID пакета Meshtastic; UNINDEXED — не ищется, открывает чат результата."),
+            Triple("schema_docs", "", "Справочник русских описаний таблиц и полей (эта таблица); пересоздаётся при каждом экземпляре ChatStore (самолечение для существующих БД)."),
+            Triple("schema_docs", "object_name", "Имя таблицы; пустой field_name — описание таблицы."),
+            Triple("schema_docs", "field_name", "Имя поля; пусто — описание уровня таблицы."),
+            Triple("schema_docs", "description", "Описание на русском языке."),
         )
 
         /** Представления с русскими именами и колонками — для просмотра в DBeaver. */

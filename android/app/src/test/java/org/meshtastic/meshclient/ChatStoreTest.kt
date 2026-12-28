@@ -45,6 +45,59 @@ class ChatStoreTest {
     // с macOS serial-очередь + 0.6 с): scheduleSave/flushPending/close ----
 
     @Test
+    fun testSchemaDocsCoverAllTablesAndColumns() {
+        // Все таблицы БД (sqlite_master) и их колонки (pragma table_info)
+        // имеют русское описание в schema_docs — ревью 28.12 (пробел
+        // telemetry_samples/channels/messages_fts/schema_docs закрыт);
+        // тест — защита от повторения при добавлении новых таблиц
+        val file = File.createTempFile("meshclient-docs-test", ".json")
+        file.deleteOnExit()
+        val store = jdbcChatStore(file)
+        store.save(ChatStore.Archive()) // инициализация схемы + schema_docs
+
+        val dbFile = File(file.absoluteFile.parentFile, file.nameWithoutExtension + ".db")
+        val backend = JdbcSqlBackend.open(dbFile)
+        try {
+            val docs = mutableSetOf<Pair<String, String>>()
+            backend.query("SELECT object_name, field_name FROM schema_docs", emptyList()) { row ->
+                docs += (row[0] as String) to (row[1] as String)
+            }
+            val tables = mutableListOf<String>()
+            backend.query(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                emptyList(),
+            ) { row ->
+                tables += row[0] as String
+            }
+            assertTrue("schema пуста — тесту нечего проверять", tables.isNotEmpty())
+            // FTS5 создаёт служебные теневые таблицы <имя>_data/_idx/_docsize/
+            // _config (внутреннее устройство виртуальной таблицы) — не схема
+            // пользователя; исключаем из проверки покрытия
+            val ftsTables = mutableListOf<String>()
+            backend.query("SELECT name FROM sqlite_master WHERE sql LIKE '%USING fts5%'",
+                          emptyList()) { row ->
+                ftsTables += row[0] as String
+            }
+            fun isFtsShadow(name: String) = ftsTables.any { name.startsWith("${it}_") }
+            val missing = mutableListOf<String>()
+            for (t in tables) {
+                if (isFtsShadow(t)) continue
+                if ((t to "") !in docs) missing += "$t (таблица)"
+                val cols = mutableListOf<String>()
+                backend.query("PRAGMA table_info($t)", emptyList()) { row ->
+                    cols += row[1] as String
+                }
+                for (c in cols) {
+                    if ((t to c) !in docs) missing += "$t.$c"
+                }
+            }
+            assertTrue("нет русскоязычных описаний: $missing", missing.isEmpty())
+        } finally {
+            backend.close()
+        }
+    }
+
+    @Test
     fun testScheduleSaveFlushPending() {
         val file = File(tempDir.root, "chats.json")
         val store = jdbcChatStore(file)
