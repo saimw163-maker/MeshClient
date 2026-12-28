@@ -25,6 +25,19 @@ APP="${1:-build/MeshClient.app}"
 SIGN_IDENTITY="${MESHC_SIGN_IDENTITY-MeshClient Dev}"
 IDENTITY_DIR="build/sign-identity"
 
+# Защита от инъекции в openssl.cnf (P3-хвост ревью 06): имя идентичности
+# попадает в distinguished_name конфига openssl req — допускаем только
+# безопасные символы (пустая строка — легитимный режим ad-hoc)
+if [ -n "$SIGN_IDENTITY" ]; then
+    case "$SIGN_IDENTITY" in
+        *[!A-Za-z0-9\ ._-]*)
+            echo "!! MESHC_SIGN_IDENTITY содержит недопустимые символы — допускаются" >&2
+            echo "   буквы, цифры, пробел, точка, дефис, подчёркивание" >&2
+            exit 1
+            ;;
+    esac
+fi
+
 if [ ! -d "$APP" ]; then
     echo "Ошибка: бандл $APP не найден — сначала соберите его (Scripts/make_app.sh)" >&2
     exit 1
@@ -115,7 +128,7 @@ CNF
         echo "    ВНИМАНИЕ: не удалось автоматически установить доверие сертификату."
         echo "    Если подпись/уведомления не работают, выполните:"
         echo "      sudo security add-trusted-cert -d -r trustRoot -p codeSign \\"
-        echo "           -k /Library/Keychains/System.keychain $IDENTITY_DIR/cert.pem"
+        echo "           -k /Library/Keychains/System.keychain \"$IDENTITY_DIR/cert.pem\""
     fi
 }
 
@@ -134,9 +147,19 @@ else
         codesign --force --sign "$SIGN_IDENTITY" --timestamp=none "$APP"
     else
         echo "!! Не удалось создать идентичность '$SIGN_IDENTITY' — откат на ad-hoc." >&2
+        echo "   Если keychain заблокирован: security unlock-keychain" >&2
+        echo "   ~/Library/Keychains/login.keychain-db" >&2
         sign_adhoc
     fi
 fi
 
 echo "==> Проверка подписи:"
 codesign -dv "$APP" 2>&1 | grep -E "Identifier|Authority|TeamIdentifier|Signature" || true
+# Структурная проверка подписи (P3-хвост ревью 06): доверие/нотация не
+# проверяются — только валидность подписи бандла
+if codesign --verify --strict "$APP" 2>/dev/null; then
+    echo "    codesign --verify: OK"
+else
+    echo "!! codesign --verify --strict: подпись не прошла проверку" >&2
+    exit 1
+fi

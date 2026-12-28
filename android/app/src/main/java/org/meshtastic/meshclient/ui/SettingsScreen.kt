@@ -543,7 +543,7 @@ private fun CannedMessagesSection(
                 onClick = { session.refreshCannedMessages() },
                 enabled = !session.cannedMessagesBusy,
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Обновить") }
+            ) { Text("Обновить с рации") }
             Button(
                 onClick = {
                     session.setCannedMessages(

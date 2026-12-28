@@ -30,5 +30,6 @@ third_party/
 # Хранение мейнтейнеров: ~/.meshclient (см. CONTRIBUTING.md)
 *.jks
 *.p12
+*.pem
 *.keystore
 signing/

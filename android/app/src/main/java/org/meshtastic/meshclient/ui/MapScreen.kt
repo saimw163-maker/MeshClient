@@ -10,10 +10,13 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,6 +24,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LocalContentColor
@@ -271,7 +275,12 @@ fun MapScreen(
                 positions = nodesWithGeo.associate {
                     it.num to (it.latitude!! to it.longitude!!)
                 },
-            )?.takeIf { path -> path.points.any { it.badge != null } }
+            )?.takeIf { path -> path.points.size >= 2 }
+            // Требование бейджа убрано (P3-хвост ревью 06 — легенда «прямая
+            // связь» была мертва): прямой маршрут (своя нода — целевая, без
+            // промежуточных hop-ов) теперь рисуется трассой, легенда достижима.
+            // Геометрия <2 точек не рисуется (гард addRouteLine + легенда);
+            // паритет с macOS MapView.traceRoute (points.count >= 2)
         }
     }
 
@@ -510,10 +519,31 @@ fun MapScreen(
             }
         }
         Spacer(Modifier.height(4.dp))
-        AndroidView(
-            factory = { mapView },
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-        )
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            AndroidView(
+                factory = { mapView },
+                modifier = Modifier.fillMaxWidth().fillMaxHeight(),
+            )
+            // Легенда маршрута трассировки (низ-лево; паритет с оверлеем
+            // macOS MapView): число hop-ов + сколько пропущено в геометрии.
+            // Раньше легенда была только на macOS (TraceRoutePath.legend на
+            // Android не вызывалась — P3-хвост ревью 06)
+            traceRoute?.let { path ->
+                Text(
+                    TraceRoutePath.legend(path.hopCount, path.missingCount),
+                    fontSize = 12.sp,
+                    color = androidx.compose.ui.graphics.Color.White,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(12.dp)
+                        .background(
+                            androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f),
+                            RoundedCornerShape(12.dp),
+                        )
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                )
+            }
+        }
     }
 
     // Экспорт позиций (0.13.0 §3): диалог выбора формата (порт меню macOS

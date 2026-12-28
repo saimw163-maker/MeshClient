@@ -63,6 +63,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
@@ -306,22 +308,30 @@ private fun ChatScreenScaffold(
     val context = LocalContext.current
 
     // SAF-ланчеры экспорта: по одному на формат (CreateDocument фиксирует
-    // MIME при создании ланчера)
+    // MIME при создании ланчера). pendingExport расходуется один раз и
+    // сбрасывается в любом исходе (P3-хвост ревью 06: после отмены SAF
+    // снимок «залипал» — следующий выбор формата писал бы устаревшие данные)
     val exportJsonLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")) { uri ->
-        pendingExport?.let { snapshot ->
+        val snapshot = pendingExport
+        pendingExport = null
+        if (uri != null && snapshot != null) {
             scope.launch { writeExportBytes(context, uri, snapshot, ChatExport.Format.JSON, title) }
         }
     }
     val exportCsvLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/csv")) { uri ->
-        pendingExport?.let { snapshot ->
+        val snapshot = pendingExport
+        pendingExport = null
+        if (uri != null && snapshot != null) {
             scope.launch { writeExportBytes(context, uri, snapshot, ChatExport.Format.CSV, title) }
         }
     }
     val exportHtmlLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/html")) { uri ->
-        pendingExport?.let { snapshot ->
+        val snapshot = pendingExport
+        pendingExport = null
+        if (uri != null && snapshot != null) {
             scope.launch { writeExportBytes(context, uri, snapshot, ChatExport.Format.HTML, title) }
         }
     }
@@ -799,29 +809,41 @@ private fun ChatScreenScaffold(
                 ) {
                 // Отправить свою геопозицию сообщением (POSITION_APP)
                 // С подтверждением: «Вы хотите отправить своё местонахождение?»
-                // (без позиции диалог не показываем — ошибка в статусе)
+                // (без позиции диалог не показываем — ошибка в статусе).
+                // Disabled вне подключения (паритет с macOS .disabled) +
+                // TalkBack-описание (P3-хвост ревью 06)
                 IconButton(onClick = {
                     if (session.effectivePosition() != null) {
                         showSendPositionConfirm = true
                     } else {
                         onSendPosition()
                     }
-                }) {
-                    Text("📍", fontSize = 18.sp)
+                }, enabled = session.connected) {
+                    Text("📍", fontSize = 18.sp,
+                        modifier = Modifier.clearAndSetSemantics {
+                            contentDescription = "Отправить свою геопозицию"
+                        })
                 }
                 // Быстрый ответ: заготовки сообщений рации (CannedMessageModule).
                 // Тап по заготовке отправляет её текст как обычное сообщение чата;
-                // если заготовки не загружены — грузим по требованию (get-запрос)
+                // если заготовки не загружены — грузим по требованию (get-запрос).
+                // Disabled вне подключения (паритет с macOS) + TalkBack-описание
                 IconButton(onClick = {
                     showCanned = true
                     if (session.cannedMessages.isEmpty()) {
                         session.refreshCannedMessages()
                     }
-                }) {
-                    Text("⚡", fontSize = 18.sp)
+                }, enabled = session.connected) {
+                    Text("⚡", fontSize = 18.sp,
+                        modifier = Modifier.clearAndSetSemantics {
+                            contentDescription = "Быстрый ответ — заготовки рации"
+                        })
                 }
-                IconButton(onClick = { showEmoji = true }) {
-                    Text("☺", fontSize = 22.sp)
+                IconButton(onClick = { showEmoji = true }, enabled = session.connected) {
+                    Text("☺", fontSize = 22.sp,
+                        modifier = Modifier.clearAndSetSemantics {
+                            contentDescription = "Эмодзи"
+                        })
                 }
                 OutlinedTextField(
                     value = draft,

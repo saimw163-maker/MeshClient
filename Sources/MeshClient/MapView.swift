@@ -165,13 +165,13 @@ struct MapView: View {
             route: route,
             ownNodeNum: session.myNodeNum == 0 ? nil : session.myNodeNum,
             positions: nodePositions)
-        // Геометрия осмысленна, если хотя бы один hop с позицией нашёлся
-        // (иначе — прежняя прямая; бейдж есть только у промежуточных hop-ов).
-        // Полилиния <2 точек не рисует ничего (ревью P1.6: при одном hop-е
-        // с позицией бейджи/легенда появлялись бы без линии — лучше
-        // фолбэк на оранжевую прямую; паритет с Android points.size >= 2)
-        guard let path, path.points.count >= 2,
-              path.points.contains(where: { $0.badge != nil }) else { return nil }
+        // Геометрия осмысленна если нашлись ≥2 точки (иначе — прежняя прямая;
+        // полилиния <2 точек не рисует ничего — ревью P1.6). Требование
+        // бейджа убрано (P3-хвост ревью 06 — легенда «прямая связь» была
+        // мертва): прямой маршрут (своя нода — целевая, без промежуточных
+        // hop-ов) теперь рисуется трассой с легендой «Маршрут: прямая связь»;
+        // паритет с Android MapScreen (points.size >= 2)
+        guard let path, path.points.count >= 2 else { return nil }
         return path
     }
 
