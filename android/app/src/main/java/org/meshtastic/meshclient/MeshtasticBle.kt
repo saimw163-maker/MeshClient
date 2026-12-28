@@ -107,7 +107,7 @@ class MeshtasticBle(private val context: Context) {
 
     // Единственный экземпляр сканера: на части устройств (Samsung)
     // adapter.bluetoothLeScanner при каждом вызове отдаёт НОВЫЙ экземпляр,
-    // и stopScan через другой实例 не останавливает скан →
+    // и stopScan через другой экземпляр не останавливает скан →
     // следующий startScan получает SCAN_FAILED_ALREADY_STARTED (code=1)
     private var cachedScanner: BluetoothLeScanner? = null
 

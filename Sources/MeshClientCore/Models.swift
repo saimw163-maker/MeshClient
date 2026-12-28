@@ -361,7 +361,7 @@ public struct ReactionChip: Hashable, Identifiable {
 
 /// Bluetooth-настройки рации (сырые значения из события MeshC)
 public struct RadioBluetoothInfo: Hashable {
-    /// 0 = Random PIN, 1 = Fixed PIN, 2 = No PIN
+    /// 0 = случайный PIN, 1 = фиксированный PIN, 2 = без PIN
     public var modeRaw: Int32
     public var fixedPin: UInt32
     public var enabled: Bool
@@ -398,7 +398,7 @@ public struct RadioLoraInfo: Hashable {
     public var transparentMode: Bool
     public var paFanDisabled: Bool
     public var femLnaMode: UInt32
-    /// repeated ignore_incoming (≤4)
+    /// повторяющийся ignore_incoming (≤4)
     public var ignoreIncoming: [UInt32]
     public var configOkToMqtt: Bool
 

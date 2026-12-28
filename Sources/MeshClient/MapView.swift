@@ -281,6 +281,7 @@ struct MapView: View {
             firstNodeCoord: firstNodeCoord,
             focusPointCoord: focusPointCoord,
             focusNodeCoord: focusNodeCoord,
+            focusNodeNum: session.mapFocusNodeNum,
             allNodeCoords: allNodeCoords,
             centerRequest: centerRequest,
         )
@@ -421,6 +422,11 @@ private struct MeshMapView: NSViewRepresentable {
     let firstNodeCoord: CLLocationCoordinate2D?
     let focusPointCoord: CLLocationCoordinate2D?
     let focusNodeCoord: CLLocationCoordinate2D?
+    /// Номер фокусной ноды (для ключа смены фокуса — БЕЗ координат:
+    /// обновление позиции фокусной ноды (GPS/дамп) не должно переза
+    /// центрировать карту — ревью 28.12, паритет со старым
+    /// onChange(of: mapFocusNodeNum))
+    let focusNodeNum: UInt32?
     let allNodeCoords: [CLLocationCoordinate2D]
     let centerRequest: Int
 
@@ -500,9 +506,6 @@ private struct MeshMapView: NSViewRepresentable {
                     coordinate: CLLocationCoordinate2D(latitude: fp.latitude,
                                                        longitude: fp.longitude)))
             }
-            // Диагностика пайплайна кластеризации (diagnostics.log):
-            // сколько аннотаций/кластеров создано на каждом sync
-            Diagnostics.log("map: sync — аннотаций: \(newAnnotations.count), кластеров: \(clusterCount), cellLon: \(parent.clusterCellLon.map { String(format: "%.6f", $0) } ?? "nil")")
             mapView.addAnnotations(newAnnotations)
             syncBalloon(mapView)
             mapView.removeOverlays(mapView.overlays)
@@ -629,9 +632,14 @@ private struct MeshMapView: NSViewRepresentable {
                 fitAllNodes()
                 return
             }
-            let focusKey = [parent.focusPointCoord?.latitude, parent.focusPointCoord?.longitude,
-                            parent.focusNodeCoord?.latitude, parent.focusNodeCoord?.longitude]
-                .map { String(format: "%.5f", $0 ?? -999) }.joined(separator: "|")
+            // Ключ смены фокуса — номер фокусной ноды + координата точки
+            // геопозиции (она статична). Координаты фокусной НОДы не входят:
+            // обновление её позиции (GPS/дамп) не перезацентрирует карту
+            // (паритет со старым onChange(of: mapFocusNodeNum); ревью 28.12)
+            let focusKey = "\(parent.focusNodeNum ?? 0)|" +
+                (parent.focusPointCoord.map {
+                    String(format: "%.5f,%.5f", $0.latitude, $0.longitude)
+                } ?? "none")
             if focusKey != lastFocusKey {
                 lastFocusKey = focusKey
                 if parent.focusPointCoord != nil || parent.focusNodeCoord != nil {
@@ -714,12 +722,6 @@ private struct MeshMapView: NSViewRepresentable {
                 view.image = MapMarkerRenderer.clusterImage(count: cluster.group.members.count)
                 // Метка доступности (иначе аннотации — безымянные AXImage)
                 view.setAccessibilityLabel("Кластер: \(cluster.group.members.count) нод")
-                // Диагностика hit-зоны (ручной тест 28.12: клик по кружку
-                // не доходил до didSelect — проверить frame/position)
-                Diagnostics.log(String(format: "map: cluster view — members=%d frame=%@ image=%@",
-                                       cluster.group.members.count,
-                                       NSStringFromRect(view.frame),
-                                       view.image != nil ? "yes" : "no"))
                 return view
             }
             if annotation is FocusPointAnnotation {
