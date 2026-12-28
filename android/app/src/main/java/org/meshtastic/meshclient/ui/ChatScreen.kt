@@ -40,6 +40,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -49,8 +51,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -415,14 +415,7 @@ private fun ChatScreenScaffold(
             // (nodeInfo == null) — без вкладок, привычный единый экран
             val showTabs = nodeInfo != null
             if (showTabs) {
-                TabRow(selectedTabIndex = selectedTab) {
-                    Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }) {
-                        Text("Информация", modifier = Modifier.padding(vertical = 12.dp))
-                    }
-                    Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }) {
-                        Text("Чат", modifier = Modifier.padding(vertical = 12.dp))
-                    }
-                }
+                NodeCardTabs(selected = selectedTab, onSelect = { selectedTab = it })
             }
             if (showTabs && selectedTab == 0) {
                 // Вкладка «Информация»: панель о ноде + кнопки (скроллится;
@@ -1639,6 +1632,65 @@ internal fun exportNodeNames(session: MeshSession, nums: Collection<UInt>): Map<
 
 /** Запись байтов экспорта в выбранный файл (SAF) + подтверждение/ошибка
     через Toast и Diagnostics (паттерны остального UI) */
+/**
+ * Сегментированные вкладки карточки ноды («Информация»/«Чат») — pill-стиль
+ * (сегмент-контрол): скруглённый контейнер surfaceVariant, активная пилюля
+ * залита primary (onPrimary-текст), плавная цветовая анимация переключения
+ * (200 мс). Раньше — дефолтный TabRow с чёрточкой-индикатором. Android-
+ *-only: на macOS у карточки нод вкладок нет (сайдбар-модель) — правило
+ * паритета к декоративному контролю не применяется.
+ */
+@Composable
+private fun NodeCardTabs(selected: Int, onSelect: (Int) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(50))
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        listOf("Информация" to 0, "Чат" to 1).forEach { (label, index) ->
+            val isSelected = selected == index
+            val pillColor by animateColorAsState(
+                targetValue = if (isSelected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    Color.Transparent
+                },
+                label = "node-card-tab-pill",
+                animationSpec = tween(durationMillis = 200),
+            )
+            val contentColor by animateColorAsState(
+                targetValue = if (isSelected) {
+                    MaterialTheme.colorScheme.onPrimary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                label = "node-card-tab-content",
+                animationSpec = tween(durationMillis = 200),
+            )
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(50))
+                    .background(pillColor)
+                    .clickable { onSelect(index) }
+                    .padding(vertical = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    color = contentColor,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
 internal suspend fun writeExportBytes(context: Context, uri: Uri?, snapshot: ChatExport.Snapshot,
                                       format: ChatExport.Format, chatTitle: String) {
     if (uri == null) return // пользователь отменил выбор файла
