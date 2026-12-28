@@ -822,8 +822,11 @@ private struct MeshMapView: NSViewRepresentable {
                 renderer.lineWidth = 2
                 renderer.lineDashPattern = [6, 4]
             } else if heardLines.contains(where: { $0 === overlay }) {
-                renderer.strokeColor = .systemGreen
-                renderer.lineWidth = 1.8
+                // Трассы «в эфире» — ярко-весенний зелёный #00E676 (A400),
+                // паритет с Android COLOR_HEARD_TRACE (запрос 28.12: раньше
+                // .systemGreen — тусклый, сливался с картой); толщина 2.5
+                renderer.strokeColor = NSColor(red: 0, green: 0.902, blue: 0.463, alpha: 1)
+                renderer.lineWidth = 2.5
                 renderer.lineDashPattern = [4, 3]
             }
             return renderer

@@ -607,13 +607,15 @@ private val COLOR_ROUTE_LINE = 0xFFFF6D00.toInt()
     прямой «своя—целевая») и номерных бейджей hop-ов */
 private val COLOR_TRACE_ROUTE = 0xFF9C27B0.toInt()
 
-/** Цвет зелёных трасс «своя нода → слышимые ноды» (режим «В эфире»;
-    паритет с macOS MapView: .green пунктир; совпадает с цветом маркера
-    своей ноды — своя нода и её трассы — одна зелёная ветка) */
-private val COLOR_HEARD_TRACE = 0xFF4CAF50.toInt()
+/** Трассы «в эфире» «своя нода → слышимые ноды» — ярко-весенний зелёный
+ *  A400 (запрос 28.12: раньше Green 500 (0xFF4CAF50, = цвет маркера своей
+ *  ноды) сливался с растительностью на карте; A400 — высокая светлота,
+ *  хорошо заметен на любых тайлах; паритет с macOS MapView #00E676) */
+private val COLOR_HEARD_TRACE = 0xFF00E676.toInt()
 
 /** Compose-цвет кнопки «В эфире» во включённом состоянии (#4CAF50 — цвет
-    маркера своей ноды и трасс; Int-константы COLOR_* выше — для osmdroid-канвы).
+    маркера своей ноды; трассы «в эфире» — ярче, COLOR_HEARD_TRACE #00E676;
+    Int-константы COLOR_* выше — для osmdroid-канвы).
     ВАЖНО: float-конструктор RGB — Color(ULong) с «сырым» 0xAARRGGBB в новом
     Compose интерпретируется как упакованный цвет с ID цветового пространства
     (ArrayIndexOutOfBoundsException при отрисовке фона кнопки) */
@@ -767,7 +769,9 @@ private fun addHeardTraces(mapView: MapView, session: MeshSession,
         val line = Polyline(mapView)
         line.setPoints(listOf(ownPoint, GeoPoint(node.latitude!!, node.longitude!!)))
         line.outlinePaint.color = COLOR_HEARD_TRACE
-        line.outlinePaint.strokeWidth = 1.8f * density
+        // Толщина 2.5dp (раньше 1.8) — яркая толстая линия лучше видна
+        // (запрос 28.12; паритет с macOS lineWidth 2.5)
+        line.outlinePaint.strokeWidth = 2.5f * density
         line.outlinePaint.pathEffect = DashPathEffect(floatArrayOf(4f * density, 3f * density), 0f)
         mapView.overlays.add(line)
     }
