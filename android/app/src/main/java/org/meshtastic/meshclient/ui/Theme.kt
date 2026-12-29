@@ -1,5 +1,6 @@
 package org.meshtastic.meshclient.ui
 
+import androidx.annotation.StringRes
 import android.content.Context
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
@@ -9,12 +10,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.mutableStateOf
+import org.meshtastic.meshclient.R
 
 /** Выбор темы в приложении (Настройки → Внешний вид) */
-enum class AppTheme(val label: String) {
-    System("Система"),
-    Light("Светлая"),
-    Dark("Тёмная"),
+enum class AppTheme(@StringRes val labelRes: Int) {
+    System(R.string.theme_system),
+    Light(R.string.theme_light),
+    Dark(R.string.theme_dark),
 }
 
 /**

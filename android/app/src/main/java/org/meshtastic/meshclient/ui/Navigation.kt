@@ -1,5 +1,6 @@
 package org.meshtastic.meshclient.ui
 
+import androidx.annotation.StringRes
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
@@ -39,6 +40,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -47,6 +49,7 @@ import androidx.compose.ui.unit.sp
 import org.meshtastic.meshclient.BuildConfig
 import org.meshtastic.meshclient.Diagnostics
 import org.meshtastic.meshclient.MeshtasticService
+import org.meshtastic.meshclient.R
 
 /** Экраны-чаты (стек поверх вкладок) */
 private sealed class ChatScreen {
@@ -54,8 +57,9 @@ private sealed class ChatScreen {
     data class Group(val channelIndex: Int) : ChatScreen()
 }
 
-private enum class Tab(val label: String) {
-    Nodes("Узлы"), Channels("Каналы"), Map("Карта"), Settings("Настройки"),
+private enum class Tab(@StringRes val labelRes: Int) {
+    Nodes(R.string.nav_nodes), Channels(R.string.nav_channels),
+    Map(R.string.nav_map), Settings(R.string.nav_settings),
 }
 
 /**
@@ -105,7 +109,7 @@ fun MeshClientApp() {
                 lastBackAt = now
                 Toast.makeText(
                     activityContext,
-                    "Для выхода из программы нажмите кнопку «назад» ещё раз",
+                    activityContext.getString(R.string.nav_exit_hint),
                     Toast.LENGTH_SHORT,
                 ).show()
             }
@@ -174,29 +178,27 @@ fun MeshClientApp() {
             ) {
                 if (permsDenied) {
                     Text(
-                        "Bluetooth-разрешения не выданы",
+                        stringResource(R.string.nav_ble_permissions_title),
                         color = MaterialTheme.colorScheme.onSurface,
                         fontWeight = FontWeight.Medium,
                         textAlign = TextAlign.Center,
                     )
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "Без них приложение не может подключиться к рации. " +
-                            "Выдайте разрешения Bluetooth в настройках — " +
-                            "после возвращения в приложение сервис запустится сам.",
+                        stringResource(R.string.nav_ble_permissions_caption),
                         color = MaterialTheme.colorScheme.secondary,
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center,
                     )
                     Spacer(Modifier.height(16.dp))
                     Button(onClick = { org.meshtastic.meshclient.openAppSettings(context) }) {
-                        Text("Открыть настройки")
+                        Text(stringResource(R.string.nav_open_settings))
                     }
                 } else {
                     CircularProgressIndicator()
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        "Запуск BLE-сервиса${".".repeat(dots)}",
+                        stringResource(R.string.nav_ble_starting) + ".".repeat(dots),
                         color = androidx.compose.material3.MaterialTheme.colorScheme.secondary,
                     )
                 }
@@ -235,7 +237,7 @@ fun MeshClientApp() {
                 // «MeshClient <версия>» — постоянно (паритет заголовка окна
                 // macOS, видимого на любом экране); за ней — раздел, где
                 // находишься (0.15.0 UI: версия + навигация в одном заголовке)
-                title = { Text("MeshClient ${BuildConfig.VERSION_NAME} · ${tab.label}") },
+                title = { Text("MeshClient ${BuildConfig.VERSION_NAME} · ${stringResource(tab.labelRes)}") },
                 actions = {
                     ownerName?.let { name ->
                         // Заголовок «MeshClient» рендерится стилем titleTextStyle
@@ -264,26 +266,26 @@ fun MeshClientApp() {
                 NavigationBarItem(
                     selected = tab == Tab.Nodes,
                     onClick = { tab = Tab.Nodes },
-                    icon = { Icon(Icons.Default.Face, "Узлы") },
-                    label = { Text(Tab.Nodes.label) },
+                    icon = { Icon(Icons.Default.Face, stringResource(R.string.nav_nodes)) },
+                    label = { Text(stringResource(Tab.Nodes.labelRes)) },
                 )
                 NavigationBarItem(
                     selected = tab == Tab.Channels,
                     onClick = { tab = Tab.Channels },
-                    icon = { Icon(Icons.Default.List, "Каналы") },
-                    label = { Text(Tab.Channels.label) },
+                    icon = { Icon(Icons.Default.List, stringResource(R.string.nav_channels)) },
+                    label = { Text(stringResource(Tab.Channels.labelRes)) },
                 )
                 NavigationBarItem(
                     selected = tab == Tab.Map,
                     onClick = { tab = Tab.Map },
-                    icon = { Icon(Icons.Default.Place, "Карта") },
-                    label = { Text(Tab.Map.label) },
+                    icon = { Icon(Icons.Default.Place, stringResource(R.string.nav_map)) },
+                    label = { Text(stringResource(Tab.Map.labelRes)) },
                 )
                 NavigationBarItem(
                     selected = tab == Tab.Settings,
                     onClick = { tab = Tab.Settings },
-                    icon = { Icon(Icons.Default.Settings, "Настройки") },
-                    label = { Text(Tab.Settings.label) },
+                    icon = { Icon(Icons.Default.Settings, stringResource(R.string.nav_settings)) },
+                    label = { Text(stringResource(Tab.Settings.labelRes)) },
                 )
             }
         },

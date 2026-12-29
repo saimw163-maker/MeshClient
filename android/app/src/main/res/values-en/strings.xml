@@ -3,7 +3,404 @@
      and the macOS L10n table; the compiler checks locale compositions —
      missing/extra keys fail the build (free parity gate). -->
 <resources>
+    <!-- ======== Common ======== -->
+    <string name="common_cancel">Cancel</string>
+    <string name="common_close">Close</string>
+    <string name="common_delete">Delete</string>
+    <string name="common_save">Save</string>
+    <string name="common_send">Send</string>
+    <string name="common_copy">Copy</string>
+    <string name="common_back">← Back</string>
+    <string name="common_ble_starting">Starting BLE service…</string>
+    <string name="common_just_now">just now</string>
+    <string name="common_minutes_ago">%1$d min ago</string>
+    <string name="common_hours_ago">%1$d h ago</string>
+    <string name="common_days_ago">%1$d d ago</string>
+    <string name="common_meters">%1$d m</string>
+    <string name="common_unknown_error">unknown</string>
+    <string name="common_export_error">Export error: %1$s</string>
+    <string name="common_uptime_dhm">%1$dd %2$dh %3$dm</string>
+    <string name="common_uptime_hm">%1$dh %2$dm</string>
+    <string name="common_uptime_ms">%1$dm %2$ds</string>
+    <string name="common_uptime_s">%1$ds</string>
+    <plurals name="common_hops">
+        <item quantity="one">%1$d hop</item>
+        <item quantity="other">%1$d hops</item>
+    </plurals>
+
+    <!-- ======== Navigation / service startup ======== -->
+    <string name="nav_nodes">Nodes</string>
+    <string name="nav_channels">Channels</string>
+    <string name="nav_map">Map</string>
+    <string name="nav_settings">Settings</string>
+    <string name="nav_exit_hint">Press back again to exit the app</string>
+    <string name="nav_ble_permissions_title">Bluetooth permissions not granted</string>
+    <string name="nav_ble_permissions_caption">Without them the app cannot connect to the radio. Grant Bluetooth permissions in settings — the service will start automatically when you return to the app.</string>
+    <string name="nav_open_settings">Open settings</string>
+    <string name="nav_ble_starting">Starting BLE service</string>
+
+    <!-- ======== Node list ======== -->
+    <string name="node_list_disconnected">Connection to the radio lost — node list cleared (waiting for reconnect)</string>
+    <string name="node_list_empty">No nodes yet — connect to a radio (Settings → Device)</string>
+    <string name="node_list_sort_by_km">By km</string>
+    <string name="node_list_refreshing">Updating…</string>
+    <string name="node_list_heard_summary">📡 Heard in the last hour: %1$d of %2$d</string>
+    <string name="node_list_refresh">Refresh node list</string>
+    <string name="node_list_empty_filter">No nodes for filter “%1$s”</string>
+    <string name="node_list_empty_filter_search">No nodes for filter “%1$s” — and none for “%2$s” either</string>
+    <string name="node_list_no_messages">No messages</string>
+    <string name="node_list_filter_all">All</string>
+    <string name="node_list_filter_favorite">Favorites</string>
+    <string name="node_list_filter_heard">Heard</string>
+
+    <!-- ======== Search ======== -->
+    <string name="search_nodes_placeholder">Search nodes…</string>
+    <string name="search_channels_placeholder">Search channels…</string>
+    <string name="search_messages_placeholder">Search messages…</string>
+    <string name="search_messages_header">Messages (%1$d)</string>
+    <string name="search_nothing_found">Nothing found</string>
+    <string name="search_nothing_found_query">Nothing found for “%1$s”</string>
+
+    <!-- ======== Node actions / node card ======== -->
+    <string name="node_delete_title">Delete node?</string>
+    <string name="node_delete_caption">The node will be removed from the radio\'s memory (admin remove_by_nodenum), and its chat history on this device. This action cannot be undone.</string>
+    <string name="node_action_unfavorite">☆ Remove from favorites</string>
+    <string name="node_action_favorite">⭐ Add to favorites</string>
+    <string name="node_action_unmute_notifications">🔔 Enable notifications</string>
+    <string name="node_action_mute_notifications">🔕 Mute notifications</string>
+    <string name="node_action_unignore">👁 Stop ignoring</string>
+    <string name="node_action_ignore">🚫 Ignore</string>
+    <string name="node_action_delete">🗑 Delete node…</string>
+    <string name="node_card_title">Node info</string>
+    <string name="node_card_id">Node ID</string>
+    <string name="node_card_name">Name</string>
+    <string name="node_card_short_name">Short name</string>
+    <string name="node_card_hardware">Hardware</string>
+    <string name="node_card_role">Role</string>
+    <string name="node_card_position">Position</string>
+    <string name="node_card_altitude_value">alt. %1$d m</string>
+    <string name="node_card_show_on_map">On map</string>
+    <string name="node_card_manual_lock">🔒 position manually fixed</string>
+    <string name="node_card_online">Online</string>
+    <string name="node_card_distance">Distance</string>
+    <string name="node_card_note">Note</string>
+    <string name="node_card_note_placeholder">local node label</string>
+    <string name="node_card_hops_to_us">Hops to us</string>
+    <string name="node_card_channel">Channel</string>
+    <string name="node_card_rx_pending">Requesting signal level…</string>
+    <string name="node_card_rx_level">Signal level</string>
+    <string name="node_card_rx_requested">requested %1$s</string>
+    <string name="node_card_rx_estimate">≈ %1$s by signal level — rough estimate (path-loss model; exact distance — from GPS above)</string>
+    <string name="node_card_rx_request">📶 Request signal level</string>
+    <string name="node_card_mqtt_via">via MQTT gateway</string>
+    <string name="node_card_fav_off">☆ Not favorite</string>
+    <string name="node_card_fav_on">⭐ Favorite</string>
+    <string name="node_card_unmute">🔔 Unmute</string>
+    <string name="node_card_mute">🔕 Mute</string>
+    <string name="node_card_unignore">👁 Don\'t ignore</string>
+    <string name="node_card_ignore">🚫 Ignore</string>
+
+    <!-- ======== Traceroute ======== -->
+    <string name="trace_building">Building route…</string>
+    <string name="trace_route">Route</string>
+    <string name="trace_route_requested">Route requested</string>
+    <string name="trace_route_failed">Route not built</string>
+    <string name="trace_request">🧭 Request route</string>
+
+    <!-- ======== Channels / channel editor ======== -->
+    <string name="channel_fallback_name">Channel %1$d</string>
+    <string name="channel_role_disabled_label">disabled</string>
+    <string name="channel_role_primary_label">primary</string>
+    <string name="channels_empty">No channels — create one</string>
+    <string name="channel_create">+ Create channel</string>
+    <string name="channel_editor_new_title">New channel</string>
+    <string name="channel_editor_edit_title">Channel “%1$s”</string>
+    <string name="channel_editor_name_label">Name</string>
+    <string name="channel_editor_psk_label">PSK (base64 or hex)</string>
+    <string name="channel_editor_psk_label_create">PSK (base64 or hex, empty — default network key)</string>
+    <string name="channel_editor_psk_hide">hide</string>
+    <string name="channel_editor_psk_show">show</string>
+    <string name="channel_editor_key_none">Key: no encryption</string>
+    <string name="channel_editor_key_default">Key: default network key</string>
+    <string name="channel_editor_key_custom">Key: custom (%1$d bytes)</string>
+    <string name="channel_editor_role">Role</string>
+    <string name="channel_editor_role_disabled">Disabled</string>
+    <string name="channel_editor_error_name">Enter a channel name</string>
+    <string name="channel_editor_error_psk">Failed to decode PSK — expected base64 or hex</string>
+    <string name="channel_editor_warning_psk_size">Non-standard key size (%1$d bytes) — saved, but verify the key</string>
+    <string name="channel_editor_create">Create</string>
+
+    <!-- ======== Chat ======== -->
+    <string name="chat_back">Back</string>
+    <string name="chat_load_older">⏫ Load older</string>
+    <string name="chat_scroll_to_latest">Jump to latest messages</string>
+    <string name="chat_message_actions">Message actions</string>
+    <string name="chat_show_on_map">📍 Show on map</string>
+    <string name="chat_custom_reaction">😊 Custom reaction…</string>
+    <string name="chat_reply">↩ Reply</string>
+    <string name="chat_copy">⧉ Copy</string>
+    <string name="chat_forward">➦ Forward…</string>
+    <string name="chat_share_chooser">Share message</string>
+    <string name="chat_share">↗ Share</string>
+    <string name="chat_delete">🗑 Delete</string>
+    <string name="chat_delete_title">Delete message?</string>
+    <string name="chat_delete_caption">The message will only disappear from the history on this device. The Meshtastic protocol does not transmit deletions — it will remain on other devices.</string>
+    <string name="chat_clear_title">Clear history?</string>
+    <string name="chat_clear_channel_caption">The entire channel history on this device will be deleted. Messages will remain on other devices.</string>
+    <string name="chat_clear_chat_caption">The entire chat history on this device will be deleted. Messages will remain on other devices.</string>
+    <string name="chat_clear">Clear</string>
+    <string name="chat_export_title">Export history</string>
+    <string name="chat_export_prompt">Chat “%1$s” — choose export format:</string>
+    <string name="chat_send_position_title">Send location?</string>
+    <string name="chat_send_position_prompt">Do you want to send your location?</string>
+    <string name="chat_send_position_coords">Coordinates to be sent: %1$s</string>
+    <string name="chat_send_position_group">ALL channel members will see the coordinates.</string>
+    <string name="chat_send_position_personal">The other person in this chat will receive the coordinates.</string>
+    <string name="chat_canned_busy">Loading from radio…</string>
+    <string name="chat_canned_empty">No presets set — add them in settings (the “Quick messages” section)</string>
+    <string name="chat_send_position_icon">Send your location</string>
+    <string name="chat_canned_icon">Quick reply — radio presets</string>
+    <string name="chat_input_placeholder">Message…</string>
+    <string name="chat_reaction_title">Reaction</string>
+    <string name="chat_reply_banner">Reply</string>
+    <string name="chat_forward_title">Forward message</string>
+    <string name="chat_forward_destination">Destination</string>
+    <string name="chat_forward_text">Message text</string>
+    <string name="chat_forward_action">Forward</string>
+    <string name="chat_tab_info">Info</string>
+    <string name="chat_tab_chat">Chat</string>
+    <plurals name="chat_search_matches">
+        <item quantity="one">%1$d match</item>
+        <item quantity="other">%1$d matches</item>
+    </plurals>
+
+    <!-- ======== Quick messages (CannedMessageModule) ======== -->
+    <string name="canned_title">Quick messages</string>
+    <string name="canned_item_label">Message %1$d</string>
+    <string name="canned_empty_not_connected">Connect to the radio — the quick messages list will load automatically</string>
+    <string name="canned_empty_none">No presets set — the radio replies to the quick-reply button without messages</string>
+    <string name="canned_empty_cannot_save">An empty list cannot be saved: the radio will keep the current one (firmware ignores an empty string)</string>
+    <string name="canned_add">Add</string>
+    <string name="canned_refresh">Refresh from radio</string>
+    <string name="canned_too_long">Total length %1$d bytes — over the radio limit (%2$d bytes). Shorten the list.</string>
+    <string name="canned_caption">Presets are available via the “quick reply” (⚡) button in chats and on the radio screen (CannedMessageModule).</string>
+
+    <!-- ======== Settings (app) ======== -->
+    <string name="settings_diagnostics">Diagnostics</string>
+    <string name="settings_diagnostics_caption">App activity log: connections, route tracing, errors. Copy or send a copy for bug reports.</string>
+    <string name="settings_diagnostics_open">Open log</string>
+    <string name="settings_diagnostics_title">Diagnostics log</string>
+    <string name="settings_diagnostics_copied">Copied (~%1$d KB)</string>
+    <string name="settings_diagnostics_email_subject">MeshClient: diagnostics log</string>
+    <string name="settings_diagnostics_share">Send log</string>
+    <string name="settings_help">Help</string>
+    <string name="settings_help_caption">Description of all app features: connection, chats, map, node management, route tracing, signal level, telemetry, and settings.</string>
+    <string name="settings_help_open">Open help</string>
+    <string name="settings_help_load_error">Failed to load the help document.</string>
+    <string name="settings_connection">Device &amp; connection</string>
+    <string name="settings_status">Status</string>
+    <string name="settings_connected">connected</string>
+    <string name="settings_not_connected">not connected</string>
+    <string name="settings_radio">Radio</string>
+    <string name="settings_my_node">My node</string>
+    <string name="settings_config">Configuration</string>
+    <string name="settings_config_loaded">loaded</string>
+    <string name="settings_error">Error</string>
+    <string name="settings_scan">Scan for radios</string>
+    <string name="settings_disconnect">Disconnect</string>
+    <string name="settings_no_devices">No devices found</string>
+    <string name="settings_scan_hint_connected">The radio is connected — connected radios don\'t broadcast and are invisible in scans. Tap “Disconnect”, then “Scan for radios” — the radio will appear in the list.</string>
+    <string name="settings_scan_hint_disconnected">Only broadcasting radios are visible in scans: a connected radio is invisible, a powered-off radio doesn\'t broadcast. Turn the radio on and move closer.</string>
+    <string name="settings_device_info">Device information</string>
+    <string name="settings_firmware">Firmware</string>
+    <string name="settings_firmware_edition">Edition</string>
+    <string name="settings_reboot_count">Reboots</string>
+    <string name="settings_nodedb_count">Nodes in database</string>
+    <string name="settings_connected_since">Connected since</string>
+    <string name="settings_owner_title">Owner name (set_owner)</string>
+    <string name="settings_owner_long">Long name (≤40)</string>
+    <string name="settings_owner_short">Short name (≤4)</string>
+    <string name="settings_owner_save">Save names</string>
+    <string name="settings_appearance">Appearance</string>
+    <string name="settings_theme">Theme</string>
+    <string name="settings_theme_system_caption">“System” follows the phone settings</string>
+    <string name="settings_chat_positions_title">Locations in chats</string>
+    <string name="settings_chat_positions_caption">Positions broadcast by other nodes\' radios to a channel (LongFast, etc.) update their coordinates on the map. Showing them as messages in channel chats is off by default (like the official Meshtastic client): auto-broadcasts don\'t spam chats. Personal positions (sent in a personal chat) are always shown.</string>
+    <string name="settings_chat_positions_toggle">Show channel broadcasts in chats</string>
+    <string name="settings_fixed_position_title">Fixed coordinates</string>
+    <string name="settings_fixed_position_locked">🔒 Hard lock is active — broadcast positions are ignored until you reset</string>
+    <string name="settings_fixed_position_disconnected">Not connected to the radio — coordinates can only be set after connecting (the “Device &amp; connection” section)</string>
+    <string name="settings_current_position">Current position</string>
+    <string name="settings_latitude">Latitude</string>
+    <string name="settings_longitude">Longitude</string>
+    <string name="settings_altitude">Altitude, m (optional)</string>
+    <string name="settings_set">Set</string>
+    <string name="settings_reset">Reset</string>
+    <string name="settings_phone_gps_title">Phone GPS for my node</string>
+    <string name="settings_phone_gps_caption">My node\'s position comes from the phone\'s GPS (map, centering, distances) when the radio has no GPS fix. The radio\'s position is then ignored.</string>
+    <string name="settings_phone_gps_toggle">Use phone GPS</string>
+    <string name="settings_phone_gps_permission_error">No location permission — enable it in Android settings</string>
+    <string name="settings_phone_gps_off">Off — my node\'s position comes from the radio.</string>
+    <string name="settings_phone_gps_fix">📍 Fix: %1$s (±%2$.0f m)</string>
+    <string name="settings_phone_gps_waiting">Waiting for GPS fix…</string>
+
+    <!-- ======== Settings → language (seed) ======== -->
     <string name="settings_language_title">Language</string>
     <string name="settings_language_system">System</string>
     <string name="settings_language_caption">Interface language applies instantly; "System" follows the device language.</string>
+
+    <!-- ======== Theme ======== -->
+    <string name="theme_system">System</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+
+    <!-- ======== Settings → radio modules (device settings) ======== -->
+    <string name="device_settings_refreshing">Refreshing from radio…</string>
+    <string name="device_settings_refresh">Refresh from radio</string>
+    <string name="device_settings_save">Save to radio</string>
+    <string name="device_settings_not_loaded">Configuration not loaded yet</string>
+    <string name="device_settings_code_fallback">code %1$d</string>
+    <string name="device_settings_telemetry_title">Telemetry</string>
+    <string name="device_settings_telemetry_empty">Telemetry configuration not loaded yet — tap “Refresh from radio”</string>
+    <string name="device_settings_telemetry_error">Telemetry intervals: integer seconds (max 4294967295)</string>
+    <string name="device_settings_telemetry_env_measure">Environment metrics collection</string>
+    <string name="device_settings_telemetry_device_broadcast">Broadcast device metrics to mesh</string>
+    <string name="device_settings_telemetry_air_measure">Air quality metrics collection</string>
+    <string name="device_settings_telemetry_device_interval">Device metrics interval, s (0 — don\'t broadcast)</string>
+    <string name="device_settings_telemetry_env_interval">Environment metrics interval, s (0 — don\'t broadcast)</string>
+    <string name="device_settings_telemetry_air_interval">Air quality interval, s (0 — don\'t broadcast)</string>
+    <string name="device_settings_telemetry_power_interval">Power metrics interval, s (0 — don\'t broadcast)</string>
+    <string name="device_settings_telemetry_health_interval">Health metrics interval, s (0 — don\'t broadcast)</string>
+    <string name="device_settings_telemetry_caption">Intervals are how often metrics are broadcast to the mesh network; 0 — don\'t broadcast (metrics are still available to a connected client). The radio will reboot after saving.</string>
+    <string name="device_settings_neighbor_title">Neighbors (Neighbor Info)</string>
+    <string name="device_settings_neighbor_empty">Neighbor Info configuration not loaded yet — tap “Refresh from radio”</string>
+    <string name="device_settings_neighbor_error">Update interval: integer seconds (max 4294967295)</string>
+    <string name="device_settings_neighbor_enabled">Broadcast neighbor info</string>
+    <string name="device_settings_neighbor_lora">Also transmit over LoRa</string>
+    <string name="device_settings_neighbor_interval">Update interval, s (minimum 14400 = 4 hours)</string>
+    <string name="device_settings_neighbor_interval_warning">Below the minimum (4 hours) — the radio will replace the value with the default (6 hours)</string>
+    <string name="device_settings_neighbor_caption">The module periodically broadcasts info about directly heard neighbors (mesh topology). “Over LoRa” — also over the air (unavailable on channels with the default key and name).</string>
+    <string name="device_settings_store_forward_title">Store &amp; forward</string>
+    <string name="device_settings_store_forward_empty">Store &amp; Forward configuration not loaded yet — tap “Refresh from radio”</string>
+    <string name="device_settings_store_forward_error">Store &amp; forward: integers (max 4294967295)</string>
+    <string name="device_settings_store_forward_enabled">Enable module</string>
+    <string name="device_settings_store_forward_heartbeat">Send heartbeat (server reachable)</string>
+    <string name="device_settings_store_forward_server">Server mode (store and forward on request)</string>
+    <string name="device_settings_store_forward_records">Record count (0 — 3/4 of free memory)</string>
+    <string name="device_settings_store_forward_history_max">Records per return (0 — 25)</string>
+    <string name="device_settings_store_forward_history_window">Return window, minutes (0 — 240)</string>
+    <string name="device_settings_store_forward_caption">A server radio stores incoming messages and forwards them on request. Server mode requires a device with PSRAM.</string>
+    <string name="device_settings_ext_notification_title">External notification</string>
+    <string name="device_settings_ext_notification_empty">External notification configuration not loaded yet — tap “Refresh from radio”</string>
+    <string name="device_settings_ext_notification_error">External notification: integers (max 4294967295)</string>
+    <string name="device_settings_ext_notification_enabled">Enable external notification</string>
+    <string name="device_settings_ext_notification_pwm">Use PWM buzzer</string>
+    <string name="device_settings_ext_notification_message">Alert on incoming messages</string>
+    <string name="device_settings_ext_notification_bell">Alert on bell character</string>
+    <string name="device_settings_ext_notification_output_ms">Pulse duration, ms (default 1000)</string>
+    <string name="device_settings_ext_notification_nag">Alert duration, s (0 — no repeat)</string>
+    <string name="device_settings_ext_notification_caption">Controls buzzer/vibration/ring outputs on the radio board (GPIO or PWM buzzer). “Bell character” — an ASCII character at the start of a message (e.g., from quick-message buttons).</string>
+    <string name="device_settings_position_beacons_title">Position beacons</string>
+    <string name="device_settings_position_beacons_empty">Position settings not loaded yet — tap “Refresh from radio”</string>
+    <string name="device_settings_position_beacons_error">Position beacons: integers (max 4294967295)</string>
+    <string name="device_settings_position_beacons_interval">Position beacon interval, s</string>
+    <string name="device_settings_position_beacons_smart">Smart broadcast (by motion/distance)</string>
+    <string name="device_settings_position_beacons_smart_min">Minimum smart broadcast interval, s</string>
+    <string name="device_settings_position_beacons_caption">The interval at which the radio automatically broadcasts its position to the mesh. “Smart broadcast” skips beacons when there is no motion/position change. The radio will reboot after saving.</string>
+    <string name="device_settings_bluetooth_title">Bluetooth pairing</string>
+    <string name="device_settings_bluetooth_mode">Current mode</string>
+    <string name="device_settings_bluetooth_mode_nopin">No PIN (open API)</string>
+    <string name="device_settings_bluetooth_fixed_pin_label">Fixed PIN (for Fixed PIN mode)</string>
+    <string name="device_settings_bluetooth_nopin_warning">Warning: No PIN opens the API without a password — debug only</string>
+    <string name="device_settings_lora_title">LoRa settings</string>
+    <string name="device_settings_lora_region">Region</string>
+    <string name="device_settings_lora_region_button">Region…</string>
+    <string name="device_settings_lora_apply">Apply LoRa</string>
+    <string name="device_settings_lora_region_not_set">Not set</string>
+    <string name="device_settings_lora_region_us">USA (US 915)</string>
+    <string name="device_settings_lora_region_eu433">Europe 433 (EU_433)</string>
+    <string name="device_settings_lora_region_eu868">Europe 868 (EU_868)</string>
+    <string name="device_settings_lora_region_cn">China (CN 470)</string>
+    <string name="device_settings_lora_region_jp">Japan (JP 920)</string>
+    <string name="device_settings_lora_region_anz">ANZ (AU/NZ/BR)</string>
+    <string name="device_settings_lora_region_kr">Korea (KR 920)</string>
+    <string name="device_settings_lora_region_tw">Taiwan (TW 920)</string>
+    <string name="device_settings_lora_region_ru">Russia (RU 868)</string>
+    <string name="device_settings_lora_region_in">India (IN 865)</string>
+    <string name="device_settings_lora_region_nz">New Zealand 865</string>
+    <string name="device_settings_lora_region_th">Thailand (TH 920)</string>
+    <string name="device_settings_lora_region_24">2.4 GHz (LORA_24)</string>
+    <string name="device_settings_lora_region_ua433">Ukraine 433 (UA_433)</string>
+    <string name="device_settings_lora_region_ua868">Ukraine 868 (UA_868)</string>
+
+    <!-- ======== Node alerts ======== -->
+    <string name="alerts_title">Node alerts</string>
+    <string name="alerts_caption">Notifies when a node\'s battery drops below the threshold or the node hasn\'t been heard for N hours. A new node is notified on its first mention on the air after the database loads — regardless of “favorites only”; on reconnect the database dump is silent. Only real battery percentages count: USB power and unknown level are ignored. Your own node is not alerted.</string>
+    <string name="alerts_enable">Enable node alerts</string>
+    <string name="alerts_new_node">New node on air</string>
+    <string name="alerts_node_missing">Node missing (not heard for N h)</string>
+    <string name="alerts_favorites_only">Favorites only</string>
+    <string name="alerts_battery_threshold">Battery threshold</string>
+    <string name="alerts_not_heard">Not heard</string>
+    <string name="alerts_hours">%1$d h</string>
+
+    <!-- ======== Export ======== -->
+    <string name="export_history_title">Export history</string>
+    <string name="export_history_caption">All personal chats and channels in one file as JSON, CSV, or HTML. Tapback reactions are not exported.</string>
+    <string name="export_all_history">Export all history…</string>
+    <string name="export_all_history_dialog_title">Export all history</string>
+    <string name="export_all_chats_prompt">All chats — choose export format:</string>
+    <string name="export_all_chats">All chats</string>
+    <string name="export_history_done">History exported: %1$s</string>
+    <string name="export_positions_title">Export positions</string>
+    <string name="export_positions_caption">GPX — route points (Garmin, manual maps). KML — Google Earth.</string>
+    <string name="export_positions_done">Positions exported: %1$s</string>
+
+    <!-- ======== Map ======== -->
+    <string name="map_on_air">On air</string>
+    <string name="map_show_all">Show all</string>
+    <string name="map_positions">📤 Positions</string>
+    <string name="map_geoposition">Location</string>
+    <string name="map_open_chat">Open chat</string>
+    <plurals name="map_cluster_nodes">
+        <item quantity="one">Cluster: %1$d node</item>
+        <item quantity="other">Cluster: %1$d nodes</item>
+    </plurals>
+
+    <!-- ======== Emoji picker ======== -->
+    <string name="emoji_title">Emoji</string>
+    <string name="emoji_smiles">Smileys</string>
+    <string name="emoji_gestures">Gestures</string>
+    <string name="emoji_hearts">Hearts</string>
+    <string name="emoji_nature">Nature &amp; weather</string>
+    <string name="emoji_network">Network &amp; misc</string>
+
+    <!-- ======== Telemetry ======== -->
+    <string name="telemetry_battery">Battery</string>
+    <string name="telemetry_voltage">Voltage</string>
+    <string name="telemetry_channel_utilization">Channel utilization</string>
+    <string name="telemetry_air_time">Air time (Tx)</string>
+    <string name="telemetry_uptime">Uptime</string>
+    <string name="telemetry_updated">Telemetry</string>
+    <string name="telemetry_temperature">Temperature</string>
+    <string name="telemetry_humidity">Humidity</string>
+    <string name="telemetry_pressure">Pressure</string>
+    <string name="telemetry_pressure_value">%1$d hPa</string>
+    <string name="telemetry_gas">Gas (resistance)</string>
+    <string name="telemetry_gas_value">%1$.1f MΩ</string>
+    <string name="telemetry_sensor_voltage">Sensor voltage</string>
+    <string name="telemetry_current">Current</string>
+    <string name="telemetry_iaq">Air quality (IAQ)</string>
+    <string name="telemetry_power_channel">Power, channel %1$d</string>
+    <string name="telemetry_trends">Trends</string>
+    <plurals name="telemetry_observations">
+        <item quantity="one">%1$d observation</item>
+        <item quantity="other">%1$d observations</item>
+    </plurals>
+
+    <!-- ======== Node activity ======== -->
+    <string name="node_activity_title">Activity</string>
+    <string name="node_activity_empty">No activity data yet</string>
+    <string name="node_activity_empty_caption">History accumulates while the app is running</string>
+    <string name="node_activity_last_24h">In the last 24 h: %1$d</string>
 </resources>

@@ -46,6 +46,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -349,10 +350,16 @@ fun MapScreen(
                     marker.position = GeoPoint(node.latitude!!, node.longitude!!)
                     marker.title = node.displayName
                     marker.snippet = buildString {
-                        node.hopsAway?.let { append("$it хоп.") }
+                        node.hopsAway?.let {
+                            append(
+                                context.resources.getQuantityString(
+                                    R.plurals.common_hops, it.toInt(), it.toInt(),
+                                ),
+                            )
+                        }
                         node.altitude?.let {
                             if (isNotEmpty()) append(", ")
-                            append("$it м")
+                            append(context.getString(R.string.common_meters, it))
                         }
                     }
                     marker.setInfoWindow(balloonWindow)
@@ -374,7 +381,10 @@ fun MapScreen(
                     marker.setAnchor(0.5f, 0.5f)
                     marker.position = GeoPoint(item.group.centroidLat,
                                                item.group.centroidLon)
-                    marker.title = "Кластер: ${item.group.members.size} нод"
+                    marker.title = context.resources.getQuantityString(
+                        R.plurals.map_cluster_nodes, item.group.members.size,
+                        item.group.members.size,
+                    )
                     marker.setOnMarkerClickListener { _, _ ->
                         zoomToCluster(mapView, item.group.members)
                         true
@@ -387,12 +397,13 @@ fun MapScreen(
         // маркер-пин с подписью (паритет с macOS MapView: Annotation-пин)
         focusPoint?.let { (lat, lon) ->
             val marker = Marker(mapView)
-            val (icon, anchorV) = makeNodeIcon(context.resources, "Геопозиция",
+            val (icon, anchorV) = makeNodeIcon(context.resources,
+                                               context.getString(R.string.map_geoposition),
                                                COLOR_MARKER_FOCUS, true)
             marker.setIcon(icon)
             marker.setAnchor(0.5f, anchorV)
             marker.position = GeoPoint(lat, lon)
-            marker.title = "Геопозиция"
+            marker.title = context.getString(R.string.map_geoposition)
             mapView.overlays.add(marker)
         }
         mapView.invalidate()
@@ -483,7 +494,7 @@ fun MapScreen(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         RadioWaveIcon(Modifier.size(12.dp))
                         Spacer(Modifier.width(5.dp))
-                        Text("В эфире", fontSize = 11.sp,
+                        Text(stringResource(R.string.map_on_air), fontSize = 11.sp,
                              maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
@@ -494,7 +505,7 @@ fun MapScreen(
                     contentPadding = HEADER_BUTTON_PADDING,
                     enabled = nodesWithGeo.isNotEmpty(),
                 ) {
-                    Text("Показать все", fontSize = 11.sp,
+                    Text(stringResource(R.string.map_show_all), fontSize = 11.sp,
                          maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Spacer(Modifier.width(8.dp))
@@ -513,7 +524,7 @@ fun MapScreen(
                     contentPadding = HEADER_BUTTON_PADDING,
                     enabled = nodesWithGeo.isNotEmpty(),
                 ) {
-                    Text("📤 Позиции", fontSize = 11.sp,
+                    Text(stringResource(R.string.map_positions), fontSize = 11.sp,
                          maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
@@ -551,11 +562,10 @@ fun MapScreen(
     if (showPositionExportFormat) {
         AlertDialog(
             onDismissRequest = { showPositionExportFormat = false },
-            title = { Text("Экспорт позиций") },
+            title = { Text(stringResource(R.string.export_positions_title)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("GPX — маршрутные точки (Garmin, ручные карты). " +
-                         "KML — Google Earth.")
+                    Text(stringResource(R.string.export_positions_caption))
                     TextButton(onClick = {
                         showPositionExportFormat = false
                         exportGpxLauncher.launch(
@@ -569,7 +579,7 @@ fun MapScreen(
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showPositionExportFormat = false }) { Text("Отмена") }
+                TextButton(onClick = { showPositionExportFormat = false }) { Text(stringResource(R.string.common_cancel)) }
             },
         )
     }
@@ -585,11 +595,21 @@ private suspend fun writePositionBytes(context: Context, uri: android.net.Uri?,
             context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
         }
         Diagnostics.log("Экспорт позиций: $fileName (${bytes.size} байт)")
-        Toast.makeText(context, "Позиции экспортированы: $fileName", Toast.LENGTH_SHORT).show()
+        Toast.makeText(
+            context,
+            context.getString(R.string.export_positions_done, fileName),
+            Toast.LENGTH_SHORT,
+        ).show()
     } catch (e: Exception) {
         Diagnostics.log("Ошибка экспорта позиций: $fileName — ${e.message}")
-        Toast.makeText(context, "Ошибка экспорта: ${e.message ?: "неизвестная"}",
-                       Toast.LENGTH_LONG).show()
+        Toast.makeText(
+            context,
+            context.getString(
+                R.string.common_export_error,
+                e.message ?: context.getString(R.string.common_unknown_error),
+            ),
+            Toast.LENGTH_LONG,
+        ).show()
     }
 }
 
@@ -1114,7 +1134,11 @@ private class NodeBalloonInfoWindow(
         // с macOS MapView.balloonCard и с хоп-подписью в чате)
         val hopsView = view.findViewById<TextView>(R.id.balloonHops)
         val hops = node.hopsAway
-        hopsView.text = hops?.let { "$it хоп." } ?: ""
+        hopsView.text = hops?.let {
+            mapView.context.resources.getQuantityString(
+                R.plurals.common_hops, it.toInt(), it.toInt(),
+            )
+        } ?: ""
         hopsView.visibility = if (hops != null) View.VISIBLE else View.GONE
         val posView = view.findViewById<TextView>(R.id.balloonPosition)
         val lat = node.latitude

@@ -22,11 +22,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.meshtastic.meshclient.MeshSession
 import org.meshtastic.meshclient.TelemetryTrends
+import org.meshtastic.meshclient.R
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -37,6 +40,7 @@ private val TREND_TEMPERATURE_COLOR = Color(0xFFFF9800)
 
 @Composable
 fun TelemetryTrendsSection(session: MeshSession?, nodeNum: UInt) {
+    val context = LocalContext.current
     val samples = session?.telemetrySamples(nodeNum) ?: emptyList()
     val series = TelemetryTrends.series(samples)
     if (series.battery.isEmpty() && series.voltage.isEmpty() && series.temperature.isEmpty()) {
@@ -45,22 +49,22 @@ fun TelemetryTrendsSection(session: MeshSession?, nodeNum: UInt) {
     val secondary = MaterialTheme.colorScheme.secondary
     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
         Text(
-            "Тренды",
+            stringResource(R.string.telemetry_trends),
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
         )
         series.battery.lastOrNull()?.let { last ->
-            TrendRow("Батарея", TelemetryTrends.formatBattery(last.value), TREND_BATTERY_COLOR) {
+            TrendRow(stringResource(R.string.telemetry_battery), TelemetryTrends.formatBattery(last.value), TREND_BATTERY_COLOR) {
                 Sparkline(series.battery, TREND_BATTERY_COLOR)
             }
         }
         series.voltage.lastOrNull()?.let { last ->
-            TrendRow("Напряжение", TelemetryTrends.formatVoltage(last.value), TREND_VOLTAGE_COLOR) {
+            TrendRow(stringResource(R.string.telemetry_voltage), TelemetryTrends.formatVoltage(last.value), TREND_VOLTAGE_COLOR) {
                 Sparkline(series.voltage, TREND_VOLTAGE_COLOR)
             }
         }
         series.temperature.lastOrNull()?.let { last ->
-            TrendRow("Температура", TelemetryTrends.formatTemperature(last.value), TREND_TEMPERATURE_COLOR) {
+            TrendRow(stringResource(R.string.telemetry_temperature), TelemetryTrends.formatTemperature(last.value), TREND_TEMPERATURE_COLOR) {
                 Sparkline(series.temperature, TREND_TEMPERATURE_COLOR)
             }
         }
@@ -68,8 +72,11 @@ fun TelemetryTrendsSection(session: MeshSession?, nodeNum: UInt) {
         val firstTs = samples.minOfOrNull { it.ts.toLong() }
         val lastTs = samples.maxOfOrNull { it.ts.toLong() }
         if (firstTs != null && lastTs != null) {
+            val countText = context.resources.getQuantityString(
+                R.plurals.telemetry_observations, samples.size, samples.size,
+            )
             Text(
-                "${samples.size} наблюдений · "
+                "$countText · "
                     + formatTrendDate(firstTs) + " — " + formatTrendDate(lastTs),
                 fontSize = 10.sp,
                 color = secondary,

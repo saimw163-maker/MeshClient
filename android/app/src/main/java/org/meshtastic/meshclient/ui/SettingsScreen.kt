@@ -60,13 +60,23 @@ import java.util.Date
 import java.util.Locale
 
 /** Регионы LoRa (порт DeviceSettingsView.regionOptions) */
-internal val regionOptions: List<Pair<Int, String>> = listOf(
-    0 to "Не задан", 1 to "США (US 915)", 2 to "Европа 433 (EU_433)",
-    3 to "Европа 868 (EU_868)", 4 to "Китай (CN 470)", 5 to "Япония (JP 920)",
-    6 to "ANZ (AU/NZ/BR)", 7 to "Корея (KR 920)", 8 to "Тайвань (TW 920)",
-    9 to "Россия (RU 868)", 10 to "Индия (IN 865)", 11 to "Новая Зеландия 865",
-    12 to "Таиланд (TH 920)", 13 to "2.4 ГГц (LORA_24)",
-    14 to "Украина 433 (UA_433)", 15 to "Украина 868 (UA_868)",
+internal val regionOptions: List<Pair<Int, Int>> = listOf(
+    0 to R.string.device_settings_lora_region_not_set,
+    1 to R.string.device_settings_lora_region_us,
+    2 to R.string.device_settings_lora_region_eu433,
+    3 to R.string.device_settings_lora_region_eu868,
+    4 to R.string.device_settings_lora_region_cn,
+    5 to R.string.device_settings_lora_region_jp,
+    6 to R.string.device_settings_lora_region_anz,
+    7 to R.string.device_settings_lora_region_kr,
+    8 to R.string.device_settings_lora_region_tw,
+    9 to R.string.device_settings_lora_region_ru,
+    10 to R.string.device_settings_lora_region_in,
+    11 to R.string.device_settings_lora_region_nz,
+    12 to R.string.device_settings_lora_region_th,
+    13 to R.string.device_settings_lora_region_24,
+    14 to R.string.device_settings_lora_region_ua433,
+    15 to R.string.device_settings_lora_region_ua868,
 )
 
 /** Modem-пресеты (порт DeviceSettingsView.presetOptions) */
@@ -149,15 +159,14 @@ private fun DiagnosticsSection() {
             Modifier.fillMaxWidth().padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text("Диагностика", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text(stringResource(R.string.settings_diagnostics), fontSize = 14.sp, fontWeight = FontWeight.Medium)
             Text(
-                "Журнал работы приложения: подключения, трассировка маршрутов, " +
-                    "ошибки. Копируйте или отправляйте копию для отчёта о проблеме.",
+                stringResource(R.string.settings_diagnostics_caption),
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.secondary,
             )
             OutlinedButton(onClick = { showLog = true }) {
-                Text("Открыть журнал", fontSize = 13.sp)
+                Text(stringResource(R.string.settings_diagnostics_open), fontSize = 13.sp)
             }
         }
     }
@@ -199,21 +208,25 @@ private fun DiagnosticsLogOverlay(onClose: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    TextButton(onClick = onClose) { Text("← Назад", fontSize = 13.sp) }
-                    Text("Журнал диагностики", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    TextButton(onClick = onClose) { Text(stringResource(R.string.common_back), fontSize = 13.sp) }
+                    Text(stringResource(R.string.settings_diagnostics_title), fontSize = 14.sp, fontWeight = FontWeight.Medium)
                     Spacer(Modifier.weight(1f))
                     TextButton(onClick = {
                         clipboard.setText(AnnotatedString(text))
-                        note = "Скопировано (~${text.length / 1024} КБ)"
-                    }) { Text("Копировать", fontSize = 13.sp) }
+                        note = context.getString(R.string.settings_diagnostics_copied, text.length / 1024)
+                    }) { Text(stringResource(R.string.common_copy), fontSize = 13.sp) }
                     TextButton(onClick = {
                         val intent = Intent(Intent.ACTION_SEND).apply {
                             type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, "MeshClient: журнал диагностики")
+                            putExtra(Intent.EXTRA_SUBJECT, context.getString(R.string.settings_diagnostics_email_subject))
                             putExtra(Intent.EXTRA_TEXT, text)
                         }
-                        context.startActivity(Intent.createChooser(intent, "Отправить журнал"))
-                    }) { Text("Отправить", fontSize = 13.sp) }
+                        context.startActivity(
+                            Intent.createChooser(
+                                intent, context.getString(R.string.settings_diagnostics_share),
+                            ),
+                        )
+                    }) { Text(stringResource(R.string.common_send), fontSize = 13.sp) }
                 }
                 note?.let {
                     Text(it, fontSize = 11.sp, color = MaterialTheme.colorScheme.secondary)
@@ -239,16 +252,14 @@ private fun HelpSection() {
             Modifier.fillMaxWidth().padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text("Справка", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+            Text(stringResource(R.string.settings_help), fontSize = 14.sp, fontWeight = FontWeight.Medium)
             Text(
-                "Описание всех возможностей приложения: подключение, чаты, карта, " +
-                    "управление нодами, трассировка маршрута, уровень приёма, " +
-                    "телеметрия и настройки.",
+                stringResource(R.string.settings_help_caption),
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.secondary,
             )
             OutlinedButton(onClick = { showHelp = true }) {
-                Text("Открыть справку", fontSize = 13.sp)
+                Text(stringResource(R.string.settings_help_open), fontSize = 13.sp)
             }
         }
     }
@@ -263,10 +274,13 @@ private fun HelpSection() {
 @Composable
 private fun HelpOverlay(onClose: () -> Unit) {
     val context = LocalContext.current
+    // Fallback-текст резолвится ДО remember (его лямбда — не @Composable)
+    val helpFallback = "# " + stringResource(R.string.settings_help) + "\n\n" +
+        stringResource(R.string.settings_help_load_error)
     val markdown = remember {
         runCatching {
             context.assets.open("help.md").bufferedReader().use { it.readText() }
-        }.getOrDefault("# Справка\n\nНе удалось загрузить документ справки.")
+        }.getOrDefault(helpFallback)
     }
     Dialog(
         onDismissRequest = onClose,
@@ -284,8 +298,8 @@ private fun HelpOverlay(onClose: () -> Unit) {
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TextButton(onClick = onClose) { Text("← Назад", fontSize = 13.sp) }
-                    Text("Справка", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    TextButton(onClick = onClose) { Text(stringResource(R.string.common_back), fontSize = 13.sp) }
+                    Text(stringResource(R.string.settings_help), fontSize = 14.sp, fontWeight = FontWeight.Medium)
                 }
                 MarkdownView(
                     markdown = markdown,
@@ -306,24 +320,33 @@ private fun ConnectionSection(
     version: Int,
 ) {
     MeshtasticService.uiTick.value // подписка секции на тик (см. NodesScreen)
-    SectionCard("Устройство и подключение") {
-        InfoRow("Статус", if (session.connected) "подключено" else "не подключено")
+    SectionCard(stringResource(R.string.settings_connection)) {
+        InfoRow(
+            stringResource(R.string.settings_status),
+            stringResource(
+                if (session.connected) R.string.settings_connected
+                else R.string.settings_not_connected,
+            ),
+        )
         // К какой рации подключено (порт connectedDeviceName из sidebar macOS):
         // у сети несколько раций, конфигурация каналов у каждой своя
-        service.ble.connectedDeviceName?.let { InfoRow("Рация", it) }
+        service.ble.connectedDeviceName?.let { InfoRow(stringResource(R.string.settings_radio), it) }
         if (session.myNodeNum != 0u) {
-            InfoRow("Моя нода", "!%08x".format(session.myNodeNum.toLong()))
+            InfoRow(stringResource(R.string.settings_my_node), "!%08x".format(session.myNodeNum.toLong()))
         }
-        InfoRow("Конфигурация", if (session.configReady) "загружена" else "…")
-        if (session.statusText.isNotEmpty()) InfoRow("Статус", session.statusText)
-        session.lastError?.let { InfoRow("Ошибка", it) }
+        InfoRow(
+            stringResource(R.string.settings_config),
+            if (session.configReady) stringResource(R.string.settings_config_loaded) else "…",
+        )
+        if (session.statusText.isNotEmpty()) InfoRow(stringResource(R.string.settings_status), session.statusText)
+        session.lastError?.let { InfoRow(stringResource(R.string.settings_error), it) }
 
         Spacer(Modifier.height(8.dp))
         Button(
             onClick = { ble.startScanning() },
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("Сканировать рации")
+            Text(stringResource(R.string.settings_scan))
         }
         if (session.connected) {
             // Отключиться (порт кнопки секции «Устройство» sidebar macOS);
@@ -333,7 +356,7 @@ private fun ConnectionSection(
                 onClick = { ble.disconnect() },
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text("Отключиться")
+                Text(stringResource(R.string.settings_disconnect))
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -347,7 +370,7 @@ private fun ConnectionSection(
         }
         if (devices.isEmpty()) {
             Text(
-                "Устройства не найдены",
+                stringResource(R.string.settings_no_devices),
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.outline,
             )
@@ -356,13 +379,9 @@ private fun ConnectionSection(
             // как «сканирование не работает». Подсказка: сначала отключиться
             Text(
                 if (session.connected) {
-                    "Рация подключена — подключённые рации не вещают и в " +
-                        "скане не видны. Нажмите «Отключиться», затем " +
-                        "«Сканировать рации» — рация появится в списке."
+                    stringResource(R.string.settings_scan_hint_connected)
                 } else {
-                    "В скане видны только рации, которые сейчас вещают: " +
-                        "подключённая рация невидима, выключенная рация не " +
-                        "вещает. Включите рацию и подойдите ближе."
+                    stringResource(R.string.settings_scan_hint_disconnected)
                 },
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.secondary,
@@ -391,16 +410,16 @@ private fun DeviceInfoSection(
 ) {
     MeshtasticService.uiTick.value // подписка секции на тик (см. NodesScreen)
     val info = session.deviceInfo
-    SectionCard("Информация об устройстве") {
-        info.firmwareVersion?.let { InfoRow("Прошивка", it) }
-        info.firmwareEdition?.let { InfoRow("Выпуск", it) }
+    SectionCard(stringResource(R.string.settings_device_info)) {
+        info.firmwareVersion?.let { InfoRow(stringResource(R.string.settings_firmware), it) }
+        info.firmwareEdition?.let { InfoRow(stringResource(R.string.settings_firmware_edition), it) }
         info.deviceID?.let { InfoRow("Device ID", it) }
-        info.rebootCount?.let { InfoRow("Перезагрузок", it.toString()) }
-        info.nodedbCount?.let { InfoRow("Нод в базе", it.toString()) }
+        info.rebootCount?.let { InfoRow(stringResource(R.string.settings_reboot_count), it.toString()) }
+        info.nodedbCount?.let { InfoRow(stringResource(R.string.settings_nodedb_count), it.toString()) }
         info.pairingModeText?.let { InfoRow("Bluetooth", it) }
         info.connectedAt?.let {
             InfoRow(
-                "Подключено с",
+                stringResource(R.string.settings_connected_since),
                 SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(it),
             )
         }
@@ -428,18 +447,18 @@ private fun OwnerSection(
     val myNode = session.node(session.myNodeNum)
     var longName by remember(myNode?.longName) { mutableStateOf(myNode?.longName ?: "") }
     var shortName by remember(myNode?.shortName) { mutableStateOf(myNode?.shortName ?: "") }
-    SectionCard("Имя владельца (set_owner)") {
+    SectionCard(stringResource(R.string.settings_owner_title)) {
         OutlinedTextField(
             value = longName,
             onValueChange = { longName = it.take(40) },
-            label = { Text("Полное имя (≤40)") },
+            label = { Text(stringResource(R.string.settings_owner_long)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
             value = shortName,
             onValueChange = { shortName = it.take(4) },
-            label = { Text("Короткое имя (≤4)") },
+            label = { Text(stringResource(R.string.settings_owner_short)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -448,7 +467,7 @@ private fun OwnerSection(
             enabled = longName.isNotBlank() && shortName.isNotBlank(),
             modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
         ) {
-            Text("Сохранить имена")
+            Text(stringResource(R.string.settings_owner_save))
         }
     }
 }
@@ -493,9 +512,9 @@ private fun CannedMessagesSection(
     // Черновик пуст после тримма (сохранять нечего; прошивка пустую строку
     // игнорирует — ревью P1.1)
     val cannedEmpty = draft.none { it.trim().isNotEmpty() }
-    SectionCard("Быстрые сообщения") {
+    SectionCard(stringResource(R.string.canned_title)) {
         if (session.cannedMessagesBusy) {
-            Text("Обновление с рации…", fontSize = 12.sp,
+            Text(stringResource(R.string.device_settings_refreshing), fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.secondary)
             Spacer(Modifier.height(4.dp))
         }
@@ -510,14 +529,14 @@ private fun CannedMessagesSection(
                     onValueChange = { v ->
                         draft = draft.toMutableList().also { it[idx] = v }
                     },
-                    label = { Text("Сообщение ${idx + 1}") },
+                    label = { Text(stringResource(R.string.canned_item_label, idx + 1)) },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
                 TextButton(
                     onClick = { draft = draft.toMutableList().also { it.removeAt(idx) } },
                 ) {
-                    Text("Удалить", color = MaterialTheme.colorScheme.error)
+                    Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                 }
             }
         }
@@ -525,11 +544,11 @@ private fun CannedMessagesSection(
             Text(
                 when {
                     !session.connected ->
-                        "Подключитесь к рации — список быстрых сообщений загрузится автоматически"
+                        stringResource(R.string.canned_empty_not_connected)
                     session.cannedMessages.isEmpty() ->
-                        "Заготовки не заданы — рация отвечает на кнопку быстрого ответа без сообщений"
+                        stringResource(R.string.canned_empty_none)
                     else ->
-                        "Пустой список сохранить нельзя: рация оставит текущий (прошивка игнорирует пустую строку)"
+                        stringResource(R.string.canned_empty_cannot_save)
                 },
                 fontSize = 12.sp, color = MaterialTheme.colorScheme.outline,
             )
@@ -541,12 +560,12 @@ private fun CannedMessagesSection(
             OutlinedButton(
                 onClick = { draft = draft + "" },
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Добавить") }
+            ) { Text(stringResource(R.string.canned_add)) }
             OutlinedButton(
                 onClick = { session.refreshCannedMessages() },
                 enabled = !session.cannedMessagesBusy,
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Обновить с рации") }
+            ) { Text(stringResource(R.string.canned_refresh)) }
             Button(
                 onClick = {
                     session.setCannedMessages(
@@ -558,19 +577,17 @@ private fun CannedMessagesSection(
                 enabled = !session.cannedMessagesBusy && !cannedEmpty &&
                     joinedLength <= CANNED_LIMIT,
                 modifier = Modifier.fillMaxWidth(),
-            ) { Text("Сохранить") }
+            ) { Text(stringResource(R.string.common_save)) }
         }
         if (joinedLength > CANNED_LIMIT) {
             Text(
-                "Суммарная длина $joinedLength байт — больше лимита рации ($CANNED_LIMIT байт). " +
-                    "Сократите список.",
+                stringResource(R.string.canned_too_long, joinedLength, CANNED_LIMIT),
                 fontSize = 11.sp, color = MaterialTheme.colorScheme.error,
             )
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            "Заготовки видны по кнопке «быстрый ответ» (⚡) в чатах и на экране рации " +
-                "(модуль CannedMessageModule).",
+            stringResource(R.string.canned_caption),
             fontSize = 11.sp, color = MaterialTheme.colorScheme.outline,
         )
     }
@@ -591,7 +608,7 @@ private fun ModuleSectionBody(
     content: @Composable () -> Unit,
 ) {
     if (busy) {
-        Text("Обновление с рации…", fontSize = 12.sp,
+        Text(stringResource(R.string.device_settings_refreshing), fontSize = 12.sp,
             color = MaterialTheme.colorScheme.secondary)
         Spacer(Modifier.height(4.dp))
     } else if (loaded) {
@@ -608,12 +625,12 @@ private fun ModuleSectionBody(
             onClick = onRefresh,
             enabled = !busy,
             modifier = Modifier.fillMaxWidth(),
-        ) { Text("Обновить с рации") }
+        ) { Text(stringResource(R.string.device_settings_refresh)) }
         Button(
             onClick = onSave,
             enabled = !busy && loaded,
             modifier = Modifier.fillMaxWidth(),
-        ) { Text("Сохранить на рации") }
+        ) { Text(stringResource(R.string.device_settings_save)) }
     }
 }
 
@@ -680,6 +697,7 @@ private fun TelemetryModuleSection(
     version: Int,
 ) {
     MeshtasticService.uiTick.value // подписка секции на тик (см. NodesScreen)
+    val context = LocalContext.current
     val cfg = session.telemetryConfig
     // Черновики: remember(cfg) — переинициализация при загрузке/ACK-обновлении
     var deviceInterval by remember(cfg) {
@@ -707,9 +725,9 @@ private fun TelemetryModuleSection(
         mutableStateOf(cfg?.airQualityEnabled ?: false)
     }
     var saveError by remember { mutableStateOf<String?>(null) }
-    SectionCard("Телеметрия") {
+    SectionCard(stringResource(R.string.device_settings_telemetry_title)) {
         ModuleSectionBody(
-            emptyPlaceholder = "Конфигурация телеметрии ещё не загружена — нажмите «Обновить с рации»",
+            emptyPlaceholder = stringResource(R.string.device_settings_telemetry_empty),
             busy = session.moduleConfigBusy,
             loaded = cfg != null,
             onRefresh = { session.refreshModuleConfig(ModuleConfigKind.TELEMETRY) },
@@ -724,7 +742,7 @@ private fun TelemetryModuleSection(
                 val pow = parseModuleUInt(powerInterval)
                 val health = parseModuleUInt(healthInterval)
                 if (dev == null || env == null || air == null || pow == null || health == null) {
-                    saveError = "Интервалы телеметрии: целое число секунд (не более 4294967295)"
+                    saveError = context.getString(R.string.device_settings_telemetry_error)
                     return@ModuleSectionBody
                 }
                 saveError = null
@@ -743,18 +761,16 @@ private fun TelemetryModuleSection(
             },
         ) {
             ModuleSaveError(saveError)
-            ModuleSwitchRow("Сбор метрик среды", envMeasurement) { envMeasurement = it }
-            ModuleSwitchRow("Вещание метрик устройства в mesh", deviceTel) { deviceTel = it }
-            ModuleSwitchRow("Сбор метрик качества воздуха", airQuality) { airQuality = it }
-            ModuleNumberField("Интервал метрик устройства, c (0 — не рассылать)", deviceInterval) { deviceInterval = it }
-            ModuleNumberField("Интервал метрик среды, c (0 — не рассылать)", envInterval) { envInterval = it }
-            ModuleNumberField("Интервал качества воздуха, c (0 — не рассылать)", airInterval) { airInterval = it }
-            ModuleNumberField("Интервал метрик питания, c (0 — не рассылать)", powerInterval) { powerInterval = it }
-            ModuleNumberField("Интервал метрик здоровья, c (0 — не рассылать)", healthInterval) { healthInterval = it }
+            ModuleSwitchRow(stringResource(R.string.device_settings_telemetry_env_measure), envMeasurement) { envMeasurement = it }
+            ModuleSwitchRow(stringResource(R.string.device_settings_telemetry_device_broadcast), deviceTel) { deviceTel = it }
+            ModuleSwitchRow(stringResource(R.string.device_settings_telemetry_air_measure), airQuality) { airQuality = it }
+            ModuleNumberField(stringResource(R.string.device_settings_telemetry_device_interval), deviceInterval) { deviceInterval = it }
+            ModuleNumberField(stringResource(R.string.device_settings_telemetry_env_interval), envInterval) { envInterval = it }
+            ModuleNumberField(stringResource(R.string.device_settings_telemetry_air_interval), airInterval) { airInterval = it }
+            ModuleNumberField(stringResource(R.string.device_settings_telemetry_power_interval), powerInterval) { powerInterval = it }
+            ModuleNumberField(stringResource(R.string.device_settings_telemetry_health_interval), healthInterval) { healthInterval = it }
             ModuleCaption(
-                "Интервалы — периодичность рассылки метрик в mesh-сеть; 0 — не рассылать " +
-                    "(метрики всё равно доступны подключённому клиенту). После сохранения " +
-                    "рация перезагрузится.",
+                stringResource(R.string.device_settings_telemetry_caption),
             )
         }
     }
@@ -769,6 +785,7 @@ private fun NeighborInfoModuleSection(
     version: Int,
 ) {
     MeshtasticService.uiTick.value
+    val context = LocalContext.current
     val cfg = session.neighborInfoConfig
     var enabled by remember(cfg) { mutableStateOf(cfg?.enabled ?: false) }
     var transmitOverLora by remember(cfg) { mutableStateOf(cfg?.transmitOverLora ?: false) }
@@ -777,9 +794,9 @@ private fun NeighborInfoModuleSection(
     }
     val intervalValue = interval.toUIntOrNull()
     var saveError by remember { mutableStateOf<String?>(null) }
-    SectionCard("Соседи (Neighbor Info)") {
+    SectionCard(stringResource(R.string.device_settings_neighbor_title)) {
         ModuleSectionBody(
-            emptyPlaceholder = "Конфигурация Neighbor Info ещё не загружена — нажмите «Обновить с рации»",
+            emptyPlaceholder = stringResource(R.string.device_settings_neighbor_empty),
             busy = session.moduleConfigBusy,
             loaded = cfg != null,
             onRefresh = { session.refreshModuleConfig(ModuleConfigKind.NEIGHBOR_INFO) },
@@ -789,7 +806,7 @@ private fun NeighborInfoModuleSection(
                 // блок сохранения с ошибкой (паритет macOS), а не молчаливый 0.
                 val iv = parseModuleUInt(interval)
                 if (iv == null) {
-                    saveError = "Интервал обновления: целое число секунд (не более 4294967295)"
+                    saveError = context.getString(R.string.device_settings_neighbor_error)
                     return@ModuleSectionBody
                 }
                 saveError = null
@@ -803,19 +820,17 @@ private fun NeighborInfoModuleSection(
             },
         ) {
             ModuleSaveError(saveError)
-            ModuleSwitchRow("Вещать информацию о соседях", enabled) { enabled = it }
-            ModuleSwitchRow("Передать также по LoRa", transmitOverLora) { transmitOverLora = it }
-            ModuleNumberField("Интервал обновления, c (минимум 14400 = 4 часа)", interval) { interval = it }
+            ModuleSwitchRow(stringResource(R.string.device_settings_neighbor_enabled), enabled) { enabled = it }
+            ModuleSwitchRow(stringResource(R.string.device_settings_neighbor_lora), transmitOverLora) { transmitOverLora = it }
+            ModuleNumberField(stringResource(R.string.device_settings_neighbor_interval), interval) { interval = it }
             if (intervalValue != null && intervalValue > 0u && intervalValue < 14400u) {
                 Text(
-                    "Меньше минимума (4 часа) — рация заменит значение на значение по умолчанию (6 часов)",
+                    stringResource(R.string.device_settings_neighbor_interval_warning),
                     fontSize = 11.sp, color = MaterialTheme.colorScheme.error,
                 )
             }
             ModuleCaption(
-                "Модуль периодически рассылает информацию о напрямую слышимых соседях " +
-                    "(топология mesh). «По LoRa» — также в эфир (недоступно на каналах " +
-                    "с ключом и именем по умолчанию).",
+                stringResource(R.string.device_settings_neighbor_caption),
             )
         }
     }
@@ -829,6 +844,7 @@ private fun StoreForwardModuleSection(
     version: Int,
 ) {
     MeshtasticService.uiTick.value
+    val context = LocalContext.current
     val cfg = session.storeForwardConfig
     var enabled by remember(cfg) { mutableStateOf(cfg?.enabled ?: false) }
     var heartbeat by remember(cfg) { mutableStateOf(cfg?.heartbeat ?: false) }
@@ -839,9 +855,9 @@ private fun StoreForwardModuleSection(
         mutableStateOf(cfg?.historyReturnWindow?.toString() ?: "")
     }
     var saveError by remember { mutableStateOf<String?>(null) }
-    SectionCard("Хранение и пересылка") {
+    SectionCard(stringResource(R.string.device_settings_store_forward_title)) {
         ModuleSectionBody(
-            emptyPlaceholder = "Конфигурация Store & Forward ещё не загружена — нажмите «Обновить с рации»",
+            emptyPlaceholder = stringResource(R.string.device_settings_store_forward_empty),
             busy = session.moduleConfigBusy,
             loaded = cfg != null,
             onRefresh = { session.refreshModuleConfig(ModuleConfigKind.STORE_FORWARD) },
@@ -853,7 +869,7 @@ private fun StoreForwardModuleSection(
                 val hMax = parseModuleUInt(historyMax)
                 val hWin = parseModuleUInt(historyWindow)
                 if (rec == null || hMax == null || hWin == null) {
-                    saveError = "Хранение и пересылка: целые числа (не более 4294967295)"
+                    saveError = context.getString(R.string.device_settings_store_forward_error)
                     return@ModuleSectionBody
                 }
                 saveError = null
@@ -870,15 +886,14 @@ private fun StoreForwardModuleSection(
             },
         ) {
             ModuleSaveError(saveError)
-            ModuleSwitchRow("Включить модуль", enabled) { enabled = it }
-            ModuleSwitchRow("Отправлять heartbeat (сервер доступен)", heartbeat) { heartbeat = it }
-            ModuleSwitchRow("Режим сервера (хранить и пересылать по запросу)", isServer) { isServer = it }
-            ModuleNumberField("Число записей (0 — 3/4 свободной памяти)", records) { records = it }
-            ModuleNumberField("Записей на выдачу (0 — 25)", historyMax) { historyMax = it }
-            ModuleNumberField("Окно выдачи, минут (0 — 240)", historyWindow) { historyWindow = it }
+            ModuleSwitchRow(stringResource(R.string.device_settings_store_forward_enabled), enabled) { enabled = it }
+            ModuleSwitchRow(stringResource(R.string.device_settings_store_forward_heartbeat), heartbeat) { heartbeat = it }
+            ModuleSwitchRow(stringResource(R.string.device_settings_store_forward_server), isServer) { isServer = it }
+            ModuleNumberField(stringResource(R.string.device_settings_store_forward_records), records) { records = it }
+            ModuleNumberField(stringResource(R.string.device_settings_store_forward_history_max), historyMax) { historyMax = it }
+            ModuleNumberField(stringResource(R.string.device_settings_store_forward_history_window), historyWindow) { historyWindow = it }
             ModuleCaption(
-                "Рация-сервер хранит входящие сообщения и пересылает их по запросу. " +
-                    "Режим сервера требует устройства с PSRAM.",
+                stringResource(R.string.device_settings_store_forward_caption),
             )
         }
     }
@@ -893,6 +908,7 @@ private fun ExternalNotificationModuleSection(
     version: Int,
 ) {
     MeshtasticService.uiTick.value
+    val context = LocalContext.current
     val cfg = session.externalNotificationConfig
     var enabled by remember(cfg) { mutableStateOf(cfg?.enabled ?: false) }
     var usePwm by remember(cfg) { mutableStateOf(cfg?.usePwm ?: false) }
@@ -901,9 +917,9 @@ private fun ExternalNotificationModuleSection(
     var outputMs by remember(cfg) { mutableStateOf(cfg?.outputMs?.toString() ?: "") }
     var nagTimeout by remember(cfg) { mutableStateOf(cfg?.nagTimeout?.toString() ?: "") }
     var saveError by remember { mutableStateOf<String?>(null) }
-    SectionCard("Внешнее уведомление") {
+    SectionCard(stringResource(R.string.device_settings_ext_notification_title)) {
         ModuleSectionBody(
-            emptyPlaceholder = "Конфигурация внешнего уведомления ещё не загружена — нажмите «Обновить с рации»",
+            emptyPlaceholder = stringResource(R.string.device_settings_ext_notification_empty),
             busy = session.moduleConfigBusy,
             loaded = cfg != null,
             onRefresh = { session.refreshModuleConfig(ModuleConfigKind.EXTERNAL_NOTIFICATION) },
@@ -914,7 +930,7 @@ private fun ExternalNotificationModuleSection(
                 val outMs = parseModuleUInt(outputMs)
                 val nag = parseModuleUInt(nagTimeout)
                 if (outMs == null || nag == null) {
-                    saveError = "Внешнее уведомление: целые числа (не более 4294967295)"
+                    saveError = context.getString(R.string.device_settings_ext_notification_error)
                     return@ModuleSectionBody
                 }
                 saveError = null
@@ -931,16 +947,14 @@ private fun ExternalNotificationModuleSection(
             },
         ) {
             ModuleSaveError(saveError)
-            ModuleSwitchRow("Включить внешнее уведомление", enabled) { enabled = it }
-            ModuleSwitchRow("Использовать PWM-зуммер", usePwm) { usePwm = it }
-            ModuleSwitchRow("Оповещать о входящих сообщениях", alertMessage) { alertMessage = it }
-            ModuleSwitchRow("Оповещать о символе bell", alertBell) { alertBell = it }
-            ModuleNumberField("Длительность импульса, мс (по умолчанию 1000)", outputMs) { outputMs = it }
-            ModuleNumberField("Длительность оповещения, c (0 — без повтора)", nagTimeout) { nagTimeout = it }
+            ModuleSwitchRow(stringResource(R.string.device_settings_ext_notification_enabled), enabled) { enabled = it }
+            ModuleSwitchRow(stringResource(R.string.device_settings_ext_notification_pwm), usePwm) { usePwm = it }
+            ModuleSwitchRow(stringResource(R.string.device_settings_ext_notification_message), alertMessage) { alertMessage = it }
+            ModuleSwitchRow(stringResource(R.string.device_settings_ext_notification_bell), alertBell) { alertBell = it }
+            ModuleNumberField(stringResource(R.string.device_settings_ext_notification_output_ms), outputMs) { outputMs = it }
+            ModuleNumberField(stringResource(R.string.device_settings_ext_notification_nag), nagTimeout) { nagTimeout = it }
             ModuleCaption(
-                "Управление выводами buzzer/вибро/звонка на плате рации (GPIO или " +
-                    "PWM-зуммер). «Символ bell» — ASCII-символ в начале сообщения " +
-                    "(например, от кнопок быстрых сообщений).",
+                stringResource(R.string.device_settings_ext_notification_caption),
             )
         }
     }
@@ -956,6 +970,7 @@ private fun PositionBroadcastModuleSection(
     version: Int,
 ) {
     MeshtasticService.uiTick.value
+    val context = LocalContext.current
     val cfg = session.positionConfig
     var smartEnabled by remember(cfg) {
         mutableStateOf(cfg?.positionBroadcastSmartEnabled ?: false)
@@ -967,9 +982,9 @@ private fun PositionBroadcastModuleSection(
         mutableStateOf(cfg?.broadcastSmartMinimumIntervalSecs?.toString() ?: "")
     }
     var saveError by remember { mutableStateOf<String?>(null) }
-    SectionCard("Позиционные биены") {
+    SectionCard(stringResource(R.string.device_settings_position_beacons_title)) {
         ModuleSectionBody(
-            emptyPlaceholder = "Позиционные настройки ещё не загружены — нажмите «Обновить с рации»",
+            emptyPlaceholder = stringResource(R.string.device_settings_position_beacons_empty),
             busy = session.moduleConfigBusy,
             loaded = cfg != null,
             onRefresh = { session.refreshModuleConfig(ModuleConfigKind.POSITION) },
@@ -980,7 +995,7 @@ private fun PositionBroadcastModuleSection(
                 val bSecs = parseModuleUInt(broadcastSecs)
                 val sMin = parseModuleUInt(smartMinInterval)
                 if (bSecs == null || sMin == null) {
-                    saveError = "Позиционные биены: целые числа (не более 4294967295)"
+                    saveError = context.getString(R.string.device_settings_position_beacons_error)
                     return@ModuleSectionBody
                 }
                 saveError = null
@@ -994,13 +1009,11 @@ private fun PositionBroadcastModuleSection(
             },
         ) {
             ModuleSaveError(saveError)
-            ModuleNumberField("Интервал позиционных биенов, c", broadcastSecs) { broadcastSecs = it }
-            ModuleSwitchRow("Умное вещание (по движению/дистанции)", smartEnabled) { smartEnabled = it }
-            ModuleNumberField("Минимальный интервал умного вещания, c", smartMinInterval) { smartMinInterval = it }
+            ModuleNumberField(stringResource(R.string.device_settings_position_beacons_interval), broadcastSecs) { broadcastSecs = it }
+            ModuleSwitchRow(stringResource(R.string.device_settings_position_beacons_smart), smartEnabled) { smartEnabled = it }
+            ModuleNumberField(stringResource(R.string.device_settings_position_beacons_smart_min), smartMinInterval) { smartMinInterval = it }
             ModuleCaption(
-                "Интервал, с которым рация автоматически рассылает свою позицию в mesh. " +
-                    "«Умное вещание» пропускает биены при отсутствии движения/изменения " +
-                    "позиции. После сохранения рация перезагрузится.",
+                stringResource(R.string.device_settings_position_beacons_caption),
             )
         }
     }
@@ -1019,20 +1032,20 @@ private fun BluetoothSection(
     var fixedPin by remember(current?.fixedPin) {
         mutableStateOf(current?.fixedPin?.takeIf { it > 0u }?.toString() ?: "")
     }
-    SectionCard("Bluetooth-спаривание") {
+    SectionCard(stringResource(R.string.device_settings_bluetooth_title)) {
         if (current != null) {
             InfoRow(
-                "Текущий режим",
+                stringResource(R.string.device_settings_bluetooth_mode),
                 when (current.modeRaw) {
                     0 -> "Random PIN"
                     1 -> "Fixed PIN"
-                    2 -> "No PIN (открытый API)"
-                    else -> "код ${current.modeRaw}"
+                    2 -> stringResource(R.string.device_settings_bluetooth_mode_nopin)
+                    else -> stringResource(R.string.device_settings_code_fallback, current.modeRaw)
                 },
             )
             if (current.fixedPin > 0u) InfoRow("PIN", current.fixedPin.toString())
         } else {
-            Text("Конфигурация ещё не загружена", fontSize = 12.sp,
+            Text(stringResource(R.string.device_settings_not_loaded), fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.outline)
         }
         Spacer(Modifier.height(8.dp))
@@ -1059,13 +1072,13 @@ private fun BluetoothSection(
         OutlinedTextField(
             value = fixedPin,
             onValueChange = { fixedPin = it.filter { c -> c.isDigit() }.take(9) },
-            label = { Text("Фиксированный PIN (для Fixed PIN)") },
+            label = { Text(stringResource(R.string.device_settings_bluetooth_fixed_pin_label)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
         )
         if (current?.modeRaw == 2) {
             Text(
-                "Внимание: No PIN открывает API без пароля — только для отладки",
+                stringResource(R.string.device_settings_bluetooth_nopin_warning),
                 fontSize = 11.sp,
                 color = MaterialTheme.colorScheme.error,
             )
@@ -1089,21 +1102,23 @@ private fun LoraSection(
         mutableStateOf(lora?.hopLimit?.toString() ?: "")
     }
 
-    SectionCard("LoRa-настройки") {
+    SectionCard(stringResource(R.string.device_settings_lora_title)) {
         if (lora != null) {
             InfoRow(
-                "Регион",
-                regionOptions.firstOrNull { it.first == lora.regionRaw }?.second ?: "код ${lora.regionRaw}",
+                stringResource(R.string.device_settings_lora_region),
+                regionOptions.firstOrNull { it.first == lora.regionRaw }
+                    ?.let { stringResource(it.second) }
+                    ?: stringResource(R.string.device_settings_code_fallback, lora.regionRaw),
             )
             InfoRow(
                 "Preset",
                 presetOptions.firstOrNull { it.first == lora.modemPresetRaw }?.second
-                    ?: "код ${lora.modemPresetRaw}",
+                    ?: stringResource(R.string.device_settings_code_fallback, lora.modemPresetRaw),
             )
             InfoRow("Hop limit", lora.hopLimit.toString())
             if (lora.txPower != 0) InfoRow("Tx power", "${lora.txPower} dBm")
         } else {
-            Text("Конфигурация ещё не загружена", fontSize = 12.sp,
+            Text(stringResource(R.string.device_settings_not_loaded), fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.outline)
         }
         Spacer(Modifier.height(8.dp))
@@ -1111,7 +1126,7 @@ private fun LoraSection(
             OutlinedButton(
                 onClick = { showRegionPicker = true },
                 modifier = Modifier.weight(1f),
-            ) { Text("Регион…") }
+            ) { Text(stringResource(R.string.device_settings_lora_region_button)) }
             OutlinedButton(
                 onClick = { showPresetPicker = true },
                 modifier = Modifier.weight(1f),
@@ -1132,14 +1147,14 @@ private fun LoraSection(
             },
             modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
         ) {
-            Text("Применить LoRa")
+            Text(stringResource(R.string.device_settings_lora_apply))
         }
     }
 
     if (showRegionPicker) {
         OptionPickerDialog(
-            title = "Регион",
-            options = regionOptions,
+            title = stringResource(R.string.device_settings_lora_region),
+            options = regionOptions.map { (raw, res) -> raw to stringResource(res) },
             onDismiss = { showRegionPicker = false },
             onPick = { raw ->
                 val current = session.loraInfo
@@ -1189,7 +1204,7 @@ private fun OptionPickerDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Закрыть") }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_close)) }
         },
     )
 }
@@ -1209,11 +1224,11 @@ private fun PositionSection(
     var lon by remember(myNode?.longitude) { mutableStateOf(myNode?.longitude?.toString() ?: "") }
     var alt by remember(myNode?.altitude) { mutableStateOf(myNode?.altitude?.toString() ?: "") }
 
-    SectionCard("Фиксированные координаты") {
+    SectionCard(stringResource(R.string.settings_fixed_position_title)) {
         if (manual != null) {
             Surface(color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)) {
                 Text(
-                    "🔒 Жёсткая фиксация активна — broadcast-позиции игнорируются, пока не сбросите",
+                    stringResource(R.string.settings_fixed_position_locked),
                     fontSize = 12.sp,
                     modifier = Modifier.padding(8.dp),
                 )
@@ -1222,8 +1237,7 @@ private fun PositionSection(
             // Раньше «Задать» без подключения молча проигрывало (ошибка
             // жила в другой секции) — явно предупреждаем здесь
             Text(
-                "Нет подключения к рации — координаты можно задать только " +
-                    "после подключения (раздел «Устройство и подключение»)",
+                stringResource(R.string.settings_fixed_position_disconnected),
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.outline,
             )
@@ -1231,9 +1245,9 @@ private fun PositionSection(
         myNode?.let { node ->
             if (node.hasValidPosition) {
                 InfoRow(
-                    "Текущая позиция",
+                    stringResource(R.string.settings_current_position),
                     String.format(java.util.Locale.US, "%.5f, %.5f", node.latitude!!, node.longitude!!) +
-                        (node.altitude?.let { " · $it м" } ?: ""),
+                        (node.altitude?.let { " · " + stringResource(R.string.common_meters, it) } ?: ""),
                 )
             }
         }
@@ -1242,14 +1256,14 @@ private fun PositionSection(
             OutlinedTextField(
                 value = lat,
                 onValueChange = { lat = it },
-                label = { Text("Широта") },
+                label = { Text(stringResource(R.string.settings_latitude)) },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
             OutlinedTextField(
                 value = lon,
                 onValueChange = { lon = it },
-                label = { Text("Долгота") },
+                label = { Text(stringResource(R.string.settings_longitude)) },
                 singleLine = true,
                 modifier = Modifier.weight(1f),
             )
@@ -1257,7 +1271,7 @@ private fun PositionSection(
         OutlinedTextField(
             value = alt,
             onValueChange = { alt = it },
-            label = { Text("Высота, м (опционально)") },
+            label = { Text(stringResource(R.string.settings_altitude)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -1276,13 +1290,13 @@ private fun PositionSection(
                     lon.replace(',', '.').toDoubleOrNull() != null,
                 modifier = Modifier.weight(1f),
             ) {
-                Text("Задать")
+                Text(stringResource(R.string.settings_set))
             }
             OutlinedButton(
                 onClick = { session.removeFixedPosition() },
                 modifier = Modifier.weight(1f),
             ) {
-                Text("Сбросить")
+                Text(stringResource(R.string.settings_reset))
             }
         }
     }
@@ -1307,14 +1321,9 @@ private fun ChatPositionsSection(
     MeshtasticService.uiTick.value // подписка секции на тик (см. NodesScreen)
     val enabled = session.showChannelPositions
 
-    SectionCard("Геопозиции в чатах") {
+    SectionCard(stringResource(R.string.settings_chat_positions_title)) {
         Text(
-            "Позиции, которые рации других узлов транслируют в канал " +
-                "(LongFast и др.), обновляют их координаты на карте. Показывать " +
-                "их сообщениями в чатах каналов — по умолчанию выключено (как в " +
-                "официальном клиенте Meshtastic): авто-рассылки не заспамляют " +
-                "чаты. Личные позиции (отправленные в личный чат) показываются " +
-                "всегда.",
+            stringResource(R.string.settings_chat_positions_caption),
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.secondary,
         )
@@ -1324,7 +1333,7 @@ private fun ChatPositionsSection(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(
-                "Показывать рассылки каналов в чатах",
+                stringResource(R.string.settings_chat_positions_toggle),
                 fontSize = 14.sp,
                 modifier = Modifier.weight(1f),
             )
@@ -1359,19 +1368,28 @@ private fun HistoryExportSection(
     val exportJsonLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")) { uri ->
         pendingSnapshot?.let { snapshot ->
-            scope.launch { writeExportBytes(context, uri, snapshot, ChatExport.Format.JSON, "Все чаты") }
+            scope.launch {
+                writeExportBytes(context, uri, snapshot, ChatExport.Format.JSON,
+                    context.getString(R.string.export_all_chats))
+            }
         }
     }
     val exportCsvLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/csv")) { uri ->
         pendingSnapshot?.let { snapshot ->
-            scope.launch { writeExportBytes(context, uri, snapshot, ChatExport.Format.CSV, "Все чаты") }
+            scope.launch {
+                writeExportBytes(context, uri, snapshot, ChatExport.Format.CSV,
+                    context.getString(R.string.export_all_chats))
+            }
         }
     }
     val exportHtmlLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/html")) { uri ->
         pendingSnapshot?.let { snapshot ->
-            scope.launch { writeExportBytes(context, uri, snapshot, ChatExport.Format.HTML, "Все чаты") }
+            scope.launch {
+                writeExportBytes(context, uri, snapshot, ChatExport.Format.HTML,
+                    context.getString(R.string.export_all_chats))
+            }
         }
     }
 
@@ -1380,16 +1398,15 @@ private fun HistoryExportSection(
     val hasHistory = session.directConversationsSnapshot().values.any { it.isNotEmpty() } ||
         session.channelsWithHistory().any { session.channelConversation(it).isNotEmpty() }
 
-    SectionCard("Экспорт истории") {
+    SectionCard(stringResource(R.string.export_history_title)) {
         Text(
-            "Все личные чаты и каналы одним файлом в формате JSON, CSV или HTML. " +
-                "Tapback-реакции не экспортируются.",
+            stringResource(R.string.export_history_caption),
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.secondary,
         )
         Spacer(Modifier.height(8.dp))
         Button(onClick = { showFormatDialog = true }, enabled = hasHistory) {
-            Text("Экспорт всей истории…")
+            Text(stringResource(R.string.export_all_history))
         }
     }
 
@@ -1398,33 +1415,36 @@ private fun HistoryExportSection(
     if (showFormatDialog) {
         AlertDialog(
             onDismissRequest = { showFormatDialog = false },
-            title = { Text("Экспорт всей истории") },
+            title = { Text(stringResource(R.string.export_all_history_dialog_title)) },
             text = {
                 Column {
-                    Text("Все чаты — выберите формат выгрузки:", fontSize = 13.sp)
+                    Text(stringResource(R.string.export_all_chats_prompt), fontSize = 13.sp)
                     Spacer(Modifier.height(8.dp))
                     TextButton(onClick = {
                         showFormatDialog = false
                         pendingSnapshot = allHistoryExportSnapshot(session)
                         exportJsonLauncher.launch(
-                            ChatExport.suggestedFilename("Все чаты", ChatExport.Format.JSON))
+                            ChatExport.suggestedFilename(
+                                context.getString(R.string.export_all_chats), ChatExport.Format.JSON))
                     }) { Text("JSON") }
                     TextButton(onClick = {
                         showFormatDialog = false
                         pendingSnapshot = allHistoryExportSnapshot(session)
                         exportCsvLauncher.launch(
-                            ChatExport.suggestedFilename("Все чаты", ChatExport.Format.CSV))
+                            ChatExport.suggestedFilename(
+                                context.getString(R.string.export_all_chats), ChatExport.Format.CSV))
                     }) { Text("CSV") }
                     TextButton(onClick = {
                         showFormatDialog = false
                         pendingSnapshot = allHistoryExportSnapshot(session)
                         exportHtmlLauncher.launch(
-                            ChatExport.suggestedFilename("Все чаты", ChatExport.Format.HTML))
+                            ChatExport.suggestedFilename(
+                                context.getString(R.string.export_all_chats), ChatExport.Format.HTML))
                     }) { Text("HTML") }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showFormatDialog = false }) { Text("Отмена") }
+                TextButton(onClick = { showFormatDialog = false }) { Text(stringResource(R.string.common_cancel)) }
             },
         )
     }
@@ -1467,15 +1487,9 @@ private fun AlertsSection(
 ) {
     MeshtasticService.uiTick.value // подписка секции на тик (см. NodesScreen)
 
-    SectionCard("Алерты нод") {
+    SectionCard(stringResource(R.string.alerts_title)) {
         Text(
-            "Уведомление, когда батарея ноды опускается ниже порога или " +
-                "нода не слышна N часов. Новая нода уведомляется при первом " +
-                "упоминании в сети после загрузки базы — вне зависимости от " +
-                "«только для избранных»; при переподключении дамп базы " +
-                "молчит. Учитываются только реальные проценты батареи: " +
-                "питание USB и неизвестный уровень игнорируются. Своя нода " +
-                "не алертится.",
+            stringResource(R.string.alerts_caption),
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.secondary,
         )
@@ -1485,7 +1499,7 @@ private fun AlertsSection(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("Включить алерты нод", fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text(stringResource(R.string.alerts_enable), fontSize = 14.sp, modifier = Modifier.weight(1f))
             Switch(
                 checked = session.alertsEnabled,
                 onCheckedChange = { on -> session.setAlertsEnabled(on) },
@@ -1496,7 +1510,7 @@ private fun AlertsSection(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("Новая нода в сети", fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text(stringResource(R.string.alerts_new_node), fontSize = 14.sp, modifier = Modifier.weight(1f))
             Switch(
                 checked = session.notifyAboutNewNodes,
                 onCheckedChange = { on -> session.setNotifyAboutNewNodes(on) },
@@ -1507,7 +1521,7 @@ private fun AlertsSection(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("Нода пропала (не слышна N ч)", fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text(stringResource(R.string.alerts_node_missing), fontSize = 14.sp, modifier = Modifier.weight(1f))
             Switch(
                 checked = session.notHeardAlertEnabled,
                 onCheckedChange = { on -> session.setNotHeardAlertEnabled(on) },
@@ -1518,7 +1532,7 @@ private fun AlertsSection(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("Только для избранных нод", fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text(stringResource(R.string.alerts_favorites_only), fontSize = 14.sp, modifier = Modifier.weight(1f))
             Switch(
                 checked = session.alertsFavoritesOnly,
                 onCheckedChange = { on -> session.setAlertsFavoritesOnly(on) },
@@ -1529,7 +1543,7 @@ private fun AlertsSection(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("Порог батареи", fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text(stringResource(R.string.alerts_battery_threshold), fontSize = 14.sp, modifier = Modifier.weight(1f))
             TextButton(onClick = { session.setBatteryAlertThreshold(session.batteryAlertThreshold - 5) }) {
                 Text("−", fontSize = 16.sp)
             }
@@ -1543,11 +1557,11 @@ private fun AlertsSection(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text("Не слышна", fontSize = 14.sp, modifier = Modifier.weight(1f))
+            Text(stringResource(R.string.alerts_not_heard), fontSize = 14.sp, modifier = Modifier.weight(1f))
             TextButton(onClick = { session.setNotHeardAlertHours(session.notHeardAlertHours - 1) }) {
                 Text("−", fontSize = 16.sp)
             }
-            Text("${session.notHeardAlertHours} ч", fontSize = 13.sp)
+            Text(stringResource(R.string.alerts_hours, session.notHeardAlertHours), fontSize = 13.sp)
             TextButton(onClick = { session.setNotHeardAlertHours(session.notHeardAlertHours + 1) }) {
                 Text("+", fontSize = 16.sp)
             }
@@ -1573,15 +1587,15 @@ private fun PhoneGpsSection(
         if (granted) {
             MeshtasticService.instance?.setPhoneGpsEnabled(true)
         } else {
-            session.setPhoneGpsError("Нет разрешения на геолокацию — включите в настройках Android")
+            session.setPhoneGpsError(
+                context.getString(R.string.settings_phone_gps_permission_error),
+            )
         }
     }
 
-    SectionCard("GPS телефона для своей ноды") {
+    SectionCard(stringResource(R.string.settings_phone_gps_title)) {
         Text(
-            "Позиция своей ноды берётся с GPS телефона (карта, центрирование, " +
-                "расстояния) — когда у рации нет GPS-фикса. Позиция от рации " +
-                "при этом игнорируется.",
+            stringResource(R.string.settings_phone_gps_caption),
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.secondary,
         )
@@ -1591,7 +1605,7 @@ private fun PhoneGpsSection(
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(
-                "Использовать GPS телефона",
+                stringResource(R.string.settings_phone_gps_toggle),
                 fontSize = 14.sp,
                 modifier = Modifier.weight(1f),
             )
@@ -1623,18 +1637,21 @@ private fun PhoneGpsSection(
                 color = MaterialTheme.colorScheme.error,
             )
             !enabled -> Text(
-                "Выключено — позиция своей ноды берётся с рации.",
+                stringResource(R.string.settings_phone_gps_off),
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.outline,
             )
             fix != null -> Text(
-                "📍 Фикс: " + String.format(Locale.US, "%.5f, %.5f", fix.latitude, fix.longitude) +
-                    String.format(Locale.US, " (±%.0f м)", fix.accuracy),
+                stringResource(
+                    R.string.settings_phone_gps_fix,
+                    String.format(Locale.US, "%.5f, %.5f", fix.latitude, fix.longitude),
+                    fix.accuracy,
+                ),
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.primary,
             )
             else -> Text(
-                "Ожидание фикса GPS…",
+                stringResource(R.string.settings_phone_gps_waiting),
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.secondary,
             )
@@ -1677,8 +1694,8 @@ private fun InfoRow(label: String, value: String) {
 private fun AppearanceSection(version: Int) {
     MeshtasticService.uiTick.value // подписка на тик в своём scope (см. NodesScreen)
     val context = LocalContext.current
-    SectionCard("Внешний вид") {
-        Text("Тема", fontSize = 13.sp, color = MaterialTheme.colorScheme.secondary)
+    SectionCard(stringResource(R.string.settings_appearance)) {
+        Text(stringResource(R.string.settings_theme), fontSize = 13.sp, color = MaterialTheme.colorScheme.secondary)
         Spacer(Modifier.height(4.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             AppTheme.entries.forEach { t ->
@@ -1698,13 +1715,13 @@ private fun AppearanceSection(version: Int) {
                         },
                     ),
                 ) {
-                    Text(t.label, fontSize = 12.sp)
+                    Text(stringResource(t.labelRes), fontSize = 12.sp)
                 }
             }
         }
         Spacer(Modifier.height(4.dp))
         Text(
-            "«Система» — как в настройках телефона",
+            stringResource(R.string.settings_theme_system_caption),
             fontSize = 11.sp,
             color = MaterialTheme.colorScheme.outline,
         )

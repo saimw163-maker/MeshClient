@@ -67,6 +67,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -90,6 +91,7 @@ import org.meshtastic.meshclient.MessageStatus
 import org.meshtastic.meshclient.MeshNode
 import org.meshtastic.meshclient.MeshSession
 import org.meshtastic.meshclient.ReactionChip
+import org.meshtastic.meshclient.R
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -203,7 +205,7 @@ fun GroupChatScreen(
     }
     val channel = session.channelsSnapshot().firstOrNull { it.index == channelIndex }
     ChatScreenScaffold(
-        title = channel?.name ?: "Канал $channelIndex",
+        title = channel?.name ?: stringResource(R.string.channel_fallback_name, channelIndex),
         messages = session.channelConversation(channelIndex),
         groupMode = true,
         senderNameFor = { session.node(it)?.displayName ?: "!%08x".format(it.toLong()) },
@@ -243,7 +245,7 @@ private fun ServiceNotReadyPlaceholder() {
         verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Text("BLE-сервис запускается…", color = MaterialTheme.colorScheme.secondary)
+        Text(stringResource(R.string.common_ble_starting), color = MaterialTheme.colorScheme.secondary)
     }
 }
 
@@ -389,7 +391,7 @@ private fun ChatScreenScaffold(
                 },
                 navigationIcon = {
                     IconButton(onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "Назад")
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.chat_back))
                     }
                 },
                 actions = {
@@ -493,12 +495,14 @@ private fun ChatScreenScaffold(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
                         modifier = Modifier.weight(1f).padding(horizontal = 8.dp),
-                        placeholder = { Text("Поиск по сообщениям…") },
+                        placeholder = { Text(stringResource(R.string.search_messages_placeholder)) },
                         singleLine = true,
                     )
                     if (searchQuery.isNotBlank()) {
                         Text(
-                            "${displayedMessages.size} ${pluralMatches(displayedMessages.size)}",
+                            context.resources.getQuantityString(
+                                R.plurals.chat_search_matches, displayedMessages.size, displayedMessages.size,
+                            ),
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.secondary,
                         )
@@ -531,7 +535,7 @@ private fun ChatScreenScaffold(
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Text("⏫ Загрузить более старые", fontSize = 14.sp)
+                                Text(stringResource(R.string.chat_load_older), fontSize = 14.sp)
                             }
                         }
                     }
@@ -581,7 +585,7 @@ private fun ChatScreenScaffold(
                     ) {
                         Icon(
                             Icons.Filled.KeyboardArrowDown,
-                            contentDescription = "К последним сообщениям",
+                            contentDescription = stringResource(R.string.chat_scroll_to_latest),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -593,7 +597,7 @@ private fun ChatScreenScaffold(
             reactTarget?.let { target ->
                 AlertDialog(
                     onDismissRequest = { reactTarget = null },
-                    title = { Text("Действия с сообщением") },
+                    title = { Text(stringResource(R.string.chat_message_actions)) },
                     text = {
                         Column {
                             @OptIn(ExperimentalLayoutApi::class)
@@ -622,7 +626,7 @@ private fun ChatScreenScaffold(
                                     reactTarget = null
                                     onOpenPointOnMap(target.latitude!!, target.longitude!!)
                                 }) {
-                                    Text("📍 Показать на карте")
+                                    Text(stringResource(R.string.chat_show_on_map))
                                 }
                             }
                             // Полный пикер эмодзи: любая реакция, а не только 10 быстрых
@@ -630,25 +634,25 @@ private fun ChatScreenScaffold(
                                 reactionEmojiTarget = target
                                 reactTarget = null
                             }) {
-                                Text("😊 Своя реакция…")
+                                Text(stringResource(R.string.chat_custom_reaction))
                             }
                             TextButton(onClick = {
                                 replyTarget = target
                                 reactTarget = null
                             }) {
-                                Text("↩ Ответить")
+                                Text(stringResource(R.string.chat_reply))
                             }
                             TextButton(onClick = {
                                 clipboard.setText(AnnotatedString(target.text))
                                 reactTarget = null
                             }) {
-                                Text("⧉ Копировать")
+                                Text(stringResource(R.string.chat_copy))
                             }
                             TextButton(onClick = {
                                 forwardTarget = target
                                 reactTarget = null
                             }) {
-                                Text("➦ Переслать…")
+                                Text(stringResource(R.string.chat_forward))
                             }
                             TextButton(onClick = {
                                 reactTarget = null
@@ -657,20 +661,24 @@ private fun ChatScreenScaffold(
                                     type = "text/plain"
                                     putExtra(Intent.EXTRA_TEXT, target.text)
                                 }
-                                context.startActivity(Intent.createChooser(intent, "Поделиться сообщением"))
+                                context.startActivity(
+                                    Intent.createChooser(
+                                        intent, context.getString(R.string.chat_share_chooser),
+                                    ),
+                                )
                             }) {
-                                Text("↗ Поделиться")
+                                Text(stringResource(R.string.chat_share))
                             }
                             TextButton(onClick = {
                                 deleteTarget = target
                                 reactTarget = null
                             }) {
-                                Text("🗑 Удалить", color = MaterialTheme.colorScheme.error)
+                                Text(stringResource(R.string.chat_delete), color = MaterialTheme.colorScheme.error)
                             }
                         }
                     },
                     confirmButton = {
-                        TextButton(onClick = { reactTarget = null }) { Text("Закрыть") }
+                        TextButton(onClick = { reactTarget = null }) { Text(stringResource(R.string.common_close)) }
                     },
                 )
             }
@@ -679,20 +687,20 @@ private fun ChatScreenScaffold(
             deleteTarget?.let { target ->
                 AlertDialog(
                     onDismissRequest = { deleteTarget = null },
-                    title = { Text("Удалить сообщение?") },
+                    title = { Text(stringResource(R.string.chat_delete_title)) },
                     text = {
-                        Text("Сообщение исчезнет только из истории на этом устройстве. Протокол Meshtastic не передаёт удаления — на других устройствах оно останется.")
+                        Text(stringResource(R.string.chat_delete_caption))
                     },
                     confirmButton = {
                         TextButton(onClick = {
                             onDeleteMessage(target)
                             deleteTarget = null
                         }) {
-                            Text("Удалить", color = MaterialTheme.colorScheme.error)
+                            Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                         }
                     },
                     dismissButton = {
-                        TextButton(onClick = { deleteTarget = null }) { Text("Отмена") }
+                        TextButton(onClick = { deleteTarget = null }) { Text(stringResource(R.string.common_cancel)) }
                     },
                 )
             }
@@ -701,24 +709,23 @@ private fun ChatScreenScaffold(
             if (showClearConfirm) {
                 AlertDialog(
                     onDismissRequest = { showClearConfirm = false },
-                    title = { Text("Очистить историю?") },
+                    title = { Text(stringResource(R.string.chat_clear_title)) },
                     text = {
-                        Text(if (groupMode) {
-                            "Вся история канала на этом устройстве будет удалена. На других устройствах сообщения останутся."
-                        } else {
-                            "Вся история чата на этом устройстве будет удалена. На других устройствах сообщения останутся."
-                        })
+                        Text(stringResource(
+                            if (groupMode) R.string.chat_clear_channel_caption
+                            else R.string.chat_clear_chat_caption,
+                        ))
                     },
                     confirmButton = {
                         TextButton(onClick = {
                             onClearHistory()
                             showClearConfirm = false
                         }) {
-                            Text("Очистить", color = MaterialTheme.colorScheme.error)
+                            Text(stringResource(R.string.chat_clear), color = MaterialTheme.colorScheme.error)
                         }
                     },
                     dismissButton = {
-                        TextButton(onClick = { showClearConfirm = false }) { Text("Отмена") }
+                        TextButton(onClick = { showClearConfirm = false }) { Text(stringResource(R.string.common_cancel)) }
                     },
                 )
             }
@@ -729,10 +736,10 @@ private fun ChatScreenScaffold(
                 val buildExport = buildExportSnapshot!!
                 AlertDialog(
                     onDismissRequest = { showExportMenu = false },
-                    title = { Text("Экспорт истории") },
+                    title = { Text(stringResource(R.string.chat_export_title)) },
                     text = {
                         Column {
-                            Text("Чат «$title» — выберите формат выгрузки:", fontSize = 13.sp)
+                            Text(stringResource(R.string.chat_export_prompt, title), fontSize = 13.sp)
                             Spacer(Modifier.height(8.dp))
                             TextButton(onClick = {
                                 showExportMenu = false
@@ -755,7 +762,7 @@ private fun ChatScreenScaffold(
                         }
                     },
                     confirmButton = {
-                        TextButton(onClick = { showExportMenu = false }) { Text("Отмена") }
+                        TextButton(onClick = { showExportMenu = false }) { Text(stringResource(R.string.common_cancel)) }
                     },
                 )
             }
@@ -765,22 +772,23 @@ private fun ChatScreenScaffold(
                 val pos = session.effectivePosition()
                 AlertDialog(
                     onDismissRequest = { showSendPositionConfirm = false },
-                    title = { Text("Отправить геопозицию?") },
+                    title = { Text(stringResource(R.string.chat_send_position_title)) },
                     text = {
                         Column {
-                            Text("Вы хотите отправить своё местонахождение?")
+                            Text(stringResource(R.string.chat_send_position_prompt))
                             if (pos != null) {
                                 Text(
-                                    "Будут переданы координаты: " +
-                                        "%.5f, %.5f".format(java.util.Locale.US, pos.first, pos.second)
+                                    stringResource(
+                                        R.string.chat_send_position_coords,
+                                        "%.5f, %.5f".format(java.util.Locale.US, pos.first, pos.second),
+                                    )
                                 )
                             }
                             Text(
-                                if (groupMode) {
-                                    "Координаты увидят ВСЕ участники канала."
-                                } else {
-                                    "Координаты получит собеседник в этом чате."
-                                }
+                                stringResource(
+                                    if (groupMode) R.string.chat_send_position_group
+                                    else R.string.chat_send_position_personal,
+                                )
                             )
                         }
                     },
@@ -789,11 +797,11 @@ private fun ChatScreenScaffold(
                             onSendPosition()
                             showSendPositionConfirm = false
                         }) {
-                            Text("Отправить")
+                            Text(stringResource(R.string.common_send))
                         }
                     },
                     dismissButton = {
-                        TextButton(onClick = { showSendPositionConfirm = false }) { Text("Отмена") }
+                        TextButton(onClick = { showSendPositionConfirm = false }) { Text(stringResource(R.string.common_cancel)) }
                     },
                 )
             }
@@ -804,13 +812,12 @@ private fun ChatScreenScaffold(
                 val canned = session.cannedMessages
                 AlertDialog(
                     onDismissRequest = { showCanned = false },
-                    title = { Text("Быстрые сообщения") },
+                    title = { Text(stringResource(R.string.canned_title)) },
                     text = {
                         when {
-                            session.cannedMessagesBusy -> Text("Загрузка с рации…")
+                            session.cannedMessagesBusy -> Text(stringResource(R.string.chat_canned_busy))
                             canned.isEmpty() -> Text(
-                                "Заготовки не заданы — добавьте их в настройках " +
-                                    "(секция «Быстрые сообщения»)"
+                                stringResource(R.string.chat_canned_empty)
                             )
                             else -> Column(
                                 // Прокрутка как у macOS CannedMessagesPicker
@@ -835,7 +842,7 @@ private fun ChatScreenScaffold(
                         }
                     },
                     confirmButton = {
-                        TextButton(onClick = { showCanned = false }) { Text("Закрыть") }
+                        TextButton(onClick = { showCanned = false }) { Text(stringResource(R.string.common_close)) }
                     },
                 )
             }
@@ -848,6 +855,9 @@ private fun ChatScreenScaffold(
                     Modifier.fillMaxWidth().padding(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                // TalkBack-описания резолвятся ВНЕ clearAndSetSemantics
+                // (его лямбда — не @Composable-контекст)
+                val sendPositionDesc = stringResource(R.string.chat_send_position_icon)
                 // Отправить свою геопозицию сообщением (POSITION_APP)
                 // С подтверждением: «Вы хотите отправить своё местонахождение?»
                 // (без позиции диалог не показываем — ошибка в статусе).
@@ -862,7 +872,7 @@ private fun ChatScreenScaffold(
                 }, enabled = session.connected) {
                     Text("📍", fontSize = 18.sp,
                         modifier = Modifier.clearAndSetSemantics {
-                            contentDescription = "Отправить свою геопозицию"
+                            contentDescription = sendPositionDesc
                         })
                 }
                 // Быстрый ответ: заготовки сообщений рации (CannedMessageModule).
@@ -875,22 +885,24 @@ private fun ChatScreenScaffold(
                         session.refreshCannedMessages()
                     }
                 }, enabled = session.connected) {
+                    val cannedDesc = stringResource(R.string.chat_canned_icon)
                     Text("⚡", fontSize = 18.sp,
                         modifier = Modifier.clearAndSetSemantics {
-                            contentDescription = "Быстрый ответ — заготовки рации"
+                            contentDescription = cannedDesc
                         })
                 }
                 IconButton(onClick = { showEmoji = true }, enabled = session.connected) {
+                    val emojiDesc = stringResource(R.string.emoji_title)
                     Text("☺", fontSize = 22.sp,
                         modifier = Modifier.clearAndSetSemantics {
-                            contentDescription = "Эмодзи"
+                            contentDescription = emojiDesc
                         })
                 }
                 OutlinedTextField(
                     value = draft,
                     onValueChange = { draft = it },
                     modifier = Modifier.weight(1f),
-                    placeholder = { Text("Сообщение…") },
+                    placeholder = { Text(stringResource(R.string.chat_input_placeholder)) },
                     maxLines = 4,
                 )
                 // Счётчик байт: показываем при приближении к лимиту LoRa (3/4
@@ -914,7 +926,7 @@ private fun ChatScreenScaffold(
                     },
                     enabled = draft.isNotBlank() && draftBytes <= MeshSession.MAX_TEXT_BYTES,
                 ) {
-                    Icon(Icons.Default.Send, "Отправить")
+                    Icon(Icons.Default.Send, stringResource(R.string.common_send))
                 }
             }
             } // закрытие условия «поле ввода — только на вкладке Чат»
@@ -931,7 +943,7 @@ private fun ChatScreenScaffold(
     // Пикер эмодзи в режиме реакции: выбранный эмодзи уходит как tapback
     reactionEmojiTarget?.let { target ->
         EmojiPickerSheet(
-            title = "Реакция",
+            title = stringResource(R.string.chat_reaction_title),
             onPick = { emoji ->
                 onQuickReact(target.packetID, emoji)
                 reactionEmojiTarget = null
@@ -1050,7 +1062,9 @@ private fun MessageBubble(
                     // до получателя)
                     if (hopsAway != null) {
                         Text(
-                            "$hopsAway хоп.",
+                            LocalContext.current.resources.getQuantityString(
+                                R.plurals.common_hops, hopsAway.toInt(), hopsAway.toInt(),
+                            ),
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Medium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1113,7 +1127,7 @@ private fun ReplyBanner(target: ChatMessage, onCancel: () -> Unit) {
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    "Ответ",
+                    stringResource(R.string.chat_reply_banner),
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.primary,
                 )
@@ -1158,6 +1172,7 @@ private fun NodeInfoPanel(
 ) {
     var expanded by remember { mutableStateOf(true) }
     var deleteConfirm by remember { mutableStateOf(false) }
+    val context = LocalContext.current
     Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)) {
         Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
             if (collapsible) {
@@ -1169,7 +1184,7 @@ private fun NodeInfoPanel(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "Информация о ноде",
+                        stringResource(R.string.node_card_title),
                         fontWeight = FontWeight.Medium,
                         fontSize = 13.sp,
                         modifier = Modifier.weight(1f),
@@ -1183,26 +1198,26 @@ private fun NodeInfoPanel(
             }
             if (expanded || !collapsible) {
                 val nodeIdString = "!%08x".format(node.num.toLong())
-                InfoLine("ID узла", "$nodeIdString (${node.num})")
+                InfoLine(stringResource(R.string.node_card_id), "$nodeIdString (${node.num})")
                 if (node.userID.isNotEmpty() && node.userID != nodeIdString) {
                     InfoLine("User ID", node.userID)
                 }
-                if (node.longName.isNotEmpty()) InfoLine("Имя", node.longName)
-                if (node.shortName.isNotEmpty()) InfoLine("Сокр. имя", node.shortName)
-                node.hwModelText?.let { InfoLine("Аппаратное обеспечение", it) }
-                node.roleText?.let { InfoLine("Роль", it) }
+                if (node.longName.isNotEmpty()) InfoLine(stringResource(R.string.node_card_name), node.longName)
+                if (node.shortName.isNotEmpty()) InfoLine(stringResource(R.string.node_card_short_name), node.shortName)
+                node.hwModelText?.let { InfoLine(stringResource(R.string.node_card_hardware), it) }
+                node.roleText?.let { InfoLine(stringResource(R.string.node_card_role), it) }
                 // (0,0) = GPS без фикса / позиция не задана: не показываем
                 // как реальную (паритет с картой, списком и расстояниями macOS)
                 if (node.hasValidPosition) {
                     val posText = String.format(
                         Locale.US, "%.5f, %.5f", node.latitude!!, node.longitude!!,
-                    ) + (node.altitude?.let { " · выс. $it м" } ?: "")
+                    ) + (node.altitude?.let { " · " + stringResource(R.string.node_card_altitude_value, it) } ?: "")
                     Row(
                         Modifier.fillMaxWidth().padding(vertical = 2.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "Позиция",
+                            stringResource(R.string.node_card_position),
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.secondary,
                             modifier = Modifier.weight(1f),
@@ -1210,21 +1225,21 @@ private fun NodeInfoPanel(
                         Text(posText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                         if (onShowOnMap != null) {
                             TextButton(onClick = onShowOnMap) {
-                                Text("На карте", fontSize = 12.sp)
+                                Text(stringResource(R.string.node_card_show_on_map), fontSize = 12.sp)
                             }
                         }
                     }
                     if (manualLocked) {
                         Text(
-                            "🔒 позиция зафиксирована вручную",
+                            stringResource(R.string.node_card_manual_lock),
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.primary,
                         )
                     }
                 }
-                node.lastHeard?.let { InfoLine("В сети", formatLastHeard(it)) }
+                node.lastHeard?.let { InfoLine(stringResource(R.string.node_card_online), formatLastHeard(it, context)) }
                 // Расстояние и пеленг до ноды (порт NodeInfoPanel macOS)
-                session?.distanceText(node.num)?.let { InfoLine("Расстояние", it) }
+                session?.distanceText(node.num)?.let { InfoLine(stringResource(R.string.node_card_distance), it) }
                 // Локальная заметка ноды: метка «чья это нода» в сети на
                 // сотни нод (персистится в ChatStore, показывается в списке)
                 var noteDraft by remember(node.num) {
@@ -1237,20 +1252,20 @@ private fun NodeInfoPanel(
                     OutlinedTextField(
                         value = noteDraft,
                         onValueChange = { noteDraft = it },
-                        label = { Text("Заметка", fontSize = 12.sp) },
-                        placeholder = { Text("локальная метка ноды", fontSize = 12.sp) },
+                        label = { Text(stringResource(R.string.node_card_note), fontSize = 12.sp) },
+                        placeholder = { Text(stringResource(R.string.node_card_note_placeholder), fontSize = 12.sp) },
                         singleLine = true,
                         modifier = Modifier.weight(1f),
                     )
                     TextButton(onClick = { session?.setNodeNote(noteDraft, node.num) }) {
-                        Text("Сохранить", fontSize = 12.sp)
+                        Text(stringResource(R.string.common_save), fontSize = 12.sp)
                     }
                 }
                 node.snr?.let {
                     InfoLine("SNR", String.format(Locale.US, "%.1f dB", it))
                 }
-                node.hopsAway?.let { InfoLine("Хопов до нас", "$it") }
-                if (node.channel > 0u) InfoLine("Канал", "${node.channel}")
+                node.hopsAway?.let { InfoLine(stringResource(R.string.node_card_hops_to_us), "$it") }
+                if (node.channel > 0u) InfoLine(stringResource(R.string.node_card_channel), "${node.channel}")
                 // Телеметрия: батарея, напряжение, загрузка канала, эфирное
                 // время, аптайм, окружение/питание (TELEMETRY_APP), время
                 // последнего пакета (порт TelemetryInfoGrid.swift)
@@ -1270,7 +1285,7 @@ private fun NodeInfoPanel(
                     ) {
                         CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                         Text(
-                            "Построение маршрута…",
+                            stringResource(R.string.trace_building),
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.secondary,
                         )
@@ -1281,11 +1296,13 @@ private fun NodeInfoPanel(
                         val names = route.joinToString(" → ") { num ->
                             session?.node(num)?.displayName ?: "!%08x".format(num.toLong())
                         }
-                        InfoLine("Маршрут", names)
-                        node.tracerouteAt?.let { InfoLine("Маршрут запрошен", formatLastHeard(it)) }
+                        InfoLine(stringResource(R.string.trace_route), names)
+                        node.tracerouteAt?.let {
+                            InfoLine(stringResource(R.string.trace_route_requested), formatLastHeard(it, context))
+                        }
                     }
                 }
-                node.tracerouteError?.let { InfoLine("Маршрут не построен", it) }
+                node.tracerouteError?.let { InfoLine(stringResource(R.string.trace_route_failed), it) }
                 // Подсказка свежести цели (порт NodeInfoPanel macOS): нода
                 // давно не слышна — маршрут может не построиться (видна до
                 // и во время запроса)
@@ -1301,7 +1318,7 @@ private fun NodeInfoPanel(
                         onClick = { session.sendTraceroute(node.num) },
                         enabled = session.connected && !node.traceroutePending,
                     ) {
-                        Text("🧭 Запросить маршрут", fontSize = 12.sp)
+                        Text(stringResource(R.string.trace_request), fontSize = 12.sp)
                     }
                 }
                 // Уровень приёма («ping»): rx_snr/rx_rssi пакета-ответа ноды,
@@ -1317,17 +1334,17 @@ private fun NodeInfoPanel(
                         ) {
                             CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
                             Text(
-                                "Запрашиваю уровень приёма…",
+                                stringResource(R.string.node_card_rx_pending),
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.secondary,
                             )
                         }
                     }
                     session.rxLevelText(node.num)?.let { level ->
-                        InfoLine("Уровень приёма", level)
+                        InfoLine(stringResource(R.string.node_card_rx_level), level)
                         node.rxLevelAt?.let { at ->
                             Text(
-                                "запрошено ${formatLastHeard(at)}",
+                                stringResource(R.string.node_card_rx_requested, formatLastHeard(at, context)),
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.secondary,
                             )
@@ -1335,8 +1352,7 @@ private fun NodeInfoPanel(
                     }
                     session.rxLevelDistanceKm(node.num)?.let { km ->
                         Text(
-                            "≈ ${GeoMath.distanceText(km)} по уровню приёма — грубая оценка " +
-                                "(модель затухания; точное расстояние — по GPS выше)",
+                            stringResource(R.string.node_card_rx_estimate, GeoMath.distanceText(km)),
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.secondary,
                         )
@@ -1352,10 +1368,10 @@ private fun NodeInfoPanel(
                         onClick = { session.sendRxLevelRequest(node.num) },
                         enabled = session.connected && !node.rxLevelPending,
                     ) {
-                        Text("📶 Запросить уровень приёма", fontSize = 12.sp)
+                        Text(stringResource(R.string.node_card_rx_request), fontSize = 12.sp)
                     }
                 }
-                if (node.viaMqtt) InfoLine("MQTT", "через MQTT-шлюз")
+                if (node.viaMqtt) InfoLine("MQTT", stringResource(R.string.node_card_mqtt_via))
                 // Управление нодой (порт NodeActionButtons macOS) — не для своей ноды
                 if (session != null && node.num != session.myNodeNum) {
                     Spacer(Modifier.height(4.dp))
@@ -1376,14 +1392,14 @@ private fun NodeInfoPanel(
                                 onClick = { session.toggleFavorite(node.num) },
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text(if (isFav) "☆ Не избранное" else "⭐ Избранное",
+                                Text(stringResource(if (isFav) R.string.node_card_fav_off else R.string.node_card_fav_on),
                                     fontSize = 12.sp, maxLines = 1)
                             }
                             TextButton(
                                 onClick = { session.toggleMuted(node.num) },
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text(if (isMut) "🔔 Разглушить" else "🔕 Заглушить",
+                                Text(stringResource(if (isMut) R.string.node_card_unmute else R.string.node_card_mute),
                                     fontSize = 12.sp, maxLines = 1)
                             }
                         }
@@ -1395,14 +1411,14 @@ private fun NodeInfoPanel(
                                 onClick = { session.toggleIgnored(node.num) },
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text(if (isIgn) "👁 Не игнорировать" else "🚫 Игнорировать",
+                                Text(stringResource(if (isIgn) R.string.node_card_unignore else R.string.node_card_ignore),
                                     fontSize = 12.sp, maxLines = 1)
                             }
                             TextButton(
                                 onClick = { deleteConfirm = true },
                                 modifier = Modifier.weight(1f),
                             ) {
-                                Text("🗑 Удалить", fontSize = 12.sp, maxLines = 1,
+                                Text(stringResource(R.string.chat_delete), fontSize = 12.sp, maxLines = 1,
                                     color = MaterialTheme.colorScheme.error)
                             }
                         }
@@ -1415,21 +1431,20 @@ private fun NodeInfoPanel(
     if (deleteConfirm && session != null) {
         AlertDialog(
             onDismissRequest = { deleteConfirm = false },
-            title = { Text("Удалить ноду?") },
+            title = { Text(stringResource(R.string.node_delete_title)) },
             text = {
-                Text("Нода будет удалена из памяти рации (admin remove_by_nodenum), " +
-                    "а её история чата — на этом устройстве. Действие необратимо.")
+                Text(stringResource(R.string.node_delete_caption))
             },
             confirmButton = {
                 TextButton(onClick = {
                     session.removeNode(node.num)
                     deleteConfirm = false
                 }) {
-                    Text("Удалить", color = MaterialTheme.colorScheme.error)
+                    Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteConfirm = false }) { Text("Отмена") }
+                TextButton(onClick = { deleteConfirm = false }) { Text(stringResource(R.string.common_cancel)) }
             },
         )
     }
@@ -1447,14 +1462,14 @@ private fun InfoLine(label: String, value: String) {
 }
 
 /** «5 мин назад · 15.12, 18:20» (порт относительного+абсолютного lastHeard) */
-private fun formatLastHeard(date: Date): String {
+private fun formatLastHeard(date: Date, context: Context): String {
     val diffMs = Date().time - date.time
     val abs = SimpleDateFormat("dd.MM, HH:mm", Locale.getDefault()).format(date)
     val rel = when {
-        diffMs < 60_000 -> "только что"
-        diffMs < 3_600_000 -> "${diffMs / 60_000} мин назад"
-        diffMs < 86_400_000 -> "${diffMs / 3_600_000} ч назад"
-        else -> "${diffMs / 86_400_000} дн назад"
+        diffMs < 60_000 -> context.getString(R.string.common_just_now)
+        diffMs < 3_600_000 -> context.getString(R.string.common_minutes_ago, diffMs / 60_000)
+        diffMs < 86_400_000 -> context.getString(R.string.common_hours_ago, diffMs / 3_600_000)
+        else -> context.getString(R.string.common_days_ago, diffMs / 86_400_000)
     }
     return "$rel · $abs"
 }
@@ -1559,18 +1574,6 @@ private sealed class ForwardDest {
     data class Channel(val index: Int, val label: String) : ForwardDest()
 }
 
-/** Русская плюрализация для «N совпадений/совпадение/совпадения»
-    (порт MessagePlural macOS) */
-private fun pluralMatches(n: Int): String {
-    val mod10 = n % 10
-    val mod100 = n % 100
-    return when {
-        mod10 == 1 && mod100 != 11 -> "совпадение"
-        mod10 in 2..4 && mod100 !in 12..14 -> "совпадения"
-        else -> "совпадений"
-    }
-}
-
 /** Назначения пересылки: известные ноды (без себя, избранные первыми —
     сортировка nodesSnapshot) + включённые каналы */
 private fun buildForwardDestinations(session: MeshSession): List<ForwardDest> {
@@ -1598,7 +1601,7 @@ private fun ForwardDialog(
     var selected by remember { mutableStateOf<ForwardDest?>(null) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Переслать сообщение") },
+        title = { Text(stringResource(R.string.chat_forward_title)) },
         text = {
             Column(Modifier.heightIn(max = 440.dp)) {
                 // Превью оригинала
@@ -1615,7 +1618,7 @@ private fun ForwardDialog(
                     )
                 }
                 Spacer(Modifier.height(8.dp))
-                Text("Назначение", fontSize = 12.sp,
+                Text(stringResource(R.string.chat_forward_destination), fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.secondary)
                 LazyColumn(
                     Modifier.weight(1f, fill = false).heightIn(max = 180.dp),
@@ -1651,7 +1654,7 @@ private fun ForwardDialog(
                     value = text,
                     onValueChange = { text = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text("Текст сообщения") },
+                    label = { Text(stringResource(R.string.chat_forward_text)) },
                     maxLines = 4,
                 )
             }
@@ -1667,11 +1670,11 @@ private fun ForwardDialog(
                 },
                 enabled = selected != null && text.isNotBlank(),
             ) {
-                Text("Переслать")
+                Text(stringResource(R.string.chat_forward_action))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Отмена") }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
         },
     )
 }
@@ -1712,7 +1715,8 @@ private fun NodeCardTabs(selected: Int, onSelect: (Int) -> Unit) {
             .background(MaterialTheme.colorScheme.surfaceVariant),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        listOf("Информация" to 0, "Чат" to 1).forEach { (label, index) ->
+        listOf(stringResource(R.string.chat_tab_info) to 0,
+            stringResource(R.string.chat_tab_chat) to 1).forEach { (label, index) ->
             val isSelected = selected == index
             val pillColor by animateColorAsState(
                 targetValue = if (isSelected) {
@@ -1767,11 +1771,21 @@ internal suspend fun writeExportBytes(context: Context, uri: Uri?, snapshot: Cha
             b
         }
         Diagnostics.log("Экспорт истории: $fileName (${bytes.size} байт)")
-        Toast.makeText(context, "История экспортирована: $fileName", Toast.LENGTH_SHORT).show()
+        Toast.makeText(
+            context,
+            context.getString(R.string.export_history_done, fileName),
+            Toast.LENGTH_SHORT,
+        ).show()
     } catch (e: Exception) {
         Diagnostics.log("Ошибка экспорта истории: $fileName — ${e.message}")
-        Toast.makeText(context, "Ошибка экспорта: ${e.message ?: "неизвестная"}",
-                       Toast.LENGTH_LONG).show()
+        Toast.makeText(
+            context,
+            context.getString(
+                R.string.common_export_error,
+                e.message ?: context.getString(R.string.common_unknown_error),
+            ),
+            Toast.LENGTH_LONG,
+        ).show()
     }
 }
 

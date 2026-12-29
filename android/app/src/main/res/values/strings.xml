@@ -5,8 +5,412 @@
      паритета). Данные с рации (имена нод/каналов, сообщения) не
      локализуемы. -->
 <resources>
-    <!-- Настройки → «Язык» (инфраструктура, seed) -->
+    <!-- ======== Общие ======== -->
+    <string name="common_cancel">Отмена</string>
+    <string name="common_close">Закрыть</string>
+    <string name="common_delete">Удалить</string>
+    <string name="common_save">Сохранить</string>
+    <string name="common_send">Отправить</string>
+    <string name="common_copy">Копировать</string>
+    <string name="common_back">← Назад</string>
+    <string name="common_ble_starting">BLE-сервис запускается…</string>
+    <string name="common_just_now">только что</string>
+    <string name="common_minutes_ago">%1$d мин назад</string>
+    <string name="common_hours_ago">%1$d ч назад</string>
+    <string name="common_days_ago">%1$d дн назад</string>
+    <string name="common_meters">%1$d м</string>
+    <string name="common_unknown_error">неизвестная</string>
+    <string name="common_export_error">Ошибка экспорта: %1$s</string>
+    <string name="common_uptime_dhm">%1$dд %2$dч %3$dм</string>
+    <string name="common_uptime_hm">%1$dч %2$dм</string>
+    <string name="common_uptime_ms">%1$dм %2$dс</string>
+    <string name="common_uptime_s">%1$dс</string>
+    <plurals name="common_hops">
+        <item quantity="one">%1$d хоп.</item>
+        <item quantity="few">%1$d хоп.</item>
+        <item quantity="many">%1$d хоп.</item>
+        <item quantity="other">%1$d хоп.</item>
+    </plurals>
+
+    <!-- ======== Навигация / загрузка сервиса ======== -->
+    <string name="nav_nodes">Узлы</string>
+    <string name="nav_channels">Каналы</string>
+    <string name="nav_map">Карта</string>
+    <string name="nav_settings">Настройки</string>
+    <string name="nav_exit_hint">Для выхода из программы нажмите кнопку «назад» ещё раз</string>
+    <string name="nav_ble_permissions_title">Bluetooth-разрешения не выданы</string>
+    <string name="nav_ble_permissions_caption">Без них приложение не может подключиться к рации. Выдайте разрешения Bluetooth в настройках — после возвращения в приложение сервис запустится сам.</string>
+    <string name="nav_open_settings">Открыть настройки</string>
+    <string name="nav_ble_starting">Запуск BLE-сервиса</string>
+
+    <!-- ======== Список нод ======== -->
+    <string name="node_list_disconnected">Связь с рацией потеряна — список нод очищен (ждём переподключения)</string>
+    <string name="node_list_empty">Узлов пока нет — подключитесь к рации (Настройки → Устройство)</string>
+    <string name="node_list_sort_by_km">По км</string>
+    <string name="node_list_refreshing">Идет обновление…</string>
+    <string name="node_list_heard_summary">📡 Слышу за час: %1$d из %2$d</string>
+    <string name="node_list_refresh">Обновить список нод</string>
+    <string name="node_list_empty_filter">По фильтру «%1$s» нод нет</string>
+    <string name="node_list_empty_filter_search">По фильтру «%1$s» нод нет — и по запросу «%2$s» тоже</string>
+    <string name="node_list_no_messages">Нет сообщений</string>
+    <string name="node_list_filter_all">Все</string>
+    <string name="node_list_filter_favorite">Избранные</string>
+    <string name="node_list_filter_heard">Слышимые</string>
+
+    <!-- ======== Поиск ======== -->
+    <string name="search_nodes_placeholder">Поиск нод…</string>
+    <string name="search_channels_placeholder">Поиск каналов…</string>
+    <string name="search_messages_placeholder">Поиск по сообщениям…</string>
+    <string name="search_messages_header">Сообщения (%1$d)</string>
+    <string name="search_nothing_found">Ничего не найдено</string>
+    <string name="search_nothing_found_query">Ничего не найдено по запросу «%1$s»</string>
+
+    <!-- ======== Действия над нодой / карточка ноды ======== -->
+    <string name="node_delete_title">Удалить ноду?</string>
+    <string name="node_delete_caption">Нода будет удалена из памяти рации (admin remove_by_nodenum), а её история чата — на этом устройстве. Действие необратимо.</string>
+    <string name="node_action_unfavorite">☆ Убрать из избранного</string>
+    <string name="node_action_favorite">⭐ В избранное</string>
+    <string name="node_action_unmute_notifications">🔔 Включить уведомления</string>
+    <string name="node_action_mute_notifications">🔕 Заглушить уведомления</string>
+    <string name="node_action_unignore">👁 Прекратить игнорировать</string>
+    <string name="node_action_ignore">🚫 Игнорировать</string>
+    <string name="node_action_delete">🗑 Удалить ноду…</string>
+    <string name="node_card_title">Информация о ноде</string>
+    <string name="node_card_id">ID узла</string>
+    <string name="node_card_name">Имя</string>
+    <string name="node_card_short_name">Сокр. имя</string>
+    <string name="node_card_hardware">Аппаратное обеспечение</string>
+    <string name="node_card_role">Роль</string>
+    <string name="node_card_position">Позиция</string>
+    <string name="node_card_altitude_value">выс. %1$d м</string>
+    <string name="node_card_show_on_map">На карте</string>
+    <string name="node_card_manual_lock">🔒 позиция зафиксирована вручную</string>
+    <string name="node_card_online">В сети</string>
+    <string name="node_card_distance">Расстояние</string>
+    <string name="node_card_note">Заметка</string>
+    <string name="node_card_note_placeholder">локальная метка ноды</string>
+    <string name="node_card_hops_to_us">Хопов до нас</string>
+    <string name="node_card_channel">Канал</string>
+    <string name="node_card_rx_pending">Запрашиваю уровень приёма…</string>
+    <string name="node_card_rx_level">Уровень приёма</string>
+    <string name="node_card_rx_requested">запрошено %1$s</string>
+    <string name="node_card_rx_estimate">≈ %1$s по уровню приёма — грубая оценка (модель затухания; точное расстояние — по GPS выше)</string>
+    <string name="node_card_rx_request">📶 Запросить уровень приёма</string>
+    <string name="node_card_mqtt_via">через MQTT-шлюз</string>
+    <string name="node_card_fav_off">☆ Не избранное</string>
+    <string name="node_card_fav_on">⭐ Избранное</string>
+    <string name="node_card_unmute">🔔 Разглушить</string>
+    <string name="node_card_mute">🔕 Заглушить</string>
+    <string name="node_card_unignore">👁 Не игнорировать</string>
+    <string name="node_card_ignore">🚫 Игнорировать</string>
+
+    <!-- ======== Трассировка маршрута ======== -->
+    <string name="trace_building">Построение маршрута…</string>
+    <string name="trace_route">Маршрут</string>
+    <string name="trace_route_requested">Маршрут запрошен</string>
+    <string name="trace_route_failed">Маршрут не построен</string>
+    <string name="trace_request">🧭 Запросить маршрут</string>
+
+    <!-- ======== Каналы / редактор канала ======== -->
+    <string name="channel_fallback_name">Канал %1$d</string>
+    <string name="channel_role_disabled_label">выключен</string>
+    <string name="channel_role_primary_label">основной</string>
+    <string name="channels_empty">Каналов нет — создайте канал</string>
+    <string name="channel_create">+ Создать канал</string>
+    <string name="channel_editor_new_title">Новый канал</string>
+    <string name="channel_editor_edit_title">Канал «%1$s»</string>
+    <string name="channel_editor_name_label">Название</string>
+    <string name="channel_editor_psk_label">PSK (base64 или hex)</string>
+    <string name="channel_editor_psk_label_create">PSK (base64 или hex, пусто — default-ключ)</string>
+    <string name="channel_editor_psk_hide">скрыть</string>
+    <string name="channel_editor_psk_show">показать</string>
+    <string name="channel_editor_key_none">Ключ: без шифрования</string>
+    <string name="channel_editor_key_default">Ключ: default-ключ сети</string>
+    <string name="channel_editor_key_custom">Ключ: свой (%1$d байт)</string>
+    <string name="channel_editor_role">Роль</string>
+    <string name="channel_editor_role_disabled">Отключён</string>
+    <string name="channel_editor_error_name">Введите название канала</string>
+    <string name="channel_editor_error_psk">Не удалось декодировать PSK — ожидается base64 или hex</string>
+    <string name="channel_editor_warning_psk_size">Нестандартный размер ключа (%1$d байт) — сохранено, но проверьте ключ</string>
+    <string name="channel_editor_create">Создать</string>
+
+    <!-- ======== Чат ======== -->
+    <string name="chat_back">Назад</string>
+    <string name="chat_load_older">⏫ Загрузить более старые</string>
+    <string name="chat_scroll_to_latest">К последним сообщениям</string>
+    <string name="chat_message_actions">Действия с сообщением</string>
+    <string name="chat_show_on_map">📍 Показать на карте</string>
+    <string name="chat_custom_reaction">😊 Своя реакция…</string>
+    <string name="chat_reply">↩ Ответить</string>
+    <string name="chat_copy">⧉ Копировать</string>
+    <string name="chat_forward">➦ Переслать…</string>
+    <string name="chat_share_chooser">Поделиться сообщением</string>
+    <string name="chat_share">↗ Поделиться</string>
+    <string name="chat_delete">🗑 Удалить</string>
+    <string name="chat_delete_title">Удалить сообщение?</string>
+    <string name="chat_delete_caption">Сообщение исчезнет только из истории на этом устройстве. Протокол Meshtastic не передаёт удаления — на других устройствах оно останется.</string>
+    <string name="chat_clear_title">Очистить историю?</string>
+    <string name="chat_clear_channel_caption">Вся история канала на этом устройстве будет удалена. На других устройствах сообщения останутся.</string>
+    <string name="chat_clear_chat_caption">Вся история чата на этом устройстве будет удалена. На других устройствах сообщения останутся.</string>
+    <string name="chat_clear">Очистить</string>
+    <string name="chat_export_title">Экспорт истории</string>
+    <string name="chat_export_prompt">Чат «%1$s» — выберите формат выгрузки:</string>
+    <string name="chat_send_position_title">Отправить геопозицию?</string>
+    <string name="chat_send_position_prompt">Вы хотите отправить своё местонахождение?</string>
+    <string name="chat_send_position_coords">Будут переданы координаты: %1$s</string>
+    <string name="chat_send_position_group">Координаты увидят ВСЕ участники канала.</string>
+    <string name="chat_send_position_personal">Координаты получит собеседник в этом чате.</string>
+    <string name="chat_canned_busy">Загрузка с рации…</string>
+    <string name="chat_canned_empty">Заготовки не заданы — добавьте их в настройках (секция «Быстрые сообщения»)</string>
+    <string name="chat_send_position_icon">Отправить свою геопозицию</string>
+    <string name="chat_canned_icon">Быстрый ответ — заготовки рации</string>
+    <string name="chat_input_placeholder">Сообщение…</string>
+    <string name="chat_reaction_title">Реакция</string>
+    <string name="chat_reply_banner">Ответ</string>
+    <string name="chat_forward_title">Переслать сообщение</string>
+    <string name="chat_forward_destination">Назначение</string>
+    <string name="chat_forward_text">Текст сообщения</string>
+    <string name="chat_forward_action">Переслать</string>
+    <string name="chat_tab_info">Информация</string>
+    <string name="chat_tab_chat">Чат</string>
+    <plurals name="chat_search_matches">
+        <item quantity="one">%1$d совпадение</item>
+        <item quantity="few">%1$d совпадения</item>
+        <item quantity="many">%1$d совпадений</item>
+        <item quantity="other">%1$d совпадений</item>
+    </plurals>
+
+    <!-- ======== Быстрые сообщения (CannedMessageModule) ======== -->
+    <string name="canned_title">Быстрые сообщения</string>
+    <string name="canned_item_label">Сообщение %1$d</string>
+    <string name="canned_empty_not_connected">Подключитесь к рации — список быстрых сообщений загрузится автоматически</string>
+    <string name="canned_empty_none">Заготовки не заданы — рация отвечает на кнопку быстрого ответа без сообщений</string>
+    <string name="canned_empty_cannot_save">Пустой список сохранить нельзя: рация оставит текущий (прошивка игнорирует пустую строку)</string>
+    <string name="canned_add">Добавить</string>
+    <string name="canned_refresh">Обновить с рации</string>
+    <string name="canned_too_long">Суммарная длина %1$d байт — больше лимита рации (%2$d байт). Сократите список.</string>
+    <string name="canned_caption">Заготовки видны по кнопке «быстрый ответ» (⚡) в чатах и на экране рации (модуль CannedMessageModule).</string>
+
+    <!-- ======== Настройки (приложение) ======== -->
+    <string name="settings_diagnostics">Диагностика</string>
+    <string name="settings_diagnostics_caption">Журнал работы приложения: подключения, трассировка маршрутов, ошибки. Копируйте или отправляйте копию для отчёта о проблеме.</string>
+    <string name="settings_diagnostics_open">Открыть журнал</string>
+    <string name="settings_diagnostics_title">Журнал диагностики</string>
+    <string name="settings_diagnostics_copied">Скопировано (~%1$d КБ)</string>
+    <string name="settings_diagnostics_email_subject">MeshClient: журнал диагностики</string>
+    <string name="settings_diagnostics_share">Отправить журнал</string>
+    <string name="settings_help">Справка</string>
+    <string name="settings_help_caption">Описание всех возможностей приложения: подключение, чаты, карта, управление нодами, трассировка маршрута, уровень приёма, телеметрия и настройки.</string>
+    <string name="settings_help_open">Открыть справку</string>
+    <string name="settings_help_load_error">Не удалось загрузить документ справки.</string>
+    <string name="settings_connection">Устройство и подключение</string>
+    <string name="settings_status">Статус</string>
+    <string name="settings_connected">подключено</string>
+    <string name="settings_not_connected">не подключено</string>
+    <string name="settings_radio">Рация</string>
+    <string name="settings_my_node">Моя нода</string>
+    <string name="settings_config">Конфигурация</string>
+    <string name="settings_config_loaded">загружена</string>
+    <string name="settings_error">Ошибка</string>
+    <string name="settings_scan">Сканировать рации</string>
+    <string name="settings_disconnect">Отключиться</string>
+    <string name="settings_no_devices">Устройства не найдены</string>
+    <string name="settings_scan_hint_connected">Рация подключена — подключённые рации не вещают и в скане не видны. Нажмите «Отключиться», затем «Сканировать рации» — рация появится в списке.</string>
+    <string name="settings_scan_hint_disconnected">В скане видны только рации, которые сейчас вещают: подключённая рация невидима, выключенная рация не вещает. Включите рацию и подойдите ближе.</string>
+    <string name="settings_device_info">Информация об устройстве</string>
+    <string name="settings_firmware">Прошивка</string>
+    <string name="settings_firmware_edition">Выпуск</string>
+    <string name="settings_reboot_count">Перезагрузок</string>
+    <string name="settings_nodedb_count">Нод в базе</string>
+    <string name="settings_connected_since">Подключено с</string>
+    <string name="settings_owner_title">Имя владельца (set_owner)</string>
+    <string name="settings_owner_long">Полное имя (≤40)</string>
+    <string name="settings_owner_short">Короткое имя (≤4)</string>
+    <string name="settings_owner_save">Сохранить имена</string>
+    <string name="settings_appearance">Внешний вид</string>
+    <string name="settings_theme">Тема</string>
+    <string name="settings_theme_system_caption">«Система» — как в настройках телефона</string>
+    <string name="settings_chat_positions_title">Геопозиции в чатах</string>
+    <string name="settings_chat_positions_caption">Позиции, которые рации других узлов транслируют в канал (LongFast и др.), обновляют их координаты на карте. Показывать их сообщениями в чатах каналов — по умолчанию выключено (как в официальном клиенте Meshtastic): авто-рассылки не заспамляют чаты. Личные позиции (отправленные в личный чат) показываются всегда.</string>
+    <string name="settings_chat_positions_toggle">Показывать рассылки каналов в чатах</string>
+    <string name="settings_fixed_position_title">Фиксированные координаты</string>
+    <string name="settings_fixed_position_locked">🔒 Жёсткая фиксация активна — broadcast-позиции игнорируются, пока не сбросите</string>
+    <string name="settings_fixed_position_disconnected">Нет подключения к рации — координаты можно задать только после подключения (раздел «Устройство и подключение»)</string>
+    <string name="settings_current_position">Текущая позиция</string>
+    <string name="settings_latitude">Широта</string>
+    <string name="settings_longitude">Долгота</string>
+    <string name="settings_altitude">Высота, м (опционально)</string>
+    <string name="settings_set">Задать</string>
+    <string name="settings_reset">Сбросить</string>
+    <string name="settings_phone_gps_title">GPS телефона для своей ноды</string>
+    <string name="settings_phone_gps_caption">Позиция своей ноды берётся с GPS телефона (карта, центрирование, расстояния) — когда у рации нет GPS-фикса. Позиция от рации при этом игнорируется.</string>
+    <string name="settings_phone_gps_toggle">Использовать GPS телефона</string>
+    <string name="settings_phone_gps_permission_error">Нет разрешения на геолокацию — включите в настройках Android</string>
+    <string name="settings_phone_gps_off">Выключено — позиция своей ноды берётся с рации.</string>
+    <string name="settings_phone_gps_fix">📍 Фикс: %1$s (±%2$.0f м)</string>
+    <string name="settings_phone_gps_waiting">Ожидание фикса GPS…</string>
+
+    <!-- ======== Настройки → язык (seed; уже были) ======== -->
     <string name="settings_language_title">Язык</string>
     <string name="settings_language_system">Системный</string>
     <string name="settings_language_caption">Перевод интерфейса применяется мгновенно; «Системный» следует языку устройства.</string>
+
+    <!-- ======== Тема ======== -->
+    <string name="theme_system">Система</string>
+    <string name="theme_light">Светлая</string>
+    <string name="theme_dark">Тёмная</string>
+
+    <!-- ======== Настройки → модули рации (device settings) ======== -->
+    <string name="device_settings_refreshing">Обновление с рации…</string>
+    <string name="device_settings_refresh">Обновить с рации</string>
+    <string name="device_settings_save">Сохранить на рации</string>
+    <string name="device_settings_not_loaded">Конфигурация ещё не загружена</string>
+    <string name="device_settings_code_fallback">код %1$d</string>
+    <string name="device_settings_telemetry_title">Телеметрия</string>
+    <string name="device_settings_telemetry_empty">Конфигурация телеметрии ещё не загружена — нажмите «Обновить с рации»</string>
+    <string name="device_settings_telemetry_error">Интервалы телеметрии: целое число секунд (не более 4294967295)</string>
+    <string name="device_settings_telemetry_env_measure">Сбор метрик среды</string>
+    <string name="device_settings_telemetry_device_broadcast">Вещание метрик устройства в mesh</string>
+    <string name="device_settings_telemetry_air_measure">Сбор метрик качества воздуха</string>
+    <string name="device_settings_telemetry_device_interval">Интервал метрик устройства, c (0 — не рассылать)</string>
+    <string name="device_settings_telemetry_env_interval">Интервал метрик среды, c (0 — не рассылать)</string>
+    <string name="device_settings_telemetry_air_interval">Интервал качества воздуха, c (0 — не рассылать)</string>
+    <string name="device_settings_telemetry_power_interval">Интервал метрик питания, c (0 — не рассылать)</string>
+    <string name="device_settings_telemetry_health_interval">Интервал метрик здоровья, c (0 — не рассылать)</string>
+    <string name="device_settings_telemetry_caption">Интервалы — периодичность рассылки метрик в mesh-сеть; 0 — не рассылать (метрики всё равно доступны подключённому клиенту). После сохранения рация перезагрузится.</string>
+    <string name="device_settings_neighbor_title">Соседи (Neighbor Info)</string>
+    <string name="device_settings_neighbor_empty">Конфигурация Neighbor Info ещё не загружена — нажмите «Обновить с рации»</string>
+    <string name="device_settings_neighbor_error">Интервал обновления: целое число секунд (не более 4294967295)</string>
+    <string name="device_settings_neighbor_enabled">Вещать информацию о соседях</string>
+    <string name="device_settings_neighbor_lora">Передать также по LoRa</string>
+    <string name="device_settings_neighbor_interval">Интервал обновления, c (минимум 14400 = 4 часа)</string>
+    <string name="device_settings_neighbor_interval_warning">Меньше минимума (4 часа) — рация заменит значение на значение по умолчанию (6 часов)</string>
+    <string name="device_settings_neighbor_caption">Модуль периодически рассылает информацию о напрямую слышимых соседях (топология mesh). «По LoRa» — также в эфир (недоступно на каналах с ключом и именем по умолчанию).</string>
+    <string name="device_settings_store_forward_title">Хранение и пересылка</string>
+    <string name="device_settings_store_forward_empty">Конфигурация Store &amp; Forward ещё не загружена — нажмите «Обновить с рации»</string>
+    <string name="device_settings_store_forward_error">Хранение и пересылка: целые числа (не более 4294967295)</string>
+    <string name="device_settings_store_forward_enabled">Включить модуль</string>
+    <string name="device_settings_store_forward_heartbeat">Отправлять heartbeat (сервер доступен)</string>
+    <string name="device_settings_store_forward_server">Режим сервера (хранить и пересылать по запросу)</string>
+    <string name="device_settings_store_forward_records">Число записей (0 — 3/4 свободной памяти)</string>
+    <string name="device_settings_store_forward_history_max">Записей на выдачу (0 — 25)</string>
+    <string name="device_settings_store_forward_history_window">Окно выдачи, минут (0 — 240)</string>
+    <string name="device_settings_store_forward_caption">Рация-сервер хранит входящие сообщения и пересылает их по запросу. Режим сервера требует устройства с PSRAM.</string>
+    <string name="device_settings_ext_notification_title">Внешнее уведомление</string>
+    <string name="device_settings_ext_notification_empty">Конфигурация внешнего уведомления ещё не загружена — нажмите «Обновить с рации»</string>
+    <string name="device_settings_ext_notification_error">Внешнее уведомление: целые числа (не более 4294967295)</string>
+    <string name="device_settings_ext_notification_enabled">Включить внешнее уведомление</string>
+    <string name="device_settings_ext_notification_pwm">Использовать PWM-зуммер</string>
+    <string name="device_settings_ext_notification_message">Оповещать о входящих сообщениях</string>
+    <string name="device_settings_ext_notification_bell">Оповещать о символе bell</string>
+    <string name="device_settings_ext_notification_output_ms">Длительность импульса, мс (по умолчанию 1000)</string>
+    <string name="device_settings_ext_notification_nag">Длительность оповещения, c (0 — без повтора)</string>
+    <string name="device_settings_ext_notification_caption">Управление выводами buzzer/вибро/звонка на плате рации (GPIO или PWM-зуммер). «Символ bell» — ASCII-символ в начале сообщения (например, от кнопок быстрых сообщений).</string>
+    <string name="device_settings_position_beacons_title">Позиционные биены</string>
+    <string name="device_settings_position_beacons_empty">Позиционные настройки ещё не загружены — нажмите «Обновить с рации»</string>
+    <string name="device_settings_position_beacons_error">Позиционные биены: целые числа (не более 4294967295)</string>
+    <string name="device_settings_position_beacons_interval">Интервал позиционных биенов, c</string>
+    <string name="device_settings_position_beacons_smart">Умное вещание (по движению/дистанции)</string>
+    <string name="device_settings_position_beacons_smart_min">Минимальный интервал умного вещания, c</string>
+    <string name="device_settings_position_beacons_caption">Интервал, с которым рация автоматически рассылает свою позицию в mesh. «Умное вещание» пропускает биены при отсутствии движения/изменения позиции. После сохранения рация перезагрузится.</string>
+    <string name="device_settings_bluetooth_title">Bluetooth-спаривание</string>
+    <string name="device_settings_bluetooth_mode">Текущий режим</string>
+    <string name="device_settings_bluetooth_mode_nopin">No PIN (открытый API)</string>
+    <string name="device_settings_bluetooth_fixed_pin_label">Фиксированный PIN (для Fixed PIN)</string>
+    <string name="device_settings_bluetooth_nopin_warning">Внимание: No PIN открывает API без пароля — только для отладки</string>
+    <string name="device_settings_lora_title">LoRa-настройки</string>
+    <string name="device_settings_lora_region">Регион</string>
+    <string name="device_settings_lora_region_button">Регион…</string>
+    <string name="device_settings_lora_apply">Применить LoRa</string>
+    <string name="device_settings_lora_region_not_set">Не задан</string>
+    <string name="device_settings_lora_region_us">США (US 915)</string>
+    <string name="device_settings_lora_region_eu433">Европа 433 (EU_433)</string>
+    <string name="device_settings_lora_region_eu868">Европа 868 (EU_868)</string>
+    <string name="device_settings_lora_region_cn">Китай (CN 470)</string>
+    <string name="device_settings_lora_region_jp">Япония (JP 920)</string>
+    <string name="device_settings_lora_region_anz">ANZ (AU/NZ/BR)</string>
+    <string name="device_settings_lora_region_kr">Корея (KR 920)</string>
+    <string name="device_settings_lora_region_tw">Тайвань (TW 920)</string>
+    <string name="device_settings_lora_region_ru">Россия (RU 868)</string>
+    <string name="device_settings_lora_region_in">Индия (IN 865)</string>
+    <string name="device_settings_lora_region_nz">Новая Зеландия 865</string>
+    <string name="device_settings_lora_region_th">Таиланд (TH 920)</string>
+    <string name="device_settings_lora_region_24">2.4 ГГц (LORA_24)</string>
+    <string name="device_settings_lora_region_ua433">Украина 433 (UA_433)</string>
+    <string name="device_settings_lora_region_ua868">Украина 868 (UA_868)</string>
+
+    <!-- ======== Алерты нод ======== -->
+    <string name="alerts_title">Алерты нод</string>
+    <string name="alerts_caption">Уведомление, когда батарея ноды опускается ниже порога или нода не слышна N часов. Новая нода уведомляется при первом упоминании в сети после загрузки базы — вне зависимости от «только для избранных»; при переподключении дамп базы молчит. Учитываются только реальные проценты батареи: питание USB и неизвестный уровень игнорируются. Своя нода не алертится.</string>
+    <string name="alerts_enable">Включить алерты нод</string>
+    <string name="alerts_new_node">Новая нода в сети</string>
+    <string name="alerts_node_missing">Нода пропала (не слышна N ч)</string>
+    <string name="alerts_favorites_only">Только для избранных нод</string>
+    <string name="alerts_battery_threshold">Порог батареи</string>
+    <string name="alerts_not_heard">Не слышна</string>
+    <string name="alerts_hours">%1$d ч</string>
+
+    <!-- ======== Экспорт ======== -->
+    <string name="export_history_title">Экспорт истории</string>
+    <string name="export_history_caption">Все личные чаты и каналы одним файлом в формате JSON, CSV или HTML. Tapback-реакции не экспортируются.</string>
+    <string name="export_all_history">Экспорт всей истории…</string>
+    <string name="export_all_history_dialog_title">Экспорт всей истории</string>
+    <string name="export_all_chats_prompt">Все чаты — выберите формат выгрузки:</string>
+    <string name="export_all_chats">Все чаты</string>
+    <string name="export_history_done">История экспортирована: %1$s</string>
+    <string name="export_positions_title">Экспорт позиций</string>
+    <string name="export_positions_caption">GPX — маршрутные точки (Garmin, ручные карты). KML — Google Earth.</string>
+    <string name="export_positions_done">Позиции экспортированы: %1$s</string>
+
+    <!-- ======== Карта ======== -->
+    <string name="map_on_air">В эфире</string>
+    <string name="map_show_all">Показать все</string>
+    <string name="map_positions">📤 Позиции</string>
+    <string name="map_geoposition">Геопозиция</string>
+    <string name="map_open_chat">Открыть чат</string>
+    <plurals name="map_cluster_nodes">
+        <item quantity="one">Кластер: %1$d нода</item>
+        <item quantity="few">Кластер: %1$d ноды</item>
+        <item quantity="many">Кластер: %1$d нод</item>
+        <item quantity="other">Кластер: %1$d нод</item>
+    </plurals>
+
+    <!-- ======== Пикер эмодзи ======== -->
+    <string name="emoji_title">Эмодзи</string>
+    <string name="emoji_smiles">Смайлы</string>
+    <string name="emoji_gestures">Жесты</string>
+    <string name="emoji_hearts">Сердца</string>
+    <string name="emoji_nature">Природа и погода</string>
+    <string name="emoji_network">Сеть и разное</string>
+
+    <!-- ======== Телеметрия ======== -->
+    <string name="telemetry_battery">Батарея</string>
+    <string name="telemetry_voltage">Напряжение</string>
+    <string name="telemetry_channel_utilization">Загрузка канала</string>
+    <string name="telemetry_air_time">Эфирное время (Tx)</string>
+    <string name="telemetry_uptime">Аптайм</string>
+    <string name="telemetry_updated">Телеметрия</string>
+    <string name="telemetry_temperature">Температура</string>
+    <string name="telemetry_humidity">Влажность</string>
+    <string name="telemetry_pressure">Давление</string>
+    <string name="telemetry_pressure_value">%1$d гПа</string>
+    <string name="telemetry_gas">Газ (сопротивление)</string>
+    <string name="telemetry_gas_value">%1$.1f МОм</string>
+    <string name="telemetry_sensor_voltage">Напряжение датчика</string>
+    <string name="telemetry_current">Ток</string>
+    <string name="telemetry_iaq">Качество воздуха (IAQ)</string>
+    <string name="telemetry_power_channel">Питание, канал %1$d</string>
+    <string name="telemetry_trends">Тренды</string>
+    <plurals name="telemetry_observations">
+        <item quantity="one">%1$d наблюдение</item>
+        <item quantity="few">%1$d наблюдения</item>
+        <item quantity="many">%1$d наблюдений</item>
+        <item quantity="other">%1$d наблюдений</item>
+    </plurals>
+
+    <!-- ======== Активность ноды ======== -->
+    <string name="node_activity_title">Активность</string>
+    <string name="node_activity_empty">Данных об активности пока нет</string>
+    <string name="node_activity_empty_caption">История накапливается во время работы приложения</string>
+    <string name="node_activity_last_24h">За 24 ч: %1$d</string>
 </resources>

@@ -91,7 +91,7 @@
         android:gravity="center"
         android:paddingBottom="8dp"
         android:paddingTop="8dp"
-        android:text="Открыть чат"
+        android:text="@string/map_open_chat"
         android:textColor="#FFFFFF"
         android:textSize="14sp"
         android:textStyle="bold" />

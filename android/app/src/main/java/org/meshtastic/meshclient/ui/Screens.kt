@@ -1,5 +1,6 @@
 package org.meshtastic.meshclient.ui
 
+import androidx.annotation.StringRes
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
@@ -44,6 +45,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,6 +59,7 @@ import org.meshtastic.meshclient.MeshtasticService
 import org.meshtastic.meshclient.MeshNode
 import org.meshtastic.meshclient.MeshSession
 import org.meshtastic.meshclient.pskWarning
+import org.meshtastic.meshclient.R
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -64,7 +68,7 @@ private val timeFormat = SimpleDateFormat("HH:mm", Locale.getDefault())
 @Composable
 internal fun NotReadyPlaceholder() {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-        Text("BLE-сервис запускается…", color = MaterialTheme.colorScheme.secondary)
+        Text(stringResource(R.string.common_ble_starting), color = MaterialTheme.colorScheme.secondary)
     }
 }
 
@@ -98,12 +102,12 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit, onOpenChannel: (Int) -
     // в шапке при обрыве — красным (MeshClientApp topBar). Перерисовка —
     // по тику сервиса (подписка выше + poll 1с).
     if (!session.connected) {
-        EmptyPlaceholder("Связь с рацией потеряна — список нод очищен (ждём переподключения)")
+        EmptyPlaceholder(stringResource(R.string.node_list_disconnected))
         return
     }
     val allNodes = session.nodesSnapshot()
     if (allNodes.isEmpty()) {
-        EmptyPlaceholder("Узлов пока нет — подключитесь к рации (Настройки → Устройство)")
+        EmptyPlaceholder(stringResource(R.string.node_list_empty))
         return
     }
     // Быстрый фильтр списка нод (порт NodeFilter macOS): все / избранное /
@@ -161,7 +165,7 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit, onOpenChannel: (Int) -
             value = searchQuery,
             onValueChange = { searchQuery = it },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-            placeholder = { Text("Поиск нод…") },
+            placeholder = { Text(stringResource(R.string.search_nodes_placeholder)) },
             singleLine = true,
         )
         // Быстрые фильтры списка нод (Material3 FilterChip; видны и для
@@ -174,7 +178,7 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit, onOpenChannel: (Int) -
                 FilterChip(
                     selected = nodeFilter == filter,
                     onClick = { nodeFilter = filter },
-                    label = { Text(filter.label, fontSize = 12.sp) },
+                    label = { Text(stringResource(filter.labelRes), fontSize = 12.sp) },
                 )
             }
             FilterChip(
@@ -183,7 +187,7 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit, onOpenChannel: (Int) -
                 // Компактное имя + maxLines=1: раньше «По расстоянию»
                 // переносилось на две строки, и чип становился выше соседних
                 // фильтров («Все» / «Избранные» / «Слышимые»)
-                label = { Text("По км", fontSize = 12.sp, maxLines = 1) },
+                label = { Text(stringResource(R.string.node_list_sort_by_km), fontSize = 12.sp, maxLines = 1) },
             )
         }
         // Сводка «Слышу за час: X из Y» (порт сводки sidebar macOS)
@@ -208,13 +212,13 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit, onOpenChannel: (Int) -
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        "Идет обновление…",
+                        stringResource(R.string.node_list_refreshing),
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.secondary,
                     )
                 } else {
                     Text(
-                        "📡 Слышу за час: $recentCount из ${allNodes.size}",
+                        stringResource(R.string.node_list_heard_summary, recentCount, allNodes.size),
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.secondary,
                     )
@@ -228,7 +232,7 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit, onOpenChannel: (Int) -
                 ) {
                     Icon(
                         Icons.Default.Refresh,
-                        contentDescription = "Обновить список нод",
+                        contentDescription = stringResource(R.string.node_list_refresh),
                         modifier = Modifier.size(18.dp),
                     )
                 }
@@ -236,15 +240,15 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit, onOpenChannel: (Int) -
         }
         if (nodes.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                val filterLabel = stringResource(nodeFilter.labelRes)
                 Text(
-                    text = if (nodeFilter != NodeFilter.All) {
-                        val base = "По фильтру «${nodeFilter.label}» нод нет"
-                        if (searchQuery.isBlank()) base
-                        else "$base — и по запросу «$searchQuery» тоже"
-                    } else if (searchQuery.isBlank()) {
-                        "Ничего не найдено"
-                    } else {
-                        "Ничего не найдено по запросу «$searchQuery»"
+                    text = when {
+                        nodeFilter != NodeFilter.All && searchQuery.isBlank() ->
+                            stringResource(R.string.node_list_empty_filter, filterLabel)
+                        nodeFilter != NodeFilter.All ->
+                            stringResource(R.string.node_list_empty_filter_search, filterLabel, searchQuery)
+                        searchQuery.isBlank() -> stringResource(R.string.search_nothing_found)
+                        else -> stringResource(R.string.search_nothing_found_query, searchQuery)
                     },
                     color = MaterialTheme.colorScheme.secondary,
                 )
@@ -256,7 +260,7 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit, onOpenChannel: (Int) -
                 if (messageHits.isNotEmpty()) {
                     item {
                         Text(
-                            "Сообщения (${messageHits.size})",
+                            stringResource(R.string.search_messages_header, messageHits.size),
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.secondary,
                             modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
@@ -311,18 +315,17 @@ fun NodesScreen(version: Int, onOpenChat: (UInt) -> Unit, onOpenChannel: (Int) -
     deleteNode?.let { node ->
         AlertDialog(
             onDismissRequest = { deleteNode = null },
-            title = { Text("Удалить ноду?") },
+            title = { Text(stringResource(R.string.node_delete_title)) },
             text = {
-                Text("Нода будет удалена из памяти рации (admin remove_by_nodenum), " +
-                    "а её история чата — на этом устройстве. Действие необратимо.")
+                Text(stringResource(R.string.node_delete_caption))
             },
             confirmButton = {
                 TextButton(onClick = { session.removeNode(node.num); deleteNode = null }) {
-                    Text("Удалить", color = MaterialTheme.colorScheme.error)
+                    Text(stringResource(R.string.common_delete), color = MaterialTheme.colorScheme.error)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteNode = null }) { Text("Отмена") }
+                TextButton(onClick = { deleteNode = null }) { Text(stringResource(R.string.common_cancel)) }
             },
         )
     }
@@ -347,21 +350,27 @@ private fun NodeActionDialog(
         text = {
             Column {
                 TextButton(onClick = onFavorite) {
-                    Text(if (isFavorite) "☆ Убрать из избранного" else "⭐ В избранное")
+                    Text(stringResource(
+                        if (isFavorite) R.string.node_action_unfavorite else R.string.node_action_favorite,
+                    ))
                 }
                 TextButton(onClick = onMute) {
-                    Text(if (isMuted) "🔔 Включить уведомления" else "🔕 Заглушить уведомления")
+                    Text(stringResource(
+                        if (isMuted) R.string.node_action_unmute_notifications else R.string.node_action_mute_notifications,
+                    ))
                 }
                 TextButton(onClick = onIgnore) {
-                    Text(if (isIgnored) "👁 Прекратить игнорировать" else "🚫 Игнорировать")
+                    Text(stringResource(
+                        if (isIgnored) R.string.node_action_unignore else R.string.node_action_ignore,
+                    ))
                 }
                 TextButton(onClick = onDelete) {
-                    Text("🗑 Удалить ноду…", color = MaterialTheme.colorScheme.error)
+                    Text(stringResource(R.string.node_action_delete), color = MaterialTheme.colorScheme.error)
                 }
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Закрыть") }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_close)) }
         },
     )
 }
@@ -423,7 +432,9 @@ private fun NodeRow(
                 if (isIgnored) Text("🚫", fontSize = 11.sp)
                 if (node.hopsAway != null) {
                     Text(
-                        "  ${node.hopsAway} хоп.",
+                        "  " + LocalContext.current.resources.getQuantityString(
+                            R.plurals.common_hops, node.hopsAway!!.toInt(), node.hopsAway!!.toInt(),
+                        ),
                         fontSize = 11.sp,
                         color = MaterialTheme.colorScheme.outline,
                     )
@@ -448,7 +459,7 @@ private fun NodeRow(
                 )
             } else {
                 Text(
-                    "Нет сообщений",
+                    stringResource(R.string.node_list_no_messages),
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.outline,
                 )
@@ -506,7 +517,7 @@ fun ChannelsScreen(version: Int, onOpenChat: (Int) -> Unit) {
     val channels = (configChannels + historyOnly.map { idx ->
         ChannelInfo(
             index = idx,
-            name = "Канал $idx",
+            name = stringResource(R.string.channel_fallback_name, idx),
             uplinkEnabled = false,
             roleRaw = 2,
             pskSize = 0,
@@ -527,15 +538,15 @@ fun ChannelsScreen(version: Int, onOpenChat: (Int) -> Unit) {
             value = searchQuery,
             onValueChange = { searchQuery = it },
             modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-            placeholder = { Text("Поиск каналов…") },
+            placeholder = { Text(stringResource(R.string.search_channels_placeholder)) },
             singleLine = true,
         )
         if (channels.isEmpty()) {
-            EmptyPlaceholder("Каналов нет — создайте канал")
+            EmptyPlaceholder(stringResource(R.string.channels_empty))
         } else if (filteredChannels.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Text(
-                    "Ничего не найдено по запросу «$searchQuery»",
+                    stringResource(R.string.search_nothing_found_query, searchQuery),
                     color = MaterialTheme.colorScheme.secondary,
                 )
             }
@@ -545,8 +556,8 @@ fun ChannelsScreen(version: Int, onOpenChat: (Int) -> Unit) {
                     ChannelRow(
                         name = channel.name,
                         roleLabel = when (channel.roleRaw) {
-                            0 -> "выключен"
-                            1 -> "основной"
+                            0 -> stringResource(R.string.channel_role_disabled_label)
+                            1 -> stringResource(R.string.channel_role_primary_label)
                             else -> "secondary"
                         },
                         lastMessage = session.channelConversation(channel.index).lastOrNull(),
@@ -566,7 +577,7 @@ fun ChannelsScreen(version: Int, onOpenChat: (Int) -> Unit) {
             onClick = { showCreate = true },
             modifier = Modifier.fillMaxWidth().padding(12.dp),
         ) {
-            Text("+ Создать канал")
+            Text(stringResource(R.string.channel_create))
         }
     }
 
@@ -667,6 +678,7 @@ private fun ChannelEditorDialog(
     onSave: (name: String, psk: ByteArray, role: ChannelRole) -> Unit,
 ) {
     val isEdit = initial != null
+    val context = LocalContext.current
     var name by remember {
         mutableStateOf(initial?.name?.takeIf { it != "channel ${initial.index}" }.orEmpty())
     }
@@ -691,22 +703,25 @@ private fun ChannelEditorDialog(
     // Тип ключа (порт keyKindText macOS)
     val keyHint = if (isEdit && initial != null) {
         when {
-            initial.pskSize == 0 -> "Ключ: без шифрования"
-            initial.pskSize == 1 -> "Ключ: default-ключ сети"
-            else -> "Ключ: свой (${initial.pskSize} байт)"
+            initial.pskSize == 0 -> stringResource(R.string.channel_editor_key_none)
+            initial.pskSize == 1 -> stringResource(R.string.channel_editor_key_default)
+            else -> stringResource(R.string.channel_editor_key_custom, initial.pskSize)
         }
     } else null
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text(if (isEdit) "Канал «${initial?.name}»" else "Новый канал")
+            Text(
+                if (isEdit) stringResource(R.string.channel_editor_edit_title, initial?.name.orEmpty())
+                else stringResource(R.string.channel_editor_new_title),
+            )
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("Название") },
+                    label = { Text(stringResource(R.string.channel_editor_name_label)) },
                     singleLine = true,
                 )
                 OutlinedTextField(
@@ -714,8 +729,10 @@ private fun ChannelEditorDialog(
                     onValueChange = { pskText = it },
                     label = {
                         Text(
-                            if (isEdit) "PSK (base64 или hex)"
-                            else "PSK (base64 или hex, пусто — default-ключ)"
+                            stringResource(
+                                if (isEdit) R.string.channel_editor_psk_label
+                                else R.string.channel_editor_psk_label_create,
+                            )
                         )
                     },
                     singleLine = true,
@@ -727,7 +744,10 @@ private fun ChannelEditorDialog(
                     trailingIcon = {
                         IconButton(onClick = { showPsk = !showPsk }) {
                             Text(
-                                if (showPsk) "скрыть" else "показать",
+                                stringResource(
+                                    if (showPsk) R.string.channel_editor_psk_hide
+                                    else R.string.channel_editor_psk_show,
+                                ),
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.primary,
                                 maxLines = 1,
@@ -751,11 +771,11 @@ private fun ChannelEditorDialog(
                     // Роль редактируется (в режиме создания канал всегда
                     // secondary — порт disabled-пикера macOS); выбранная
                     // роль — залитая кнопка (как режимы Bluetooth ниже)
-                    Text("Роль", fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
+                    Text(stringResource(R.string.channel_editor_role), fontSize = 12.sp, color = MaterialTheme.colorScheme.secondary)
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         ChannelRole.entries.forEach { r ->
                             val label = when (r) {
-                                ChannelRole.Disabled -> "Отключён"
+                                ChannelRole.Disabled -> stringResource(R.string.channel_editor_role_disabled)
                                 ChannelRole.Primary -> "Primary"
                                 ChannelRole.Secondary -> "Secondary"
                             }
@@ -801,28 +821,27 @@ private fun ChannelEditorDialog(
                 onClick = {
                     val trimmed = name.trim()
                     if (trimmed.isEmpty()) {
-                        error = "Введите название канала"
+                        error = context.getString(R.string.channel_editor_error_name)
                         return@TextButton
                     }
                     val psk = parsePsk(pskText)
                     if (psk == null) {
-                        error = "Не удалось декодировать PSK — ожидается base64 или hex"
+                        error = context.getString(R.string.channel_editor_error_psk)
                         return@TextButton
                     }
                     if (psk.isNotEmpty() && psk.size !in setOf(1, 16, 32)) {
                         // Нестандартный размер — сохраняем, но предупреждаем
                         // (порт ChannelEditorView macOS)
-                        warning = "Нестандартный размер ключа (${psk.size} байт) — " +
-                            "сохранено, но проверьте ключ"
+                        warning = context.getString(R.string.channel_editor_warning_psk_size, psk.size)
                     }
                     onSave(trimmed, psk, role)
                 },
             ) {
-                Text(if (isEdit) "Сохранить" else "Создать")
+                Text(stringResource(if (isEdit) R.string.common_save else R.string.channel_editor_create))
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Отмена") }
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) }
         },
     )
 }
@@ -860,10 +879,10 @@ internal fun hexToBytes(hex: String): ByteArray {
 
 /// Быстрый («жёсткий») фильтр списка нод (порт NodeFilter macOS) —
 /// комбинируется с поиском по строке
-internal enum class NodeFilter(val label: String) {
-    All("Все"),
-    Favorite("Избранные"),
-    Heard("Слышимые"),
+internal enum class NodeFilter(@StringRes val labelRes: Int) {
+    All(R.string.node_list_filter_all),
+    Favorite(R.string.node_list_filter_favorite),
+    Heard(R.string.node_list_filter_heard),
 }
 
 /// Фильтрация списка нод: пресет (все / избранное / слышимые за час) +
@@ -907,7 +926,8 @@ private fun MessageHitRow(hit: ChatStore.SearchHit, session: MeshSession, onOpen
         session.node(num)?.displayName ?: "!%08x".format(num.toLong())
     } else {
         val idx = hit.convKey.removePrefix("chan:").toIntOrNull() ?: 0
-        session.channelsSnapshot().firstOrNull { it.index == idx }?.name ?: "Канал $idx"
+        session.channelsSnapshot().firstOrNull { it.index == idx }?.name
+            ?: stringResource(R.string.channel_fallback_name, idx)
     }
     Column(
         Modifier
