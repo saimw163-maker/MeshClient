@@ -2079,6 +2079,54 @@ class SessionPipelineTest {
     }
 
     @Test
+    fun testRemoveNodeAckWipesHistoryPersisted() {
+        // 0.16.0 §1: ACK-путь Remove стирает строки чата явно (инкрементальная
+        // запись: полная замена больше не сотрёт их) — история удалённой ноды
+        // не возвращается из БД при следующем load() (документация removeNode;
+        // порт macOS commitNodeOpOnAck)
+        val storeFile = File.createTempFile("meshclient-removenode-test", ".json")
+        storeFile.deleteOnExit()
+        val store = jdbcChatStore(storeFile)
+        val sent2 = mutableListOf<ByteArray>()
+        val session1 = MeshSession(
+            transport = MeshSession.Transport { sent2.add(it) },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        session1.handleConnectionChanged(true)
+        session1.handleFromRadioBytes(myInfoPacket(7u))
+        feedNodeInfo(num = 999u, latI = null, lonI = null, alt = null,
+            hopsAway = null, battery = null, hwModel = null, role = null, longName = "doomed")
+        session1.handleFromRadioBytes(textPacket(from = 999u, to = 7u, id = 100u, channel = 0u, text = "hi"))
+        assertEquals(1, session1.conversation(999u).size)
+        // Дебаунс-запись (scheduleSave): flush перед операцией — история в БД
+        store.flushPending()
+        assertEquals(1, store.allMessages("node:999").size)
+
+        sent2.clear() // до операции были отправки (паритет с sent.clear() в тесте выше)
+        session1.removeNode(999u)
+        assertEquals("ожидался один отправленный пакет", 1, sent2.size)
+        // ACK — кэш ноды + история чата стёрты (строки явно, 0.16.0 §1)
+        val pkt = decodePacket(sent2[0])
+        session1.handleFromRadioBytes(routingPacket(requestID = pkt.id, errorReason = null))
+        assertNull(session1.node(999u))
+        assertTrue(session1.conversation(999u).isEmpty())
+        // Дебаунс-запись (scheduleSave): flush перед «рестартом»
+        store.flushPending()
+
+        // Ещё один «рестарт» — история и нода удалённой ноды не вернулись
+        assertTrue("removeNode: история не возвращается из БД",
+                   store.allMessages("node:999").isEmpty())
+        val session2 = MeshSession(
+            transport = MeshSession.Transport { },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        assertTrue(session2.conversation(999u).isEmpty())
+        assertNull(session2.node(999u))
+    }
+
+    @Test
     fun testFavoriteNodesFirstInSnapshot() {
         session.handleConnectionChanged(true)
         session.handleFromRadioBytes(myInfoPacket(7u))

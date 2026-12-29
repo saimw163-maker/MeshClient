@@ -1428,15 +1428,18 @@ private fun HistoryExportSection(
 }
 
 /** Снапшот всей истории для экспорта: все непустые личные чаты + все
-    непустые каналы одним файлом (паритет с macOS allHistorySnapshot) */
+    непустые каналы одним файлом (паритет с macOS allHistorySnapshot).
+    Набор чатов — непустые чаты сессии; значения — полная выборка из БД
+    (0.16.0 §1: оконная загрузка сессии на экспорт не влияет) */
 private fun allHistoryExportSnapshot(
     session: org.meshtastic.meshclient.MeshSession,
 ): ChatExport.Snapshot {
     val direct = session.directConversationsSnapshot().filterValues { it.isNotEmpty() }
+        .mapValues { (num, _) -> session.allMessages(num) }
     val channels = session.channelsWithHistory()
         .mapNotNull { idx ->
-            val msgs = session.channelConversation(idx)
-            msgs.takeIf { it.isNotEmpty() }?.let { idx to it }
+            val msgs = session.allMessages(idx)
+            msgs.takeIf { it.isNotEmpty() }?.let { idx to msgs }
         }
         .toMap()
     val senders = buildSet {

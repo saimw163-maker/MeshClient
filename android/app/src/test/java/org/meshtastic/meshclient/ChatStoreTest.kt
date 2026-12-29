@@ -24,8 +24,8 @@ class ChatStoreTest {
     @get:Rule
     val tempDir = TemporaryFolder()
 
-    private fun message(id: UInt, text: String) = ChatMessage(
-        packetID = id, fromNode = 7u, text = text, isIncoming = false,
+    private fun message(id: UInt, text: String, date: Date = Date()) = ChatMessage(
+        packetID = id, fromNode = 7u, text = text, date = date, isIncoming = false,
     )
 
     @Test
@@ -187,18 +187,22 @@ class ChatStoreTest {
 
     @Test
     fun testSaveReplacesNotAccumulates() {
-        // Полная замена: вторая запись заменяет первую (без накопления/дублей)
+        // Вторая запись заменяет первую (без накопления/дублей). 0.16.0 §1:
+        // запись инкрементальная (INSERT OR REPLACE по msg_key) — фиксированная
+        // дата даёт обоим снимкам один ключ сообщения (новая дата — другой
+        // msg_key, и OR REPLACE не схлопнул бы строки)
         val file = File(tempDir.root, "chats.json")
         val store = jdbcChatStore(file)
+        val date = Date(1700000000_000L)
         val a1 = ChatStore.Archive()
-        a1.direct[7u] = mutableListOf(message(1u, "one"))
+        a1.direct[7u] = mutableListOf(message(1u, "one", date))
         store.save(a1)
         val a2 = ChatStore.Archive()
-        a2.direct[7u] = mutableListOf(message(1u, "one"), message(2u, "two"))
+        a2.direct[7u] = mutableListOf(message(1u, "one", date), message(2u, "two", date))
         store.save(a2)
 
         val loaded = jdbcChatStore(file).load()
-        assertEquals(2, loaded.direct[7u]?.size)   // ровно 2, а не 3
+        assertEquals(2, loaded.direct[7u]?.size)   // ровно 2, а не 3 (OR REPLACE)
         assertEquals("two", loaded.direct[7u]?.get(1)?.text)
     }
 
@@ -400,20 +404,18 @@ class ChatStoreTest {
     fun testFtsSearchPrefixAndDeleteSync() {
         val file = File(tempDir.root, "chats.json")
         val store = jdbcChatStore(file)
+        // Те же экземпляры сообщений (хелпер message() использует Date() —
+        // новый экземпляр дал бы другой msg_key)
+        val m1 = message(1u, "привет mesh-сеть")
+        val m2 = message(2u, "другой")
         val archive = ChatStore.Archive()
-        archive.direct[7u] = mutableListOf(
-            message(1u, "привет mesh"), message(2u, "другой"))
+        archive.direct[7u] = mutableListOf(m1, m2)
         store.save(archive)
         // Префиксное сопоставление: "mesh" находит "mesh-сообщение"-подобные токены
-        val archive2 = ChatStore.Archive()
-        archive2.direct[7u] = mutableListOf(
-            message(1u, "привет mesh-сеть"), message(2u, "другой"))
-        store.save(archive2)
         assertTrue(store.search("mesh").any { it.text.contains("mesh-сеть") })
-        // Удаление сообщения (полная замена) — FTS синхронизируется триггером
-        val archive3 = ChatStore.Archive()
-        archive3.direct[7u] = mutableListOf(message(2u, "другой"))
-        store.save(archive3)
+        // Удаление сообщения (0.16.0 §1: инкрементальная запись — явное
+        // удаление строк) — FTS синхронизируется триггером
+        store.deleteMessageRow("node:7", m1)
         assertTrue(store.search("mesh-сеть").isEmpty())
     }
 
@@ -521,5 +523,201 @@ class ChatStoreTest {
         val after = store.load()
         assertEquals(1, after.offlineSends.size)
         assertEquals(222u, after.offlineSends[0].packetID)
+    }
+
+    // ---- Пагинация истории (0.16.0 §1, схема v7) ----
+    // Окно load() (historyPageSize на чат), курсорные страницы messagesPage,
+    // полная выборка allMessages (экспорт), явные удаления
+    // (deleteMessageRow/deleteConversationRows — запись стала инкрементальной:
+    // INSERT OR REPLACE по msg_key). Зеркало macOS testChatStoreHistoryPagination.
+
+    @Test
+    fun testHistoryPagination() {
+        val file = File(tempDir.root, "chats.json")
+        val store = jdbcChatStore(file)
+        val base = Date(1700000000_000L)
+        val pageSize = ChatStore.historyPageSize
+
+        // 125 сообщений в личном чате (больше окна)
+        val total = 125
+        val msgs = (0 until total).map { i ->
+            ChatMessage(packetID = (1000 + i).toUInt(), fromNode = 5u,
+                text = "msg-$i", date = Date(base.time + i * 1000L),
+                isIncoming = true)
+        }
+        val archive = ChatStore.Archive()
+        archive.direct[5u] = msgs.toMutableList()
+        store.save(archive)
+
+        // load(): окно из последних pageSize сообщений + курсор (rowid старой
+        // загруженной строки)
+        val loaded = store.load()
+        val window = loaded.direct[5u] ?: emptyList()
+        assertEquals(pageSize, window.size)
+        assertEquals("msg-${total - pageSize}", window.first().text)
+        assertEquals("msg-${total - 1}", window.last().text)
+        assertNotNull("пагинация: курсор есть", loaded.messageCursors["node:5"])
+
+        // Полная выборка (экспорт): не зависит от окна — вся история по
+        // возрастанию (0.16.0 §1)
+        val all = store.allMessages("node:5")
+        assertEquals(total, all.size)
+        assertEquals("msg-0", all.first().text)
+        assertEquals("msg-${total - 1}", all.last().text)
+
+        // Страницы мозаикой всю историю без дублей и пропусков: страница 1 =
+        // msg-25..msg-74 (pageSize шт., hasMore), страница 2 = msg-0..msg-24
+        // (остаток, без hasMore), дальше — пусто
+        val cursor = loaded.messageCursors["node:5"]!!
+        val page1 = store.messagesPage("node:5", cursor)
+        assertEquals(pageSize, page1.messages.size)
+        assertTrue("пагинация: страница 1 — hasMore", page1.hasMore)
+        assertEquals("msg-${total - 2 * pageSize}", page1.messages.first().text)
+        assertEquals("msg-${total - pageSize - 1}", page1.messages.last().text)
+        val page2 = store.messagesPage("node:5", page1.oldestLoadedID)
+        assertEquals(total - 2 * pageSize, page2.messages.size)
+        assertFalse("пагинация: последняя страница — без hasMore", page2.hasMore)
+        assertEquals("msg-0", page2.messages.first().text)
+        val page3 = store.messagesPage("node:5", page2.oldestLoadedID)
+        assertTrue("пагинация: за началом — пустая страница", page3.messages.isEmpty())
+        assertFalse(page3.hasMore)
+
+        // hasMoreMessages: курсор nil — нет; за началом — нет
+        assertTrue("пагинация: hasMoreMessages — есть",
+                   store.hasMoreMessages("node:5", cursor))
+        assertFalse("пагинация: hasMoreMessages — за началом",
+                    store.hasMoreMessages("node:5", page2.oldestLoadedID))
+        assertFalse("пагинация: hasMoreMessages — курсор nil",
+                    store.hasMoreMessages("node:5", null))
+
+        // INSERT OR REPLACE: обновление статуса — одна строка, без дублей
+        val mStatus = ChatMessage(packetID = 555u, fromNode = 8u, text = "статус",
+            date = base, isIncoming = false, status = MessageStatus.Sending)
+        val aStatus = ChatStore.Archive()
+        aStatus.direct[8u] = mutableListOf(mStatus)
+        store.save(aStatus)
+        mStatus.status = MessageStatus.Delivered
+        store.save(aStatus)
+        val afterStatus = jdbcChatStore(file).load()
+        assertEquals("пагинация: OR REPLACE — без дублей при обновлении статуса",
+                     1, afterStatus.direct[8u]?.size)
+        assertEquals(MessageStatus.Delivered, afterStatus.direct[8u]?.first()?.status)
+
+        // deleteMessageRow: строка удалена, остальная история цела
+        val mDel = ChatMessage(packetID = 999u, fromNode = 7u, text = "удалить",
+            date = base, isIncoming = true)
+        val aDel = ChatStore.Archive()
+        aDel.direct[7u] = mutableListOf(mDel)
+        store.save(aDel)
+        store.deleteMessageRow("node:7", mDel)
+        val afterDelete = jdbcChatStore(file).load()
+        assertNull("пагинация: deleteMessageRow — строка удалена", afterDelete.direct[7u])
+        assertEquals("пагинация: deleteMessageRow — другие чаты целы",
+                     pageSize, afterDelete.direct[5u]?.size)
+
+        // deleteConversationRows: чат целиком, включая сообщения вне окна
+        store.deleteConversationRows("node:5")
+        val afterClear = jdbcChatStore(file).load()
+        assertNull("пагинация: deleteConversationRows — чат исчез (включая вне окна)",
+                   afterClear.direct[5u])
+        assertEquals("пагинация: deleteConversationRows — другие чаты целы",
+                     1, afterClear.direct[8u]?.size)
+    }
+
+    /// Миграция v6→v7 на существующей БД: бэкфилл msg_key (формула
+    /// «<ключ чата>-fromNode-packetID-dateISO» — та же, что Kotlin msgKey) +
+    /// UNIQUE-индекс + схлопывание точных дублей ключа; deleteMessageRow
+    /// работает по бэкфилленному ключу. Зеркало macOS
+    /// testChatStoreHistoryPaginationMigrationV6toV7.
+    @Test
+    fun testHistoryPaginationMigrationV6toV7() {
+        val file = File(tempDir.root, "chats.json")
+        val dbFile = File(file.absoluteFile.parentFile, file.nameWithoutExtension + ".db")
+
+        // БД старой схемы (v6: полная схема до v6 включительно — в messages
+        // нет msg_key; есть точный дубль ключа — одна доставка пакета дважды
+        // в ту же секунду). Полный DDL (не только messages): Android-шов
+        // бросает исключение на отсутствующей таблице (в отличие от macOS —
+        // там dbRun глотает ошибку молча), а ретенция heard-events и
+        // readArchive обращаются ко всем таблицам v6.
+        val raw = JdbcSqlBackend.open(dbFile)
+        raw.exec(
+            "CREATE TABLE messages (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, conv_key TEXT NOT NULL, " +
+                "packet_id INTEGER NOT NULL, from_node INTEGER NOT NULL, " +
+                "text TEXT NOT NULL, date TEXT NOT NULL, is_incoming INTEGER NOT NULL, " +
+                "status TEXT NOT NULL, channel_index INTEGER NOT NULL DEFAULT 0, " +
+                "reply_id INTEGER, lat REAL, lon REAL, alt INTEGER)")
+        raw.exec("CREATE INDEX idx_messages_conv ON messages(conv_key, id)")
+        raw.exec(
+            "CREATE TABLE reactions (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, conv_key TEXT NOT NULL, " +
+                "emoji TEXT NOT NULL, from_node INTEGER NOT NULL, " +
+                "packet_id INTEGER NOT NULL, date TEXT NOT NULL, status TEXT NOT NULL)")
+        raw.exec("CREATE INDEX idx_reactions_conv ON reactions(conv_key, id)")
+        raw.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        raw.exec(
+            "CREATE TABLE node_sets (" +
+                "set_name TEXT NOT NULL, node_num INTEGER NOT NULL, " +
+                "PRIMARY KEY (set_name, node_num))")
+        raw.exec("CREATE TABLE node_notes (node_num INTEGER PRIMARY KEY, note TEXT NOT NULL)")
+        raw.exec(
+            "CREATE TABLE nodes (" +
+                "node_num INTEGER PRIMARY KEY, long_name TEXT NOT NULL DEFAULT '', " +
+                "short_name TEXT NOT NULL DEFAULT '', latitude REAL, longitude REAL, " +
+                "alt INTEGER, last_heard TEXT)")
+        raw.exec(
+            "CREATE TABLE telemetry_samples (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, node_num INTEGER NOT NULL, " +
+                "ts INTEGER NOT NULL, kind INTEGER NOT NULL, battery INTEGER, " +
+                "voltage REAL, env_voltage REAL, channel_utilization REAL, " +
+                "air_util_tx REAL, uptime_seconds INTEGER, temperature REAL, " +
+                "humidity REAL, pressure REAL, gas_resistance REAL, current REAL, " +
+                "iaq INTEGER, ch1_voltage REAL, ch1_current REAL, ch2_voltage REAL, " +
+                "ch2_current REAL, ch3_voltage REAL, ch3_current REAL)")
+        raw.exec("CREATE INDEX idx_telemetry_node ON telemetry_samples(node_num, ts)")
+        raw.exec(
+            "CREATE TABLE channels (" +
+                "idx INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '', " +
+                "role INTEGER NOT NULL DEFAULT 0, uplink INTEGER NOT NULL DEFAULT 1)")
+        raw.exec(
+            "CREATE TABLE node_heard_events (" +
+                "node_num INTEGER NOT NULL, ts INTEGER NOT NULL, " +
+                "rssi INTEGER, snr REAL, PRIMARY KEY (node_num, ts))")
+        raw.exec("CREATE INDEX idx_heard_ts ON node_heard_events(ts)")
+        raw.exec(
+            "CREATE TABLE offline_sends (" +
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, packet_id INTEGER NOT NULL, " +
+                "conv_kind TEXT NOT NULL, conv_id INTEGER NOT NULL, " +
+                "needs_ack INTEGER NOT NULL, portnum INTEGER NOT NULL, " +
+                "data BLOB NOT NULL, queue_note TEXT NOT NULL DEFAULT '', " +
+                "ts INTEGER NOT NULL)")
+        raw.exec(
+            "INSERT INTO messages (conv_key, packet_id, from_node, text, date, " +
+                "is_incoming, status, channel_index) VALUES " +
+                "('node:5', 101, 5, 'old-1', '2023-11-14T22:13:20Z', 1, 'delivered', 0), " +
+                "('node:5', 102, 5, 'old-2', '2023-11-14T22:13:21Z', 1, 'delivered', 0), " +
+                "('node:5', 101, 5, 'old-1-dup', '2023-11-14T22:13:20Z', 1, 'delivered', 0)")
+        raw.exec("PRAGMA user_version = 6")
+        raw.close()
+
+        // load() мигрирует v6→v7: дубль схлопнут (осталась ранняя строка),
+        // msg_key заполнен формулой Kotlin-слоя
+        val loaded = jdbcChatStore(file).load()
+        assertEquals("миграция v7: дубль ключа схлопнут",
+                     2, loaded.direct[5u]?.size)
+        assertEquals("миграция v7: осталась ранняя строка дубля",
+                     "old-1", loaded.direct[5u]?.get(0)?.text)
+        assertNotNull("миграция v7: курсор окна", loaded.messageCursors["node:5"])
+
+        // deleteMessageRow по бэкфилленному ключу (формула совпала)
+        val m1 = ChatMessage(packetID = 101u, fromNode = 5u, text = "old-1",
+            date = Date(1700000000_000L), isIncoming = true)
+        val store = jdbcChatStore(file)
+        store.deleteMessageRow("node:5", m1)
+        val after = jdbcChatStore(file).load()
+        assertEquals("миграция v7: deleteMessageRow по бэкфилленному ключу",
+                     1, after.direct[5u]?.size)
+        assertEquals("old-2", after.direct[5u]?.get(0)?.text)
     }
 }

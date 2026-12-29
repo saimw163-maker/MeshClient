@@ -210,6 +210,10 @@ class MeshSession(
     private val reactions = mutableMapOf<String, MutableList<Reaction>>()
     /** Счётчики непрочитанных ("node:N"/"chan:N" → count); персистятся */
     private val unreadCounts = mutableMapOf<String, Int>()
+    /** Курсоры пагинации истории (0.16.0 §1): conv_key → rowid самой старой
+     *  загруженной строки (окно load() + страницы loadOlderMessages); не
+     *  персистятся — восстанавливаются из Archive.messageCursors */
+    private val messageCursors = mutableMapOf<String, Long>()
     /** Настройки нод (персистятся + зеркалируются на рацию admin-операциями) */
     private val favoriteNodes = mutableSetOf<UInt>()
     private val ignoredNodes = mutableSetOf<UInt>()
@@ -343,6 +347,7 @@ class MeshSession(
                 channelMessages.putAll(archive.channels)
                 reactions.putAll(archive.reactions)
                 unreadCounts.putAll(archive.unread)
+                messageCursors.putAll(archive.messageCursors)
                 favoriteNodes.addAll(archive.favorites)
                 ignoredNodes.addAll(archive.ignored)
                 mutedNodes.addAll(archive.muted)
@@ -1185,6 +1190,15 @@ class MeshSession(
                         if (kind == NodeOpKind.Remove) {
                             nodes.remove(nodeNum)
                             conversations.remove(nodeNum)
+                            // Инкрементальная запись (0.16.0 §1): строки чата
+                            // стираются явно — полная замена больше не сотрёт
+                            // их (иначе история переживёт в БД и вернётся при
+                            // следующем load(), вопреки документации removeNode);
+                            // курсор выбрасывается вместе с чатом; persist —
+                            // порт macOS commitNodeOpOnAck
+                            store?.deleteConversationRows("node:$nodeNum")
+                            messageCursors.remove("node:$nodeNum")
+                            persist()
                         }
                     }
                     return
@@ -2288,6 +2302,9 @@ class MeshSession(
             val updated = list.filterNot { it.id == message.id }
             if (updated.size == list.size) return
             conversations[nodeNum] = updated.toMutableList()
+            // Инкрементальная запись (0.16.0 §1): строка удаляется явно
+            // (полная замена больше не стирает строки)
+            store?.deleteMessageRow("node:$nodeNum", message)
             reactions.remove(reactionStoreKey("node:$nodeNum", message.packetID))
             pendingAcks.remove(message.packetID)
         }
@@ -2304,6 +2321,8 @@ class MeshSession(
             val updated = list.filterNot { it.id == message.id }
             if (updated.size == list.size) return
             channelMessages[channelIndex] = updated.toMutableList()
+            // Инкрементальная запись (0.16.0 §1): строка удаляется явно
+            store?.deleteMessageRow("chan:$channelIndex", message)
             reactions.remove(reactionStoreKey("chan:$channelIndex", message.packetID))
         }
         persist()
@@ -2316,6 +2335,10 @@ class MeshSession(
     fun clearConversation(nodeNum: UInt) {
         synchronized(this) {
             conversations.remove(nodeNum)
+            // Строки удаляются явно, включая сообщения вне загруженного окна
+            // (0.16.0 §1); курсор выбрасывается вместе с чатом
+            store?.deleteConversationRows("node:$nodeNum")
+            messageCursors.remove("node:$nodeNum")
             val prefix = "node:$nodeNum|"
             reactions.keys.filter { it.startsWith(prefix) }.forEach { reactions.remove(it) }
             unreadCounts.remove("node:$nodeNum")
@@ -2330,6 +2353,8 @@ class MeshSession(
     fun clearConversation(channelIndex: Int) {
         synchronized(this) {
             channelMessages.remove(channelIndex)
+            store?.deleteConversationRows("chan:$channelIndex")
+            messageCursors.remove("chan:$channelIndex")
             val prefix = "chan:$channelIndex|"
             reactions.keys.filter { it.startsWith(prefix) }.forEach { reactions.remove(it) }
             unreadCounts.remove("chan:$channelIndex")
@@ -2338,6 +2363,69 @@ class MeshSession(
         Diagnostics.log("clearConversation: chan:$channelIndex (локально)")
         notifyChanged()
     }
+
+    // MARK: Пагинация истории (0.16.0 §1)
+
+    /** Есть ли в истории личного чата более старые сообщения вне загруженного
+     *  окна (кнопка «загрузить более старые» в UI) */
+    fun hasMoreHistory(nodeNum: UInt): Boolean =
+        store?.hasMoreMessages("node:$nodeNum", messageCursors["node:$nodeNum"]) ?: false
+
+    /** Есть ли в истории группового чата канала более старые сообщения вне
+     *  загруженного окна (семантика как у hasMoreHistory(nodeNum:)) */
+    fun hasMoreHistory(channelIndex: Int): Boolean =
+        store?.hasMoreMessages("chan:$channelIndex", messageCursors["chan:$channelIndex"]) ?: false
+
+    /** Загружает следующую страницу более старых сообщений в начало истории
+     *  личного чата (ставится перед загруженным окном; возвращает число
+     *  сообщений, 0 — история исчерпана) */
+    fun loadOlderMessages(nodeNum: UInt): Int =
+        loadOlderPage("node:$nodeNum") { msgs ->
+            synchronized(this) {
+                val list = conversations[nodeNum]
+                if (list != null) {
+                    list.addAll(0, msgs)
+                } else {
+                    conversations[nodeNum] = msgs.toMutableList()
+                }
+            }
+        }
+
+    /** Загружает следующую страницу более старых сообщений в начало истории
+     *  группового чата канала (семантика как у loadOlderMessages(nodeNum:)) */
+    fun loadOlderMessages(channelIndex: Int): Int =
+        loadOlderPage("chan:$channelIndex") { msgs ->
+            synchronized(this) {
+                val list = channelMessages[channelIndex]
+                if (list != null) {
+                    list.addAll(0, msgs)
+                } else {
+                    channelMessages[channelIndex] = msgs.toMutableList()
+                }
+            }
+        }
+
+    /** Общая часть: страница из стора по курсору + обновление курсора +
+     *  преппенд в историю чата */
+    private fun loadOlderPage(convKey: String, prepend: (List<ChatMessage>) -> Unit): Int {
+        val cursor = messageCursors[convKey] ?: return 0
+        val page = store?.messagesPage(convKey, cursor) ?: return 0
+        if (page.messages.isEmpty()) return 0
+        page.oldestLoadedID?.let { messageCursors[convKey] = it }
+        prepend(page.messages)
+        Diagnostics.log("loadOlderMessages: $convKey +${page.messages.size} (пагинация истории)")
+        return page.messages.size
+    }
+
+    /** Полная выборка сообщений личного чата из БД (экспорт — оконная
+     *  загрузка сессии на полные выборки не влияет, 0.16.0 §1) */
+    fun allMessages(nodeNum: UInt): List<ChatMessage> =
+        store?.allMessages("node:$nodeNum") ?: emptyList()
+
+    /** Полная выборка сообщений группового чата канала из БД (экспорт —
+     *  семантика как у allMessages(nodeNum:)) */
+    fun allMessages(channelIndex: Int): List<ChatMessage> =
+        store?.allMessages("chan:$channelIndex") ?: emptyList()
 
     /** Канал для личного сообщения: канал получателя → primary → любой включённый → 0 */
     private fun sendChannelFor(nodeNum: UInt): UInt {

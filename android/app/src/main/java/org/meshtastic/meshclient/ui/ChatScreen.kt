@@ -153,7 +153,11 @@ fun PersonalChatScreen(
         },
         onDeleteMessage = { session.deleteMessage(it, nodeNum) },
         onClearHistory = { session.clearConversation(nodeNum) },
-        buildExportSnapshot = { msgs -> nodeExportSnapshot(session, nodeNum, msgs) },
+        hasMoreHistoryFor = { session.hasMoreHistory(nodeNum) },
+        onLoadOlderMessages = { session.loadOlderMessages(nodeNum) },
+        // Экспорт — полная выборка из БД (оконная загрузка сессии, 0.16.0 §1,
+        // на экспорт не влияет; паритет с ChatExportUI.snapshot macOS)
+        buildExportSnapshot = { nodeExportSnapshot(session, nodeNum, session.allMessages(nodeNum)) },
         // Панель информации о ноде (порт macOS ChatView NodeInfoPanel)
         nodeInfo = node,
         nodeInfoManualLocked = node != null && node.num == session.myNodeNum &&
@@ -214,7 +218,10 @@ fun GroupChatScreen(
         },
         onDeleteMessage = { session.deleteMessage(it, channelIndex) },
         onClearHistory = { session.clearConversation(channelIndex) },
-        buildExportSnapshot = { msgs -> channelExportSnapshot(session, channelIndex, msgs) },
+        hasMoreHistoryFor = { session.hasMoreHistory(channelIndex) },
+        onLoadOlderMessages = { session.loadOlderMessages(channelIndex) },
+        // Экспорт — полная выборка из БД (0.16.0 §1; паритет с ChatExportUI.snapshot macOS)
+        buildExportSnapshot = { channelExportSnapshot(session, channelIndex, session.allMessages(channelIndex)) },
         isChannelMuted = session.isChannelMuted(channelIndex),
         onToggleChannelMute = { session.toggleChannelMuted(channelIndex) },
         onBack = onBack,
@@ -260,6 +267,12 @@ private fun ChatScreenScaffold(
     onDeleteMessage: (ChatMessage) -> Unit,
     /** Очистить историю чата/канала (локально, после подтверждения) */
     onClearHistory: () -> Unit,
+    /** Пагинация истории (0.16.0 §1): есть ли более старые сообщения вне
+        загруженного окна (кнопка «Загрузить более старые» в начале списка) */
+    hasMoreHistoryFor: () -> Boolean,
+    /** Загрузить следующую страницу более старых сообщений (преппенд в
+        историю чата) */
+    onLoadOlderMessages: () -> Unit,
     /** «Экспорт истории…»: построение снапшота чата (вызывающий знает цель —
         номер узла или индекс канала); null — кнопка экспорта не показывается */
     buildExportSnapshot: ((List<ChatMessage>) -> ChatExport.Snapshot)? = null,
@@ -292,6 +305,10 @@ private fun ChatScreenScaffold(
     var showClearConfirm by remember { mutableStateOf(false) }
     // Подтверждение отправки геопозиции (📍 в строке ввода)
     var showSendPositionConfirm by remember { mutableStateOf(false) }
+    // Пагинация истории (0.16.0 §1): есть ли более старые сообщения вне
+    // загруженного окна — обновляется при появлении экрана и после загрузки
+    // страницы; кнопка «Загрузить более старые» в начале списка
+    var hasMoreHistory by remember { mutableStateOf(false) }
     // Быстрый ответ: список заготовок сообщений рации (⚡ в строке ввода;
     // порт CannedMessagesPicker macOS)
     var showCanned by remember { mutableStateOf(false) }
@@ -343,8 +360,17 @@ private fun ChatScreenScaffold(
         messages.filter { it.text.contains(q, ignoreCase = true) }
     }
 
-    // Автопрокрутка вниз при новых сообщениях
-    LaunchedEffect(messages.size) {
+    // Пагинация истории: актуализируем при появлении экрана (паритет с
+    // macOS — обновление при появлении чата)
+    LaunchedEffect(Unit) {
+        hasMoreHistory = hasMoreHistoryFor()
+    }
+
+    // Автопрокрутка вниз при новых сообщениях (триггер — id последнего
+    // сообщения, а не размер списка: пагинация истории (0.16.0 §1) добавляет
+    // старые сообщения в НАЧАЛО — размер меняется, но «дёргать» ленту вниз
+    // не нужно; паритет с macOS — отслеживание messages.last)
+    LaunchedEffect(messages.lastOrNull()?.id) {
         // Только вне режима поиска (иначе прокрутка мешает фильтру)
         if (searchQuery.isBlank() && messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
@@ -494,6 +520,21 @@ private fun ChatScreenScaffold(
                     modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
+                    // Пагинация истории (0.16.0 §1): кнопка в начале списка —
+                    // подгружает страницу более старых сообщений
+                    if (hasMoreHistory) {
+                        item {
+                            TextButton(
+                                onClick = {
+                                    onLoadOlderMessages()
+                                    hasMoreHistory = hasMoreHistoryFor()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("⏫ Загрузить более старые", fontSize = 14.sp)
+                            }
+                        }
+                    }
                     items(displayedMessages, key = { it.packetID.toLong() }) { message ->
                         MessageBubble(
                             message = message,

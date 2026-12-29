@@ -157,6 +157,11 @@ class ChatStore(
          *  отправленные в офлайне, переживают рестарт приложения — сессия
          *  восстанавливает очередь при init и сбрасывает при подключении */
         val offlineSends = mutableListOf<OfflineSendRecord>()
+        /** Пагинация истории (0.16.0 §1, схема v7): для каждого чата с
+         *  сообщениями — rowid самой старой загруженной строки (окно load());
+         *  сессия использует как курсор «загрузить более старые»
+         *  (messagesPage) */
+        val messageCursors = mutableMapOf<String, Long>()
     }
 
     // ---- Даты: ISO8601 UTC (зеркало macOS; старый JSON хранил epoch millis) ----
@@ -191,8 +196,9 @@ class ChatStore(
      *  v2 — FTS5-глобальный поиск (0.13.0 §4); v3 — персист телеметрии
      *  (0.13.0 §5); v4 — конфигурация каналов без PSK (0.13.1);
      *  v5 — heard-events: время ↔ активность видимых нод;
-     *  v6 — персист офлайн-очереди отправки (0.15.0 §3). */
-    private val schemaVersion = 6
+     *  v6 — персист офлайн-очереди отправки (0.15.0 §3);
+     *  v7 — пагинация истории (0.16.0 §1): messages.msg_key. */
+    private val schemaVersion = 7
 
     private fun ensureSchema(): Boolean {
         if (schemaInstalled) return true
@@ -442,6 +448,36 @@ class ChatStore(
                     "ts INTEGER NOT NULL)")
             backend.exec("PRAGMA user_version = 6")
         }
+        if (readUserVersion() < 7) {
+            // Пагинация истории (0.16.0 §1): msg_key — детерминированный
+            // ключ сообщения («<ключ чата>-fromNode-packetID-dateISO»);
+            // запись — INSERT OR
+            // REPLACE по ключу (сообщения вне окна сессии не затрагиваются,
+            // удаления — явные deleteMessageRow/deleteConversationRows).
+            // Бэкфилл существующих строк со схлопыванием точных дублей
+            // ключа (дубли доставки одного пакета в ту же секунду — UNIQUE
+            // -индекс дубли не держит; хранится самая ранняя строка).
+            // ВАЖНО: миграции обязаны быть идемпотентны (якорь версии);
+            // ALTER не идемпотентен → гейт по наличию колонки (остальные
+            // шаги идемпотентны: WHERE msg_key IS NULL, IF NOT EXISTS,
+            // дедуп — no-op без дублей)
+            var hasMsgKey = false
+            backend.query(
+                "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='msg_key'",
+                emptyList()) { row ->
+                hasMsgKey = ((row[0] as? Long) ?: 0L) != 0L
+            }
+            if (!hasMsgKey) {
+                backend.exec("ALTER TABLE messages ADD COLUMN msg_key TEXT")
+            }
+            backend.exec("UPDATE messages SET msg_key = conv_key || '-' || from_node || " +
+                "'-' || packet_id || '-' || date WHERE msg_key IS NULL")
+            backend.exec("DELETE FROM messages WHERE id NOT IN " +
+                "(SELECT MIN(id) FROM messages WHERE msg_key IS NOT NULL GROUP BY msg_key)")
+            backend.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_msg_key " +
+                "ON messages(msg_key)")
+            backend.exec("PRAGMA user_version = 7")
+        }
         // Ретенция heard-events (30 дней) — один раз на экземпляр; очистка
         // использует idx_heard_ts (таблица ограничена даунсемплингом)
         backend.run(
@@ -586,6 +622,128 @@ class ChatStore(
             )
         }
         return result
+    }
+
+    // ---- Пагинация истории (0.16.0 §1, схема v7) ----
+
+    /** Страница истории: сообщения по возрастанию (старые → новые — порядок
+     *  отображения), курсор — rowid самой старой вернувшейся строки (null —
+     *  страница пуста), hasMore — есть ли в чате более старые строки. */
+    data class MessagePage(
+        val messages: List<ChatMessage>,
+        val oldestLoadedID: Long?,
+        val hasMore: Boolean,
+    )
+
+    /** Оконная выборка сообщений чата (older than курсора; beforeID == null —
+     *  последние сообщения, как окно load()). Использует idx_messages_conv
+     *  (conv_key, id); порядок отображения не меняется (по возрастанию id). */
+    fun messagesPage(convKey: String, beforeID: Long?, limit: Int = historyPageSize): MessagePage {
+        if (!ensureSchema()) return MessagePage(emptyList(), null, false)
+        val cols = "conv_key, id, packet_id, from_node, text, date, is_incoming, " +
+            "status, channel_index, reply_id, lat, lon, alt"
+        val window = mutableListOf<MessageRow>()
+        if (beforeID != null) {
+            backend.query(
+                "SELECT $cols FROM messages WHERE conv_key = ? AND id < ? " +
+                    "ORDER BY id DESC LIMIT ?",
+                listOf(convKey, beforeID, limit.toLong())) { row ->
+                messageRowFromQuery(row)?.let { window += it }
+            }
+        } else {
+            backend.query(
+                "SELECT $cols FROM messages WHERE conv_key = ? ORDER BY id DESC LIMIT ?",
+                listOf(convKey, limit.toLong())) { row ->
+                messageRowFromQuery(row)?.let { window += it }
+            }
+        }
+        // window — DESC (новые первыми): самая старая вернувшаяся = last
+        val oldest = window.lastOrNull()?.id
+            ?: return MessagePage(emptyList(), beforeID, false)
+        var hasMore = false
+        backend.query(
+            "SELECT 1 FROM messages WHERE conv_key = ? AND id < ? LIMIT 1",
+            listOf(convKey, oldest)) { hasMore = true }
+        return MessagePage(window.asReversed().map { it.message }, oldest, hasMore)
+    }
+
+    /** Есть ли в чате сообщения старше курсора (кнопка «загрузить более
+     *  старые» в UI; beforeID == null — нет). */
+    fun hasMoreMessages(convKey: String, beforeID: Long?): Boolean {
+        if (beforeID == null) return false
+        if (!ensureSchema()) return false
+        var found = false
+        backend.query(
+            "SELECT 1 FROM messages WHERE conv_key = ? AND id < ? LIMIT 1",
+            listOf(convKey, beforeID)) { found = true }
+        return found
+    }
+
+    /** Полная выборка сообщений чата (по возрастанию id) — экспорт и прочие
+     *  потребители полной истории (0.16.0 §1: оконная загрузка сессии на
+     *  полные выборки не влияет). */
+    fun allMessages(convKey: String): List<ChatMessage> {
+        if (!ensureSchema()) return emptyList()
+        val msgs = mutableListOf<ChatMessage>()
+        backend.query(
+            "SELECT conv_key, id, packet_id, from_node, text, date, is_incoming, " +
+                "status, channel_index, reply_id, lat, lon, alt FROM messages " +
+                "WHERE conv_key = ? ORDER BY id ASC",
+            listOf(convKey)) { row ->
+            messageRowFromQuery(row)?.let { msgs += it.message }
+        }
+        return msgs
+    }
+
+    /** Удалить строку сообщения из чата по msg_key (сессия deleteMessage —
+     *  0.16.0 §1: запись стала инкрементальной (INSERT OR REPLACE), полная
+     *  замена больше не стирает строки). */
+    fun deleteMessageRow(convKey: String, m: ChatMessage) {
+        if (closed) return
+        try {
+            if (!ensureSchema()) return
+            backend.run("DELETE FROM messages WHERE msg_key = ?", listOf(msgKey(convKey, m)))
+        } catch (e: Exception) {
+            Diagnostics.log("ChatStore: deleteMessageRow error: ${e.message}")
+        }
+    }
+
+    /** Удалить все строки чата (сессия clearConversation — включая сообщения
+     *  вне загруженного окна). */
+    fun deleteConversationRows(convKey: String) {
+        if (closed) return
+        try {
+            if (!ensureSchema()) return
+            backend.run("DELETE FROM messages WHERE conv_key = ?", listOf(convKey))
+        } catch (e: Exception) {
+            Diagnostics.log("ChatStore: deleteConversationRows error: ${e.message}")
+        }
+    }
+
+    /** Строка таблицы messages (conv_key, id, packet_id, from_node, text,
+     *  date, is_incoming, status, channel_index, reply_id, lat, lon, alt):
+     *  ключ чата + ChatMessage + rowid (пагинация истории, 0.16.0 §1). */
+    private class MessageRow(val convKey: String, val id: Long, val message: ChatMessage)
+
+    private fun messageRowFromQuery(row: List<Any?>): MessageRow? {
+        val convKey = row[0] as? String ?: return null
+        val id = (row[1] as? Long) ?: return null
+        val message = ChatMessage(
+            packetID = (row[2] as? Long)?.toUInt() ?: 0u,
+            fromNode = (row[3] as? Long)?.toUInt() ?: 0u,
+            text = row[4] as? String ?: "",
+            date = strToDate(row[5] as? String),
+            isIncoming = ((row[6] as? Long) ?: 0L) != 0L,
+            status = MessageStatus.entries.firstOrNull {
+                it.name.lowercase() == (row[7] as? String)
+            } ?: MessageStatus.Delivered,
+            channelIndex = (row[8] as? Long)?.toInt() ?: 0,
+            replyID = (row[9] as? Long)?.toUInt(),
+            latitude = row[10] as? Double,
+            longitude = row[11] as? Double,
+            altitude = (row[12] as? Long)?.toInt(),
+        )
+        return MessageRow(convKey, id, message)
     }
 
     // ---- Глобальный поиск по всем чатам (0.13.0 §4) ----
@@ -766,17 +924,22 @@ class ChatStore(
         }
     }
 
-    private companion object {
+    companion object {
+        /** Размер окна начальной загрузки и страницы «загрузить более
+         *  старые» (единый на обеих платформах — паритет; зеркало macOS
+         *  ChatStore.historyPageSize). */
+        const val historyPageSize = 50
+
         /** Режим шифрования at rest по умолчанию (долг D2): KeyStore (прод).
             Юнит-тесты: jdbcChatStore передаёт None явно; D2-тесты —
             Cipher(TestDbCipher()). */
-        var defaultEncryption: StoreEncryption = StoreEncryption.KeyStore
+        private var defaultEncryption: StoreEncryption = StoreEncryption.KeyStore
 
         /** Окно дебаунса scheduleSave (паритет с macOS ChatStore — 0.6 с). */
-        const val PERSIST_DEBOUNCE_MS = 600L
+        private const val PERSIST_DEBOUNCE_MS = 600L
 
         /** Русские описания таблиц и полей (зеркало macOS ChatStore.schemaDocsSQL). */
-        val SCHEMA_DOCS = listOf(
+        private val SCHEMA_DOCS = listOf(
             Triple("messages", "", "История сообщений чатов — личная и групповая переписка. Порядок внутри чата: по возрастанию id."),
             Triple("messages", "id", "Номер строки (первичный ключ, автоинкремент)."),
             Triple("messages", "conv_key", "Ключ чата: «node:<номер ноды>» — личный чат; «chan:<индекс канала>» — групповой канал."),
@@ -791,6 +954,7 @@ class ChatStore(
             Triple("messages", "lat", "Широта геопозиции в сообщении; NULL — нет геопозиции."),
             Triple("messages", "lon", "Долгота геопозиции в сообщении; NULL — нет геопозиции."),
             Triple("messages", "alt", "Высота геопозиции, метры; NULL — нет геопозиции."),
+            Triple("messages", "msg_key", "Детерминированный ключ сообщения («<ключ чата>-отправитель-packetID-dateISO8601», схема v7, 0.16.0): уникален в пределах чата; INSERT OR REPLACE обновляет строку статуса без дублирования."),
             Triple("reactions", "", "Эмодзи-реакции на сообщения (Meshtastic reaction)."),
             Triple("reactions", "id", "Номер строки (первичный ключ, автоинкремент)."),
             Triple("reactions", "conv_key", "Ключ чата, где оставлена реакция («node:<номер>» / «chan:<индекс>»)."),
@@ -881,7 +1045,7 @@ class ChatStore(
         )
 
         /** Представления с русскими именами и колонками — для просмотра в DBeaver. */
-        val SCHEMA_VIEWS = listOf(
+        private val SCHEMA_VIEWS = listOf(
             """
             CREATE VIEW IF NOT EXISTS "Сообщения" AS
             SELECT id            AS "Номер",
@@ -946,12 +1110,25 @@ class ChatStore(
 
     private fun insertMessage(convKey: String, m: ChatMessage) {
         backend.run(
-            "INSERT INTO messages (conv_key, packet_id, from_node, text, date, is_incoming, " +
-                "status, channel_index, reply_id, lat, lon, alt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            // INSERT OR REPLACE по msg_key (0.16.0 §1): обновление строки
+            // статуса без дублирования (запись инкрементальная — сообщения
+            // вне окна сессии не затрагиваются)
+            "INSERT OR REPLACE INTO messages (conv_key, packet_id, from_node, text, date, " +
+                "is_incoming, status, channel_index, reply_id, lat, lon, alt, " +
+                "msg_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
             listOf(convKey, m.packetID.toLong(), m.fromNode.toLong(), m.text, dateToStr(m.date),
                 if (m.isIncoming) 1L else 0L, m.status.name.lowercase(), m.channelIndex.toLong(),
-                m.replyID?.toLong(), m.latitude, m.longitude, m.altitude?.toLong()))
+                m.replyID?.toLong(), m.latitude, m.longitude, m.altitude?.toLong(),
+                msgKey(convKey, m)))
     }
+
+    /** Детерминированный ключ сообщения (0.16.0 §1, схема v7): совпадает с
+     *  бэкфиллом миграции v7 (conv_key || '-' || from_node || '-' ||
+     *  packet_id || '-' || date); включает conv_key — одно и то же сообщение
+     *  в личном и канальном чате — разные строки; INSERT OR REPLACE обновляет
+     *  строку (статус) без дублирования. */
+    private fun msgKey(convKey: String, m: ChatMessage): String =
+        "$convKey-${m.fromNode}-${m.packetID}-${dateToStr(m.date)}"
 
     private fun insertReaction(convKey: String, r: Reaction) {
         backend.run(
@@ -978,7 +1155,10 @@ class ChatStore(
     // ---- Полная замена (вызывается под транзакцией) ----
 
     private fun writeAll(archive: Archive) {
-        backend.exec("DELETE FROM messages")
+        // messages — INSERT OR REPLACE по msg_key (0.16.0 §1: инкрементально —
+        // сообщения вне окна сессии не затрагиваются; удаления — явные
+        // deleteMessageRow/deleteConversationRows); reactions — DELETE + INSERT
+        // (полная замена, как прежде)
         backend.exec("DELETE FROM reactions")
         for ((num, msgs) in archive.direct) {
             for (m in msgs) insertMessage("node:$num", m)
@@ -1047,26 +1227,27 @@ class ChatStore(
 
     private fun readArchive(): Archive {
         val archive = Archive()
-        backend.query(
-            "SELECT conv_key, packet_id, from_node, text, date, is_incoming, status, " +
-                "channel_index, reply_id, lat, lon, alt FROM messages ORDER BY conv_key, id",
-            emptyList()) { row ->
-                val convKey = row[0] as? String ?: return@query
-                val msg = ChatMessage(
-                    packetID = (row[1] as? Long)?.toUInt() ?: 0u,
-                    fromNode = (row[2] as? Long)?.toUInt() ?: 0u,
-                    text = row[3] as? String ?: "",
-                    date = strToDate(row[4] as? String),
-                    isIncoming = ((row[5] as? Long) ?: 0L) != 0L,
-                    status = MessageStatus.entries.firstOrNull {
-                        it.name.lowercase() == (row[6] as? String)
-                    } ?: MessageStatus.Delivered,
-                    channelIndex = (row[7] as? Long)?.toInt() ?: 0,
-                    replyID = (row[8] as? Long)?.toUInt(),
-                    latitude = row[9] as? Double,
-                    longitude = row[10] as? Double,
-                    altitude = (row[11] as? Long)?.toInt(),
-                )
+        // Пагинация истории (0.16.0 §1): окно из последних historyPageSize
+        // сообщений на чат + курсор (rowid самой старой загруженной строки)
+        // для «загрузить более старые»; порядок отображения не меняется
+        // (по возрастанию id — как полная выборка)
+        val convKeys = mutableListOf<String>()
+        backend.query("SELECT conv_key FROM messages GROUP BY conv_key", emptyList()) { row ->
+            (row[0] as? String)?.let { convKeys += it }
+        }
+        for (convKey in convKeys) {
+            val window = mutableListOf<MessageRow>()
+            backend.query(
+                "SELECT conv_key, id, packet_id, from_node, text, date, is_incoming, " +
+                    "status, channel_index, reply_id, lat, lon, alt FROM messages " +
+                    "WHERE conv_key = ? ORDER BY id DESC LIMIT ?",
+                listOf(convKey, historyPageSize.toLong())) { row ->
+                messageRowFromQuery(row)?.let { window += it }
+            }
+            // window — DESC (новые первыми): самая старая загруженная = last
+            window.lastOrNull()?.id?.let { archive.messageCursors[convKey] = it }
+            for (row in window.asReversed()) {
+                val msg = row.message
                 when {
                     convKey.startsWith("node:") ->
                         convKey.removePrefix("node:").toUIntOrNull()
@@ -1076,6 +1257,7 @@ class ChatStore(
                             ?.let { archive.channels.getOrPut(it) { mutableListOf() }.add(msg) }
                 }
             }
+        }
         backend.query(
             "SELECT conv_key, emoji, from_node, packet_id, date, status FROM reactions " +
                 "ORDER BY conv_key, id", emptyList()) { row ->
