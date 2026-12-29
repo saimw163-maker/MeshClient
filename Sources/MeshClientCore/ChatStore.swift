@@ -94,6 +94,10 @@ public struct LoadedArchive {
     /// в офлайне, переживают рестарт приложения — сессия восстанавливает
     /// очередь при init и сбрасывает при подключении
     public var offlineSends: [ChatStore.OfflineSendRecord] = []
+    /// Пагинация истории (0.16.0 §1, схема v7): для каждого чата с
+    /// сообщениями — rowid самой старой загруженной строки (окно load());
+    /// сессия использует как курсор «загрузить более старые» (messagesPage)
+    public var messageCursors: [String: Int64] = [:]
 }
 
 /// Хранилище истории чатов в SQLite (Application Support/MeshClient/chats.db).
@@ -562,6 +566,31 @@ public final class ChatStore {
             """) && dbExec("PRAGMA user_version = 6")
             if !ok { return false }
         }
+        if version < 7 {
+            // Пагинация истории (0.16.0 §1): msg_key — детерминированный
+            // ключ сообщения («<ключ чата>-fromNode-packetID-dateISO»);
+            // запись — INSERT OR
+            // REPLACE по ключу (сообщения вне окна сессии не затрагиваются,
+            // удаления — явные deleteMessageRow/deleteConversationRows).
+            // Бэкфилл существующих строк со схлопыванием точных дублей
+            // ключа (дубли доставки одного пакета в ту же секунду — UNIQUE
+            // -индекс дубли не держит; хранится самая ранняя строка).
+            // ВАЖНО: якорь user_version=1 в схеме сбрасывает версию при
+            // каждом открытии (ревью 0.11.0, finding 5) — миграции обязаны
+            // быть идемпотентны; ALTER не идемпотентен → гейт по наличию
+            // колонки (остальные шаги идемпотентны: WHERE msg_key IS NULL,
+            // IF NOT EXISTS, дедуп — no-op без дублей)
+            let hasMsgKey = dbScalar("SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='msg_key'") != "0"
+            var ok = true
+            if !hasMsgKey {
+                ok = dbExec("ALTER TABLE messages ADD COLUMN msg_key TEXT")
+            }
+            ok = dbExec("UPDATE messages SET msg_key = conv_key || '-' || from_node || '-' || packet_id || '-' || date WHERE msg_key IS NULL") && ok
+            ok = dbExec("DELETE FROM messages WHERE id NOT IN (SELECT MIN(id) FROM messages WHERE msg_key IS NOT NULL GROUP BY msg_key)") && ok
+            ok = dbExec("CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_msg_key ON messages(msg_key)") && ok
+            ok = dbExec("PRAGMA user_version = 7") && ok
+            if !ok { return false }
+        }
         // Ретенция heard-events (30 дней) — один раз на экземпляр (ensureDB
         // открывает БД единственный раз); очистка использует idx_heard_ts
         let heardCutoff = Int64(Date().timeIntervalSince1970) - Self.heardRetentionSec
@@ -569,6 +598,146 @@ public final class ChatStore {
             sqlite3_bind_int64(stmt, 1, heardCutoff)
         }
         return true
+    }
+
+    // MARK: - Пагинация истории (0.16.0 §1, схема v7)
+
+    /// Размер окна начальной загрузки и страницы «загрузить более старые»
+    /// (единый на обеих платформах — паритет)
+    public static let historyPageSize = 50
+
+    /// Страница истории: сообщения по возрастанию (старые → новые — порядок
+    /// отображения), курсор — rowid самой старой вернувшейся строки (nil —
+    /// страница пуста), hasMore — есть ли в чате более старые строки.
+    public struct MessagePage {
+        public let messages: [ChatMessage]
+        public let oldestLoadedID: Int64?
+        public let hasMore: Bool
+
+        public init(messages: [ChatMessage], oldestLoadedID: Int64?, hasMore: Bool) {
+            self.messages = messages
+            self.oldestLoadedID = oldestLoadedID
+            self.hasMore = hasMore
+        }
+    }
+
+    /// Оконная выборка сообщений чата (older than курсора; beforeID == nil —
+    /// последние сообщения, как окно load()). Использует idx_messages_conv
+    /// (conv_key, id); порядок отображения не меняется (по возрастанию id).
+    public func messagesPage(convKey: String, beforeID: Int64?, limit: Int = ChatStore.historyPageSize) -> MessagePage {
+        queue.sync {
+            guard ensureDB() else { return MessagePage(messages: [], oldestLoadedID: nil, hasMore: false) }
+            let cols = "conv_key, id, packet_id, from_node, text, date, is_incoming, status, channel_index, reply_id, lat, lon, alt"
+            var window: [(msg: ChatMessage, id: Int64)] = []
+            if let beforeID {
+                dbQuery("SELECT \(cols) FROM messages WHERE conv_key = ? AND id < ? ORDER BY id DESC LIMIT ?",
+                        { stmt in
+                            bindText(stmt, 1, convKey)
+                            bindInt(stmt, 2, beforeID)
+                            bindInt(stmt, 3, Int64(limit))
+                        }) { stmt in
+                    guard let row = messageRowFromStmt(stmt) else { return }
+                    window.append((row.message, row.id))
+                }
+            } else {
+                dbQuery("SELECT \(cols) FROM messages WHERE conv_key = ? ORDER BY id DESC LIMIT ?",
+                        { stmt in
+                            bindText(stmt, 1, convKey)
+                            bindInt(stmt, 2, Int64(limit))
+                        }) { stmt in
+                    guard let row = messageRowFromStmt(stmt) else { return }
+                    window.append((row.message, row.id))
+                }
+            }
+            // window — DESC (новые первыми): самая старая вернувшаяся = last
+            guard let oldest = window.last?.id else {
+                return MessagePage(messages: [], oldestLoadedID: beforeID, hasMore: false)
+            }
+            var hasMore = false
+            dbQuery("SELECT 1 FROM messages WHERE conv_key = ? AND id < ? LIMIT 1",
+                    { stmt in
+                        bindText(stmt, 1, convKey)
+                        bindInt(stmt, 2, oldest)
+                    }) { _ in hasMore = true }
+            return MessagePage(messages: window.reversed().map { $0.msg },
+                               oldestLoadedID: oldest,
+                               hasMore: hasMore)
+        }
+    }
+
+    /// Есть ли в чате сообщения старше курсора (кнопка «загрузить более
+    /// старые» в UI; beforeID == nil — нет)
+    public func hasMoreMessages(convKey: String, beforeID: Int64?) -> Bool {
+        guard let beforeID else { return false }
+        return queue.sync {
+            guard ensureDB() else { return false }
+            var found = false
+            dbQuery("SELECT 1 FROM messages WHERE conv_key = ? AND id < ? LIMIT 1",
+                    { stmt in
+                        bindText(stmt, 1, convKey)
+                        bindInt(stmt, 2, beforeID)
+                    }) { _ in found = true }
+            return found
+        }
+    }
+
+    /// Полная выборка сообщений чата (по возрастанию id) — экспорт и прочие
+    /// потребители полной истории (0.16.0 §1: оконная загрузка сессии на
+    /// полные выборки не влияет)
+    public func allMessages(convKey: String) -> [ChatMessage] {
+        queue.sync {
+            guard ensureDB() else { return [] }
+            var msgs: [ChatMessage] = []
+            dbQuery("SELECT conv_key, id, packet_id, from_node, text, date, is_incoming, status, channel_index, reply_id, lat, lon, alt FROM messages WHERE conv_key = ? ORDER BY id ASC",
+                    { stmt in bindText(stmt, 1, convKey) }) { stmt in
+                guard let row = messageRowFromStmt(stmt) else { return }
+                msgs.append(row.message)
+            }
+            return msgs
+        }
+    }
+
+    /// Удалить строку сообщения из чата по msg_key (сессия deleteMessage —
+    /// 0.16.0 §1: запись стала инкрементальной (INSERT OR REPLACE), полная
+    /// замена больше не стирает строки)
+    public func deleteMessageRow(convKey: String, _ m: ChatMessage) {
+        queue.sync {
+            guard ensureDB() else { return }
+            dbRun("DELETE FROM messages WHERE msg_key = ?") { stmt in
+                bindText(stmt, 1, msgKey(convKey, m))
+            }
+        }
+    }
+
+    /// Удалить все строки чата (сессия clearConversation — включая сообщения
+    /// вне загруженного окна)
+    public func deleteConversationRows(convKey: String) {
+        queue.sync {
+            guard ensureDB() else { return }
+            dbRun("DELETE FROM messages WHERE conv_key = ?") { stmt in
+                bindText(stmt, 1, convKey)
+            }
+        }
+    }
+
+    /// Строка таблицы messages (conv_key, id, packet_id, from_node, text,
+    /// date, is_incoming, status, channel_index, reply_id, lat, lon, alt):
+    /// ключ чата + ChatMessage + rowid (пагинация истории, 0.16.0 §1)
+    private func messageRowFromStmt(_ stmt: OpaquePointer?) -> (convKey: String, message: ChatMessage, id: Int64)? {
+        guard let convKey = colText(stmt, 0) else { return nil }
+        let msg = ChatMessage(
+            packetID: UInt32(exactly: colInt(stmt, 2) ?? 0) ?? 0,
+            fromNode: UInt32(exactly: colInt(stmt, 3) ?? 0) ?? 0,
+            text: colText(stmt, 4) ?? "",
+            date: strToDate(colText(stmt, 5)),
+            isIncoming: (colInt(stmt, 6) ?? 0) != 0,
+            status: MessageStatus(rawValue: colText(stmt, 7) ?? "") ?? .delivered,
+            channelIndex: Int32(exactly: colInt(stmt, 8) ?? 0) ?? 0,
+            replyID: colInt(stmt, 9).flatMap { UInt32(exactly: $0) },
+            latitude: colDouble(stmt, 10),
+            longitude: colDouble(stmt, 11),
+            altitude: colInt(stmt, 12).flatMap { Int32(exactly: $0) })
+        return (convKey, msg, colInt(stmt, 1) ?? 0)
     }
 
     // MARK: - Глобальный поиск по всем чатам (0.13.0 §4)
@@ -998,6 +1167,7 @@ public final class ChatStore {
         ('messages','lat','Широта геопозиции в сообщении; NULL — нет геопозиции.'),
         ('messages','lon','Долгота геопозиции в сообщении; NULL — нет геопозиции.'),
         ('messages','alt','Высота геопозиции, метры; NULL — нет геопозиции.'),
+        ('messages','msg_key','Детерминированный ключ сообщения («<ключ чата>-отправитель-packetID-dateISO8601», схема v7, 0.16.0): уникален в пределах чата; INSERT OR REPLACE обновляет строку статуса без дублирования.'),
         ('reactions','','Эмодзи-реакции на сообщения (Meshtastic reaction).'),
         ('reactions','id','Номер строки (первичный ключ, автоинкремент).'),
         ('reactions','conv_key','Ключ чата, где оставлена реакция («node:<номер>» / «chan:<индекс>»).'),
@@ -1151,7 +1321,7 @@ public final class ChatStore {
 
     @discardableResult
     private func insertMessage(_ convKey: String, _ m: ChatMessage) -> Bool {
-        dbRun("INSERT INTO messages (conv_key, packet_id, from_node, text, date, is_incoming, status, channel_index, reply_id, lat, lon, alt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)") { stmt in
+        dbRun("INSERT OR REPLACE INTO messages (conv_key, packet_id, from_node, text, date, is_incoming, status, channel_index, reply_id, lat, lon, alt, msg_key) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)") { stmt in
             bindText(stmt, 1, convKey)
             bindInt(stmt, 2, Int64(m.packetID))
             bindInt(stmt, 3, Int64(m.fromNode))
@@ -1164,7 +1334,17 @@ public final class ChatStore {
             bindDouble(stmt, 10, m.latitude)
             bindDouble(stmt, 11, m.longitude)
             bindInt(stmt, 12, m.altitude.map(Int64.init))
+            bindText(stmt, 13, msgKey(convKey, m))
         }
+    }
+
+    /// Детерминированный ключ сообщения (0.16.0 §1, схема v7): совпадает с
+    /// бэкфиллом миграции v7 (conv_key || '-' || from_node || '-' ||
+    /// packet_id || '-' || date); включает conv_key — одно и то же сообщение
+    /// в личном и канальном чате — разные строки; INSERT OR REPLACE обновляет
+    /// строку (статус) без дублирования
+    private func msgKey(_ convKey: String, _ m: ChatMessage) -> String {
+        "\(convKey)-\(m.fromNode)-\(m.packetID)-\(dateToStr(m.date))"
     }
 
     @discardableResult
@@ -1408,12 +1588,14 @@ public final class ChatStore {
         return ok
     }
 
-    /// Полная замена содержимого (вызывается под открытой транзакцией):
-    /// messages/reactions — DELETE + INSERT; settings — INSERT OR REPLACE
-    /// (флаг __migrated_json сохраняется); node_sets/node_notes — перезапись.
+    /// Запись содержимого (вызывается под открытой транзакцией): messages —
+    /// INSERT OR REPLACE по msg_key (0.16.0 §1: инкрементально — сообщения
+    /// вне окна сессии не затрагиваются; удаления — явные
+    /// deleteMessageRow/deleteConversationRows); reactions — DELETE + INSERT;
+    /// settings — INSERT OR REPLACE (флаг __migrated_json сохраняется);
+    /// node_sets/node_notes — перезапись.
     private func writeAllLocked(_ archive: ChatArchive) -> Bool {
         var ok = true
-        ok = dbExec("DELETE FROM messages") && ok
         ok = dbExec("DELETE FROM reactions") && ok
         for (key, msgs) in archive.direct {
             for m in msgs { ok = insertMessage("node:\(key)", m) && ok }
@@ -1478,24 +1660,35 @@ public final class ChatStore {
     /// Прочитать архив из SQLite
     private func readArchive() -> LoadedArchive {
         var loaded = LoadedArchive()
-        dbQuery("SELECT conv_key, packet_id, from_node, text, date, is_incoming, status, channel_index, reply_id, lat, lon, alt FROM messages ORDER BY conv_key, id") { stmt in
-            guard let convKey = colText(stmt, 0) else { return }
-            let msg = ChatMessage(
-                packetID: UInt32(exactly: colInt(stmt, 1) ?? 0) ?? 0,
-                fromNode: UInt32(exactly: colInt(stmt, 2) ?? 0) ?? 0,
-                text: colText(stmt, 3) ?? "",
-                date: strToDate(colText(stmt, 4)),
-                isIncoming: (colInt(stmt, 5) ?? 0) != 0,
-                status: MessageStatus(rawValue: colText(stmt, 6) ?? "") ?? .delivered,
-                channelIndex: Int32(exactly: colInt(stmt, 7) ?? 0) ?? 0,
-                replyID: colInt(stmt, 8).flatMap { UInt32(exactly: $0) },
-                latitude: colDouble(stmt, 9),
-                longitude: colDouble(stmt, 10),
-                altitude: colInt(stmt, 11).flatMap { Int32(exactly: $0) })
-            if convKey.hasPrefix("node:") {
-                if let num = UInt32(convKey.dropFirst(5)) { loaded.direct[num, default: []].append(msg) }
-            } else if convKey.hasPrefix("chan:") {
-                if let idx = Int32(convKey.dropFirst(5)) { loaded.channels[idx, default: []].append(msg) }
+        // Пагинация истории (0.16.0 §1): окно из последних historyPageSize
+        // сообщений на чат + курсор (rowid самой старой загруженной строки)
+        // для «загрузить более старые»; порядок отображения не меняется
+        // (по возрастанию id — как полная выборка)
+        var convKeys: [String] = []
+        dbQuery("SELECT conv_key FROM messages GROUP BY conv_key") { stmt in
+            if let key = colText(stmt, 0) { convKeys.append(key) }
+        }
+        for convKey in convKeys {
+            var window: [(msg: ChatMessage, id: Int64)] = []
+            dbQuery("SELECT conv_key, id, packet_id, from_node, text, date, is_incoming, status, channel_index, reply_id, lat, lon, alt FROM messages WHERE conv_key = ? ORDER BY id DESC LIMIT ?",
+                    { stmt in
+                        bindText(stmt, 1, convKey)
+                        bindInt(stmt, 2, Int64(Self.historyPageSize))
+                    }) { stmt in
+                guard let row = messageRowFromStmt(stmt) else { return }
+                window.append((row.message, row.id))
+            }
+            // window — DESC (новые первыми): самая старая загруженная = last
+            if let oldest = window.last?.id {
+                loaded.messageCursors[convKey] = oldest
+            }
+            for row in window.reversed() {
+                let msg = row.msg
+                if convKey.hasPrefix("node:") {
+                    if let num = UInt32(convKey.dropFirst(5)) { loaded.direct[num, default: []].append(msg) }
+                } else if convKey.hasPrefix("chan:") {
+                    if let idx = Int32(convKey.dropFirst(5)) { loaded.channels[idx, default: []].append(msg) }
+                }
             }
         }
         dbQuery("SELECT conv_key, emoji, from_node, packet_id, date, status FROM reactions ORDER BY conv_key, id") { stmt in

@@ -62,6 +62,10 @@ public final class MeshSession: ObservableObject {
     /// Счётчики непрочитанных: "node:N" / "chan:N" → число входящих,
     /// полученных пока чат был закрыт. Сбрасывается при открытии чата.
     @Published public var unreadCounts: [String: Int] = [:]
+    /// Курсоры пагинации истории (0.16.0 §1): conv_key → rowid самой старой
+    /// загруженной строки (окно load() + страницы loadOlderMessages); не
+    /// персистятся — восстанавливаются из LoadedArchive.messageCursors
+    private var messageCursors: [String: Int64] = [:]
     /// Пользовательские настройки нод (персистятся + зеркалируются на рацию
     /// admin-операциями favorite/ignored/muted)
     @Published public private(set) var favoriteNodes: Set<UInt32> = []
@@ -345,6 +349,7 @@ public final class MeshSession: ObservableObject {
         channelMessages = archive.channels
         reactions = archive.reactions
         unreadCounts = archive.unread
+        messageCursors = archive.messageCursors
         favoriteNodes = archive.nodePrefs.favorites
         nodeNotes = archive.nodePrefs.notes
         ignoredNodes = archive.nodePrefs.ignored
@@ -807,6 +812,9 @@ public final class MeshSession: ObservableObject {
         guard let idx = list.firstIndex(where: { $0.id == message.id }) else { return }
         list.remove(at: idx)
         conversations[nodeNum] = list
+        // Инкрементальная запись (0.16.0 §1): строка удаляется явно (полная
+        // замена больше не стирает строки)
+        store.deleteMessageRow(convKey: "node:\(nodeNum)", message)
         reactions.removeValue(forKey: reactionStoreKey("node:\(nodeNum)", message.packetID))
         pendingAcks.removeValue(forKey: message.packetID)
         persist()
@@ -821,6 +829,7 @@ public final class MeshSession: ObservableObject {
         guard let idx = list.firstIndex(where: { $0.id == message.id }) else { return }
         list.remove(at: idx)
         channelMessages[channelIndex] = list
+        store.deleteMessageRow(convKey: "chan:\(channelIndex)", message)
         reactions.removeValue(forKey: reactionStoreKey("chan:\(channelIndex)", message.packetID))
         persist()
         Diagnostics.log("deleteMessage: \(message.id) из chan:\(channelIndex) (локально)")
@@ -830,6 +839,10 @@ public final class MeshSession: ObservableObject {
     /// реакции разговора и счётчик непрочитанных
     public func clearConversation(nodeNum: UInt32) {
         conversations.removeValue(forKey: nodeNum)
+        // Строки удаляются явно, включая сообщения вне загруженного окна
+        // (0.16.0 §1); курсор выбрасывается вместе с чатом
+        store.deleteConversationRows(convKey: "node:\(nodeNum)")
+        messageCursors.removeValue(forKey: "node:\(nodeNum)")
         let prefix = "node:\(nodeNum)|"
         reactions = reactions.filter { !$0.key.hasPrefix(prefix) }
         unreadCounts.removeValue(forKey: "node:\(nodeNum)")
@@ -841,11 +854,82 @@ public final class MeshSession: ObservableObject {
     /// что у clearConversation(nodeNum:))
     public func clearConversation(channelIndex: Int32) {
         channelMessages.removeValue(forKey: channelIndex)
+        store.deleteConversationRows(convKey: "chan:\(channelIndex)")
+        messageCursors.removeValue(forKey: "chan:\(channelIndex)")
         let prefix = "chan:\(channelIndex)|"
         reactions = reactions.filter { !$0.key.hasPrefix(prefix) }
         unreadCounts.removeValue(forKey: "chan:\(channelIndex)")
         persist()
         Diagnostics.log("clearConversation: chan:\(channelIndex) (локально)")
+    }
+
+    // MARK: Пагинация истории (0.16.0 §1)
+
+    /// Есть ли в истории личного чата более старые сообщения вне загруженного
+    /// окна (кнопка «загрузить более старые» в UI)
+    public func hasMoreHistory(nodeNum: UInt32) -> Bool {
+        store.hasMoreMessages(convKey: "node:\(nodeNum)", beforeID: messageCursors["node:\(nodeNum)"])
+    }
+
+    /// Есть ли в истории группового чата канала более старые сообщения вне
+    /// загруженного окна (семантика как у hasMoreHistory(nodeNum:))
+    public func hasMoreHistory(channelIndex: Int32) -> Bool {
+        store.hasMoreMessages(convKey: "chan:\(channelIndex)", beforeID: messageCursors["chan:\(channelIndex)"])
+    }
+
+    /// Загружает следующую страницу более старых сообщений в начало истории
+    /// личного чата (ставится перед загруженным окном; возвращает число
+    /// сообщений, 0 — история исчерпана)
+    @discardableResult
+    public func loadOlderMessages(nodeNum: UInt32) -> Int {
+        loadOlderPage(convKey: "node:\(nodeNum)") { [weak self] msgs in
+            guard let self else { return }
+            if var list = self.conversations[nodeNum] {
+                list.insert(contentsOf: msgs, at: 0)
+                self.conversations[nodeNum] = list
+            } else {
+                self.conversations[nodeNum] = msgs
+            }
+        }
+    }
+
+    /// Загружает следующую страницу более старых сообщений в начало истории
+    /// группового чата канала (семантика как у loadOlderMessages(nodeNum:))
+    @discardableResult
+    public func loadOlderMessages(channelIndex: Int32) -> Int {
+        loadOlderPage(convKey: "chan:\(channelIndex)") { [weak self] msgs in
+            guard let self else { return }
+            if var list = self.channelMessages[channelIndex] {
+                list.insert(contentsOf: msgs, at: 0)
+                self.channelMessages[channelIndex] = list
+            } else {
+                self.channelMessages[channelIndex] = msgs
+            }
+        }
+    }
+
+    /// Общая часть: страница из стора по курсору + обновление курсора +
+    /// преппенд в историю чата
+    private func loadOlderPage(convKey: String, prepend: ([ChatMessage]) -> Void) -> Int {
+        guard let cursor = messageCursors[convKey] else { return 0 }
+        let page = store.messagesPage(convKey: convKey, beforeID: cursor)
+        guard !page.messages.isEmpty else { return 0 }
+        messageCursors[convKey] = page.oldestLoadedID
+        prepend(page.messages)
+        Diagnostics.log("loadOlderMessages: \(convKey) +\(page.messages.count) (пагинация истории)")
+        return page.messages.count
+    }
+
+    /// Полная выборка сообщений личного чата из БД (экспорт — оконная
+    /// загрузка сессии на полные выборки не влияет, 0.16.0 §1)
+    public func allMessages(nodeNum: UInt32) -> [ChatMessage] {
+        store.allMessages(convKey: "node:\(nodeNum)")
+    }
+
+    /// Полная выборка сообщений группового чата канала из БД (экспорт —
+    /// семантика как у allMessages(nodeNum:))
+    public func allMessages(channelIndex: Int32) -> [ChatMessage] {
+        store.allMessages(convKey: "chan:\(channelIndex)")
     }
 
     /// Канал для личного сообщения: канал получателя (если известен и включён),

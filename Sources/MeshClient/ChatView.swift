@@ -43,6 +43,10 @@ struct ChatView: View {
     @State private var exportErrorMessage = ""
     /// Подтверждение отправки геопозиции (📍 в строке ввода)
     @State private var showSendPositionConfirm = false
+    /// Есть ли более старые сообщения вне загруженного окна (пагинация
+    /// истории, 0.16.0): обновляется при появлении чата и после загрузки
+    /// страницы; кнопка «Загрузить более старые» в начале списка
+    @State private var hasMoreHistory = false
     /// Прокрутка чата у нижнего края — скрывает/показывает кнопку «в конец»
     @State private var isAtBottom = true
     /// Глобальная Y нижнего края видимой области чата (для сравнения с sentinel)
@@ -111,6 +115,20 @@ struct ChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 8) {
+                        // Пагинация истории (0.16.0): кнопка в начале списка —
+                        // подгружает страницу более старых сообщений
+                        if hasMoreHistory {
+                            Button {
+                                _ = session.loadOlderMessages(nodeNum: nodeNum)
+                                hasMoreHistory = session.hasMoreHistory(nodeNum: nodeNum)
+                            } label: {
+                                Label("Загрузить более старые", systemImage: "arrow.up.to.line")
+                                    .font(.callout)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.vertical, 4)
+                            .accessibilityHint("Загрузить предыдущие сообщения этого чата")
+                        }
                         ForEach(messagesWithExcerpts) { item in
                             let message = item.message
                             MessageBubble(message: message,

@@ -30,6 +30,10 @@ struct GroupChatView: View {
     @State private var exportErrorMessage = ""
     /// Подтверждение отправки геопозиции (📍 в строке ввода)
     @State private var showSendPositionConfirm = false
+    /// Есть ли более старые сообщения вне загруженного окна (пагинация
+    /// истории, 0.16.0): обновляется при появлении чата и после загрузки
+    /// страницы; кнопка «Загрузить более старые» в начале списка
+    @State private var hasMoreHistory = false
 
     private var channelInfo: ChannelInfo {
         session.channels[channelIndex] ?? ChannelInfo(index: channelIndex,
@@ -63,6 +67,20 @@ struct GroupChatView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 8) {
+                        // Пагинация истории (0.16.0): кнопка в начале списка —
+                        // подгружает страницу более старых сообщений
+                        if hasMoreHistory {
+                            Button {
+                                _ = session.loadOlderMessages(channelIndex: channelIndex)
+                                hasMoreHistory = session.hasMoreHistory(channelIndex: channelIndex)
+                            } label: {
+                                Label("Загрузить более старые", systemImage: "arrow.up.to.line")
+                                    .font(.callout)
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.vertical, 4)
+                            .accessibilityHint("Загрузить предыдущие сообщения этого канала")
+                        }
                         ForEach(displayedMessages) { message in
                             MessageBubble(
                                 message: message,

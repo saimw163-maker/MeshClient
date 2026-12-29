@@ -7,6 +7,7 @@ import MeshClientCore
 import MeshtasticProto
 import SwiftProtobuf
 import CryptoKit
+import SQLite3
 
 // Юнит-тесты: БД без шифрования at rest (долг D2) — поведение как до D2
 // (Keychain в тест-процессе недоступен/недетерминирован). D2-тесты
@@ -3578,8 +3579,10 @@ func testChatStoreFtsAndTelemetry() throws {
         ChatMessage(packetID: id, fromNode: from, text: text, date: Date(),
                     isIncoming: incoming, status: .delivered, channelIndex: 0)
     }
-    store.save(direct: [7: [msg(1, 7, "привет mesh"), msg(2, 7, "совсем другой текст")]],
-               channels: [0: [msg(3, 9, "канал mesh-сообщение", incoming: true)]],
+    let m1 = msg(1, 7, "привет mesh")
+    let m3 = msg(3, 9, "канал mesh-сообщение", incoming: true)
+    store.save(direct: [7: [m1, msg(2, 7, "совсем другой текст")]],
+               channels: [0: [m3]],
                reactions: [:], unread: [:], prefs: NodePrefs())
     store.flushNow()
 
@@ -3592,10 +3595,11 @@ func testChatStoreFtsAndTelemetry() throws {
     check(store.search("xyzнет").isEmpty, "fts: пустой результат")
     store.search("\"- OR (") // спецсимволы FTS5 экранируются — без исключения
 
-    // Удаление (полная замена) — FTS синхронизируется триггером
-    store.save(direct: [7: [msg(2, 7, "другой")]], channels: [:],
-               reactions: [:], unread: [:], prefs: NodePrefs())
-    store.flushNow()
+    // Удаление (0.16.0 §1: инкрементальная запись — явное удаление строк) —
+    // FTS синхронизируется триггером; те же экземпляры сообщений (msg()
+    // использует Date() — новый экземпляр дал бы другой msg_key)
+    store.deleteMessageRow(convKey: "node:7", m1)
+    store.deleteMessageRow(convKey: "chan:0", m3)
     check(store.search("mesh").isEmpty, "fts: удаление синхронизировано")
 
     // Телеметрия: round-trip + ретенция per-node
@@ -3693,6 +3697,169 @@ func testChatStoreHeardEvents() throws {
 }
 runTest("ChatStore: heard-events — время ↔ активность нод (паритет с Android)") {
     try testChatStoreHeardEvents()
+}
+
+// ---- Пагинация истории (0.16.0 §1, схема v7) ----
+// Окно load() (historyPageSize на чат), курсорные страницы messagesPage,
+// явные удаления (deleteMessageRow/deleteConversationRows — запись стала
+// инкрементальной: INSERT OR REPLACE по msg_key). Паритет с Android
+// ChatStoreTest.testHistoryPagination.
+
+func testChatStoreHistoryPagination() throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("meshctests-pagination-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let fileURL = tmpDir.appendingPathComponent("chats.json")
+    let store = ChatStore(fileURL: fileURL)
+    let base = Date(timeIntervalSince1970: 1_700_000_000)
+    let pageSize = ChatStore.historyPageSize
+
+    // 125 сообщений в личном чате (больше окна)
+    let total = 125
+    var msgs: [ChatMessage] = []
+    for i in 0..<total {
+        msgs.append(ChatMessage(packetID: UInt32(1000 + i), fromNode: 5,
+                                text: "msg-\(i)", date: base.addingTimeInterval(TimeInterval(i)),
+                                isIncoming: true, status: .delivered, channelIndex: 0))
+    }
+    store.save(direct: [5: msgs], channels: [:], reactions: [:], unread: [:], prefs: NodePrefs())
+    store.flushNow()
+
+    // load(): окно из последних pageSize сообщений + курсор (rowid старой
+    // загруженной строки)
+    let loaded = store.load()
+    let window = loaded.direct[5] ?? []
+    check(window.count == pageSize, "пагинация: окно = historyPageSize (получено \(window.count))")
+    check(window.first?.text == "msg-\(total - pageSize)", "пагинация: начало окна")
+    check(window.last?.text == "msg-\(total - 1)", "пагинация: последнее сообщение в окне")
+    check(loaded.messageCursors["node:5"] != nil, "пагинация: курсор есть")
+
+    // Полная выборка (экспорт, 0.16.0 §1): оконная загрузка сессии на неё
+    // не влияет — все 125 сообщений
+    let full = store.allMessages(convKey: "node:5")
+    check(full.count == total, "пагинация: allMessages — полная выборка (получено \(full.count))")
+    check(full.first?.text == "msg-0" && full.last?.text == "msg-\(total - 1)",
+          "пагинация: allMessages — порядок по возрастанию id")
+
+    // Страницы мозаикой всю историю без дублей и пропусков: страница 1 =
+    // msg-25..msg-74 (pageSize шт., hasMore), страница 2 = msg-0..msg-24
+    // (остаток, без hasMore), дальше — пусто
+    let page1 = store.messagesPage(convKey: "node:5", beforeID: loaded.messageCursors["node:5"])
+    check(page1.messages.count == pageSize && page1.hasMore, "пагинация: страница 1 = pageSize шт. + hasMore")
+    check(page1.messages.first?.text == "msg-\(total - 2 * pageSize)"
+          && page1.messages.last?.text == "msg-\(total - pageSize - 1)",
+          "пагинация: страница 1 мозаикой (старые → новые)")
+    let page2 = store.messagesPage(convKey: "node:5", beforeID: page1.oldestLoadedID)
+    check(page2.messages.count == total - 2 * pageSize && !page2.hasMore,
+          "пагинация: последняя страница — остаток, без hasMore")
+    check(page2.messages.first?.text == "msg-0", "пагинация: начало истории")
+    let page3 = store.messagesPage(convKey: "node:5", beforeID: page2.oldestLoadedID)
+    check(page3.messages.isEmpty && !page3.hasMore, "пагинация: за началом — пустая страница")
+
+    // hasMoreMessages: курсор nil — нет; за началом — нет
+    check(store.hasMoreMessages(convKey: "node:5", beforeID: loaded.messageCursors["node:5"]),
+          "пагинация: hasMoreMessages — есть")
+    check(!store.hasMoreMessages(convKey: "node:5", beforeID: page2.oldestLoadedID),
+          "пагинация: hasMoreMessages — за началом")
+    check(!store.hasMoreMessages(convKey: "node:5", beforeID: nil),
+          "пагинация: hasMoreMessages — курсор nil")
+
+    // INSERT OR REPLACE: обновление статуса — одна строка, без дублей
+    var mStatus = ChatMessage(packetID: 555, fromNode: 8, text: "статус", date: base,
+                              isIncoming: false, status: .sending, channelIndex: 0)
+    store.save(direct: [8: [mStatus]], channels: [:], reactions: [:], unread: [:], prefs: NodePrefs())
+    store.flushNow()
+    mStatus.status = .delivered
+    store.save(direct: [8: [mStatus]], channels: [:], reactions: [:], unread: [:], prefs: NodePrefs())
+    store.flushNow()
+    let afterStatus = ChatStore(fileURL: fileURL).load()
+    check(afterStatus.direct[8]?.count == 1, "пагинация: OR REPLACE — без дублей при обновлении статуса")
+    check(afterStatus.direct[8]?.first?.status == .delivered, "пагинация: статус обновлён")
+
+    // deleteMessageRow: строка удалена, остальная история цела
+    let mDel = ChatMessage(packetID: 999, fromNode: 7, text: "удалить", date: base,
+                           isIncoming: true, status: .delivered, channelIndex: 0)
+    store.save(direct: [7: [mDel]], channels: [:], reactions: [:], unread: [:], prefs: NodePrefs())
+    store.flushNow()
+    store.deleteMessageRow(convKey: "node:7", mDel)
+    let afterDelete = ChatStore(fileURL: fileURL).load()
+    check(afterDelete.direct[7] == nil, "пагинация: deleteMessageRow — строка удалена")
+    check(afterDelete.direct[5]?.count == pageSize, "пагинация: deleteMessageRow — другие чаты целы")
+
+    // deleteConversationRows: чат целиком, включая сообщения вне окна
+    store.deleteConversationRows(convKey: "node:5")
+    let afterClear = ChatStore(fileURL: fileURL).load()
+    check(afterClear.direct[5] == nil, "пагинация: deleteConversationRows — чат исчез (включая вне окна)")
+    check(afterClear.direct[8]?.count == 1, "пагинация: deleteConversationRows — другие чаты целы")
+}
+runTest("ChatStore: пагинация истории — окно/курсоры/страницы/удаления (паритет с Android)") {
+    try testChatStoreHistoryPagination()
+}
+
+/// Миграция v6→v7 на существующей БД: бэкфилл msg_key (формула
+/// «<ключ чата>-fromNode-packetID-dateISO» — та же, что Swift msgKey) +
+/// UNIQUE-индекс + схлопывание точных дублей ключа; deleteMessageRow
+/// работает по бэкфилленному ключу. Паритет с Android
+/// ChatStoreTest.testHistoryPaginationMigration.
+func testChatStoreHistoryPaginationMigrationV6toV7() throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("meshctests-pagination-mig-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let fileURL = tmpDir.appendingPathComponent("chats.json")
+    let dbPath = tmpDir.appendingPathComponent("chats.db").path
+
+    // БД старой схемы (v6: в messages нет msg_key; есть точный дубль
+    // ключа — одна доставка пакета дважды в ту же секунду)
+    var handle: OpaquePointer?
+    guard sqlite3_open(dbPath, &handle) == SQLITE_OK, let handle else {
+        check(false, "миграция v7: не удалось создать тестовую БД")
+        return
+    }
+    defer { sqlite3_close(handle) }
+    let ddl = """
+        CREATE TABLE messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conv_key TEXT NOT NULL,
+            packet_id INTEGER NOT NULL,
+            from_node INTEGER NOT NULL,
+            text TEXT NOT NULL,
+            date TEXT NOT NULL,
+            is_incoming INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            channel_index INTEGER NOT NULL DEFAULT 0,
+            reply_id INTEGER, lat REAL, lon REAL, alt INTEGER);
+        INSERT INTO messages (conv_key, packet_id, from_node, text, date, is_incoming, status, channel_index) VALUES
+            ('node:5', 101, 5, 'old-1', '2023-11-14T22:13:20Z', 1, 'delivered', 0),
+            ('node:5', 102, 5, 'old-2', '2023-11-14T22:13:21Z', 1, 'delivered', 0),
+            ('node:5', 101, 5, 'old-1-dup', '2023-11-14T22:13:20Z', 1, 'delivered', 0);
+        PRAGMA user_version = 6;
+        """
+    guard sqlite3_exec(handle, ddl, nil, nil, nil) == SQLITE_OK else {
+        check(false, "миграция v7: не удалось создать тестовую схему v6")
+        return
+    }
+
+    // load() мигрирует v6→v7: дубль схлопнут (осталась ранняя строка),
+    // msg_key заполнен формулой Swift-слоя
+    let loaded = ChatStore(fileURL: fileURL).load()
+    check(loaded.direct[5]?.count == 2, "миграция v7: дубль ключа схлопнут (получено \(loaded.direct[5]?.count ?? -1))")
+    check(loaded.direct[5]?.first?.text == "old-1", "миграция v7: осталась ранняя строка дубля")
+    check(loaded.messageCursors["node:5"] != nil, "миграция v7: курсор окна")
+
+    // deleteMessageRow по бэкфилленному ключу (формула совпала)
+    let m1 = ChatMessage(packetID: 101, fromNode: 5, text: "old-1",
+                         date: Date(timeIntervalSince1970: 1_700_000_000),
+                         isIncoming: true, status: .delivered, channelIndex: 0)
+    let store = ChatStore(fileURL: fileURL)
+    store.deleteMessageRow(convKey: "node:5", m1)
+    let after = ChatStore(fileURL: fileURL).load()
+    check(after.direct[5]?.count == 1 && after.direct[5]?.first?.text == "old-2",
+          "миграция v7: deleteMessageRow по бэкфилленному ключу")
+}
+runTest("ChatStore: миграция v6→v7 — бэкфилл msg_key + дедуп (паритет с Android)") {
+    try testChatStoreHistoryPaginationMigrationV6toV7()
 }
 
 // ---- Шифрование БД at rest (долг D2) ----

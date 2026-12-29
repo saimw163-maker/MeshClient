@@ -15,32 +15,44 @@ enum ChatExportUI {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     }
 
-    /// Снапшот «личного чата» из состояния сессии (по номеру узла)
+    /// Снапшот «личного чата» из БД (по номеру узла): полная выборка —
+    /// оконная загрузка сессии (пагинация истории, 0.16.0 §1) на экспорт
+    /// не влияет
     @MainActor
     static func snapshot(nodeNum: UInt32, session: MeshSession) -> ChatExport.Snapshot {
-        ChatExport.makeSnapshot(direct: [nodeNum: session.conversations[nodeNum] ?? []],
+        ChatExport.makeSnapshot(direct: [nodeNum: session.allMessages(nodeNum: nodeNum)],
                                 channels: [:],
                                 nodes: session.nodes,
                                 channelInfos: session.channels,
                                 myNodeNum: session.myNodeNum)
     }
 
-    /// Снапшот «группового чата канала» из состояния сессии (по индексу канала)
+    /// Снапшот «группового чата канала» из БД (по индексу канала): полная
+    /// выборка (семантика как у snapshot(nodeNum:))
     @MainActor
     static func snapshot(channelIndex: Int32, session: MeshSession) -> ChatExport.Snapshot {
         ChatExport.makeSnapshot(direct: [:],
-                                channels: [channelIndex: session.channelMessages[channelIndex] ?? []],
+                                channels: [channelIndex: session.allMessages(channelIndex: channelIndex)],
                                 nodes: session.nodes,
                                 channelInfos: session.channels,
                                 myNodeNum: session.myNodeNum)
     }
 
     /// Снапшот «вся история»: все личные чаты + все каналы одним файлом
-    /// (пустые чаты опускаются — экспортировать пустое не имеет смысла)
+    /// (пустые чаты опускаются — экспортировать пустое не имеет смысла);
+    /// полная выборка из БД на каждый чат (пагинация истории, 0.16.0 §1)
     @MainActor
     static func allHistorySnapshot(session: MeshSession) -> ChatExport.Snapshot {
-        ChatExport.makeSnapshot(direct: session.conversations.filter { !$0.value.isEmpty },
-                                channels: session.channelMessages.filter { !$0.value.isEmpty },
+        var direct: [UInt32: [ChatMessage]] = [:]
+        for (num, msgs) in session.conversations where !msgs.isEmpty {
+            direct[num] = session.allMessages(nodeNum: num)
+        }
+        var channels: [Int32: [ChatMessage]] = [:]
+        for (idx, msgs) in session.channelMessages where !msgs.isEmpty {
+            channels[idx] = session.allMessages(channelIndex: idx)
+        }
+        return ChatExport.makeSnapshot(direct: direct,
+                                channels: channels,
                                 nodes: session.nodes,
                                 channelInfos: session.channels,
                                 myNodeNum: session.myNodeNum)
