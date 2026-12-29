@@ -13,8 +13,10 @@ import java.io.File
  * Android-фреймворка, который в JVM-тестах заглушён). Зависит от тестового
  * артефакта org.xerial:sqlite-jdbc (testImplementation — в APK не попадает).
  *
- * Значения строк: Long (INTEGER), Double (REAL), String (TEXT), null (NULL) —
- * единый формат для обоих бэкендов (Android Cursor.getType / JDBC getObject).
+ * Значения строк: Long (INTEGER), Double (REAL), String (TEXT), ByteArray
+ * (BLOB), null (NULL) — единый формат для обоих бэкендов (Android
+ * Cursor.getType / JDBC getObject). BLOB — офлайн-очередь отправки
+ * (0.15.0 §3): закодированный ToRadio целиком.
  *
  * public — шов торчит в публичном конструкторе ChatStore(file, backendFactory)
  * (тесты передают фабрику JdbcSqlBackend — открывается на подготовленном
@@ -80,6 +82,7 @@ internal fun openAndroidSqlBackend(dbFile: File): SqlBackend {
                         is Double -> stmt.bindDouble(i + 1, a)
                         is String -> stmt.bindString(i + 1, a)
                         is Boolean -> stmt.bindLong(i + 1, if (a) 1L else 0L)
+                        is ByteArray -> stmt.bindBlob(i + 1, a)
                         else -> stmt.bindString(i + 1, a.toString())
                     }
                 }
@@ -99,6 +102,7 @@ internal fun openAndroidSqlBackend(dbFile: File): SqlBackend {
                                 Cursor.FIELD_TYPE_INTEGER -> c.getLong(col)
                                 Cursor.FIELD_TYPE_FLOAT -> c.getDouble(col)
                                 Cursor.FIELD_TYPE_NULL -> null
+                                Cursor.FIELD_TYPE_BLOB -> c.getBlob(col)
                                 else -> c.getString(col)
                             })
                     }

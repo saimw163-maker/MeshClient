@@ -268,6 +268,8 @@ public final class MeshSession: ObservableObject {
     private struct OfflineSend {
         let packetID: UInt32
         let nodeNum: UInt32          // для pendingAcks при flush (личный текст)
+        let channelIndex: Int32      // канал для текста канала (-1 — личный) —
+                                     // 0.15.0 §3: персист очереди (conv_id)
         let needsAck: Bool           // личный текст — да; broadcast канала — нет
         let portnum: UInt32
         let data: Data
@@ -368,6 +370,32 @@ public final class MeshSession: ObservableObject {
         // каналов доступен до подключения; при подключении очищается (новый
         // дамп — паритет с nodes: состояние другой рации не наследуем)
         channels = Dictionary(uniqueKeysWithValues: archive.channelInfos.map { ($0.index, $0) })
+
+        // Офлайн-очередь отправки (0.15.0 §3): переживает рестарт приложения —
+        // восстанавливаем из стора; при подключении flush обычным путём
+        // (rate gate S9; личный текст — pendingAcks + ACK-таймаут). Статусы
+        // сообщений («sending»/«delivered») уже в архиве — очередь хранит
+        // только закодированные пакеты и цель восстановления
+        let restoredSends = archive.offlineSends
+        if !restoredSends.isEmpty {
+            offlineSends = restoredSends.map { rec in
+                let nodeNum: UInt32 = rec.convKind == "node" ? (UInt32(exactly: rec.convID) ?? 0) : 0
+                let channelIdx: Int32 = rec.convKind == "chan" ? (Int32(exactly: rec.convID) ?? 0) : -1
+                return OfflineSend(
+                    packetID: rec.packetID,
+                    nodeNum: nodeNum,
+                    channelIndex: channelIdx,
+                    needsAck: rec.needsAck,
+                    portnum: rec.portnum,
+                    data: rec.data,
+                    queueNote: rec.queueNote,
+                    onFailure: restoredSendFailure(packetID: rec.packetID, nodeNum: nodeNum,
+                                                  channelIndex: channelIdx, needsAck: rec.needsAck))
+            }
+            offlineQueueCount = offlineSends.count
+            statusText = "В очереди: \(offlineSends.count) сообщ. (после перезапуска) — отправлю при подключении"
+            Diagnostics.log("offline: очередь восстановлена — \(offlineSends.count) [MeshC]")
+        }
 
         // Выделение в sidebar отдельно от правой панели:
         // .node → подсветить ноду; .map → сохранить подсветку ноды;
@@ -612,6 +640,7 @@ public final class MeshSession: ObservableObject {
             if !isSelf {
                 enqueueOfflineSend(OfflineSend(
                     packetID: packetID, nodeNum: nodeNum,
+                    channelIndex: -1,
                     needsAck: true,
                     portnum: UInt32(MESHC_PORT_TEXT_MESSAGE), data: data,
                     queueNote: "Сообщение в очереди — рация ограничивает частую отправку",
@@ -2023,7 +2052,9 @@ public final class MeshSession: ObservableObject {
             // Офлайн-очередь (0.13.0 §2): broadcast — статус «доставлено»
             // (ACK нет), но пакет отправится при подключении
             enqueueOfflineSend(OfflineSend(
-                packetID: packetID, nodeNum: 0, needsAck: false,
+                packetID: packetID, nodeNum: 0,
+                channelIndex: channelIndex,
+                needsAck: false,
                 portnum: UInt32(MESHC_PORT_TEXT_MESSAGE), data: data,
                 queueNote: "Сообщение канала в очереди — рация ограничивает частую отправку",
                 onFailure: onFailure))
@@ -2043,7 +2074,38 @@ public final class MeshSession: ObservableObject {
         offlineSends.append(item)
         offlineQueueCount = offlineSends.count
         statusText = "В очереди: \(offlineSends.count) сообщ. (офлайн) — отправлю при подключении"
+        // 0.15.0 §3: персист — сообщение переживает рестарт приложения
+        store.addOfflineSend(ChatStore.OfflineSendRecord(
+            packetID: item.packetID,
+            convKind: item.needsAck ? "node" : "chan",
+            convID: item.needsAck ? Int64(item.nodeNum) : Int64(max(0, item.channelIndex)),
+            needsAck: item.needsAck,
+            portnum: item.portnum,
+            data: item.data,
+            queueNote: item.queueNote,
+            ts: Int64(Date().timeIntervalSince1970)))
         Diagnostics.log("offline: отправка в очереди (размер \(offlineSends.count)) [MeshC]")
+    }
+
+    /// Обработчик сбоя для восстановленной записи офлайн-очереди (0.15.0 §3)
+    /// — пересоздаёт onFailure-замыкания sendText/sendChannelText (статус
+    /// сообщения → Failed с причиной сбоя записи). Паритет с Android
+    /// (там персист без onFailure — transport.send fire-and-forget)
+    private func restoredSendFailure(packetID: UInt32, nodeNum: UInt32,
+                                     channelIndex: Int32, needsAck: Bool) -> (String) -> Void {
+        if needsAck {
+            return { [weak self] reason in
+                Task { @MainActor in
+                    self?.pendingAcks.removeValue(forKey: packetID)
+                    self?.updateMessageStatus(packetID, to: nodeNum, status: .failed, note: reason)
+                }
+            }
+        }
+        return { [weak self] reason in
+            Task { @MainActor in
+                self?.markChannelSendFailed(packetID, channel: channelIndex, reason: reason)
+            }
+        }
     }
 
     /// Сброс офлайн-очереди при подключении (0.13.0 §2): пакеты идут обычным
@@ -2055,6 +2117,8 @@ public final class MeshSession: ObservableObject {
         let items = offlineSends
         offlineSends.removeAll()
         offlineQueueCount = 0
+        // 0.15.0 §3: сброшенные записи удаляются из персиста
+        store.removeOfflineSends(items.map { $0.packetID })
         Diagnostics.log("offline: сброс очереди — \(items.count) отправ. [MeshC]")
         for item in items {
             if item.needsAck {
@@ -2583,6 +2647,19 @@ public final class MeshSession: ObservableObject {
         store.addHeardEvent(nodeNum: nodeNum, tsSec: nowSec)
     }
 
+    /// Heard-события ноды (0.15.0 §2 — UI «активность нод»): свежие первыми.
+    /// Чтение из стора (queue.sync — как load в init; таблица мала: даунсемплинг
+    /// ≤1/10 мин на ноду, ретенция 30 дней)
+    public func heardEvents(nodeNum: UInt32, limit: Int = 100) -> [ChatStore.HeardEvent] {
+        store.heardEvents(nodeNum: nodeNum, limit: limit)
+    }
+
+    /// Сэмплы телеметрии ноды (0.15.0 §4 — UI «Тренды»): свежие первыми
+    /// (telemetry_samples, ретенция 500/нода)
+    public func telemetrySamples(nodeNum: UInt32, limit: Int = 500) -> [ChatStore.TelemetrySample] {
+        store.telemetrySamples(nodeNum: nodeNum, limit: limit)
+    }
+
     private func handlePacketEvent(_ evt: MeshcFromRadioEvent) {
         // S3: любой входящий пакет обновляет lastHeard известной ноды —
         // индикаторы «в эфире»/«слышу за час» и алерт «не слышна N часов»
@@ -2657,6 +2734,7 @@ public final class MeshSession: ObservableObject {
             // Доставка моей реакции
             if let reactionInfo = reactionPackets[requestID] {
                 reactionPackets.removeValue(forKey: requestID)
+                cancelAckTimeout(requestID)   // 0.15.0: ACK/NAK гасит таймаут реакции
                 let status: MessageStatus = (errorReason != nil && errorReason != 0) ? .failed : .delivered
                 updateReactionStatus(convKey: reactionInfo.convKey,
                                      targetPacketID: reactionInfo.targetID,
@@ -3639,6 +3717,27 @@ public final class MeshSession: ObservableObject {
         ackTimeoutTasks[packetID] = nil
     }
 
+    /// Запланировать таймаут ACK для ЛИЧНОЙ реакции (0.15.0, follow-up S6
+    /// из 0.10.1 п.1.7): если ACK/NAK не пришёл за ackTimeoutSeconds —
+    /// реакция failed («нет подтверждения доставки»). Тот же шаблон, что у
+    /// scheduleAckTimeout: самоочистка через реестр reactionPackets (ACK /
+    /// сбой записи / обрыв уже сняли запись — молча выходим); общий реестр
+    /// ackTimeoutTasks — обрыв гасит весь реестр (failPendingOnDisconnect).
+    /// Broadcast-реакции таймаут не получают (ACK не ждут по политике).
+    private func scheduleReactionAckTimeout(_ packetID: UInt32, convKey: String,
+                                            targetPacketID: UInt32) {
+        ackTimeoutTasks[packetID]?()
+        ackTimeoutTasks[packetID] = scheduler.schedule(after: Self.ackTimeoutSeconds) { [weak self] in
+            guard let self else { return }
+            self.ackTimeoutTasks[packetID] = nil
+            guard self.reactionPackets[packetID] != nil else { return }
+            self.reactionPackets.removeValue(forKey: packetID)
+            self.updateReactionStatus(convKey: convKey, targetPacketID: targetPacketID,
+                                      packetID: packetID, status: .failed)
+            Diagnostics.log("reaction-timeout: реакция \(packetID) (\(convKey)) — нет подтверждения, failed [MeshC]")
+        }
+    }
+
     private func updateMessageStatus(_ packetID: UInt32, to nodeNum: UInt32,
                                      status: MessageStatus, note: String? = nil) {
         guard var messages = conversations[nodeNum],
@@ -3818,7 +3917,12 @@ public final class MeshSession: ObservableObject {
         }
         let isBroadcast = (to == MESHC_BROADCAST_ADDR)
         // Реестр и реакция — ДО отправки: onFailure асинхронный
-        if !isBroadcast { reactionPackets[packetID] = (convKey, targetPacketID) }
+        if !isBroadcast {
+            reactionPackets[packetID] = (convKey, targetPacketID)
+            // 0.15.0 (follow-up S6): личная реакция ждёт ACK — таймаут 60 с
+            // (симметрично sendText; broadcast — без таймаута, ACK не ждём)
+            scheduleReactionAckTimeout(packetID, convKey: convKey, targetPacketID: targetPacketID)
+        }
         // Broadcast-реакция оптимистично «доставлено» (ACK не ждём);
         // личная — «⏳» до ACK/NAK
         addReaction(convKey: convKey, targetPacketID: targetPacketID,

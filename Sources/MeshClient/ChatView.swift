@@ -747,6 +747,14 @@ struct NodeInfoPanel: View {
                 TelemetryInfoGrid(node: node)
             }
 
+            // Активность (0.15.0 §2): таймлайн heard-событий + почасовая
+            // гистограмма за 24 ч (node_heard_events, схема v5)
+            NodeActivitySection(nodeNum: node.num)
+
+            // Тренды телеметрии (0.15.0 §4): спарклайны батареи/напряжения/
+            // температуры за период ретенции (telemetry_samples)
+            TelemetryTrendsSection(nodeNum: node.num)
+
             // Трассировка (TRACEROUTE_APP): маршрут до ноды через mesh
             VStack(alignment: .leading, spacing: 4) {
                 if node.traceroutePending {

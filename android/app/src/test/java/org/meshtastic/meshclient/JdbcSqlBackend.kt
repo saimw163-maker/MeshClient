@@ -11,8 +11,9 @@ import java.sql.Types
  * (testImplementation org.xerial:sqlite-jdbc) — в APK не попадает.
  *
  * Значения строк нормализуются к формату AndroidSqlBackend: Long (INTEGER),
- * Double (REAL), String (TEXT), null (NULL) — по JDBC-типу колонки
- * (rs.metaData.getColumnType), а не rs.getObject (тип у драйвера не гарантирован).
+ * Double (REAL), String (TEXT), ByteArray (BLOB — офлайн-очередь, 0.15.0 §3),
+ * null (NULL) — по JDBC-типу колонки (rs.metaData.getColumnType), а не
+ * rs.getObject (тип у драйвера не гарантирован).
  */
 internal class JdbcSqlBackend(private val conn: java.sql.Connection) : SqlBackend {
 
@@ -53,6 +54,10 @@ internal class JdbcSqlBackend(private val conn: java.sql.Connection) : SqlBacken
                                 Types.REAL, Types.DOUBLE, Types.FLOAT -> {
                                     val v = rs.getDouble(col); if (rs.wasNull()) null else v
                                 }
+                                // BLOB — офлайн-очередь отправки (0.15.0 §3)
+                                Types.BLOB, Types.VARBINARY, Types.LONGVARBINARY -> {
+                                    val v = rs.getBytes(col); if (rs.wasNull()) null else v
+                                }
                                 // TEXT (+ NULL: getString → null)
                                 else -> rs.getString(col)
                             })
@@ -89,6 +94,7 @@ internal class JdbcSqlBackend(private val conn: java.sql.Connection) : SqlBacken
                 is Double -> stmt.setDouble(i + 1, a)
                 is String -> stmt.setString(i + 1, a)
                 is Boolean -> stmt.setLong(i + 1, if (a) 1L else 0L)
+                is ByteArray -> stmt.setBytes(i + 1, a)
                 else -> stmt.setString(i + 1, a.toString())
             }
         }

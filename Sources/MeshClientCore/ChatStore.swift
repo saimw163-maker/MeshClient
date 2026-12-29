@@ -90,6 +90,10 @@ public struct LoadedArchive {
     /// Ноды из таблицы nodes: последние известные имена и геопозиции
     /// (персистятся между сессиями; дамп рации при подключении обновляет)
     public var nodes: [UInt32: MeshNode] = [:]
+    /// Офлайн-очередь отправки (0.15.0 §3, схема v6): сообщения, отправленные
+    /// в офлайне, переживают рестарт приложения — сессия восстанавливает
+    /// очередь при init и сбрасывает при подключении
+    public var offlineSends: [ChatStore.OfflineSendRecord] = []
 }
 
 /// Хранилище истории чатов в SQLite (Application Support/MeshClient/chats.db).
@@ -214,6 +218,23 @@ public final class ChatStore {
 
     private func bindDouble(_ stmt: OpaquePointer?, _ i: Int32, _ v: Double?) {
         if let v { sqlite3_bind_double(stmt, i, v) } else { sqlite3_bind_null(stmt, i) }
+    }
+
+    private func colData(_ stmt: OpaquePointer?, _ i: Int32) -> Data? {
+        guard sqlite3_column_type(stmt, i) != SQLITE_NULL,
+              let bytes = sqlite3_column_blob(stmt, i) else { return nil }
+        let len = sqlite3_column_bytes(stmt, i)
+        return len > 0 ? Data(bytes: bytes, count: Int(len)) : Data()
+    }
+
+    private func bindData(_ stmt: OpaquePointer?, _ i: Int32, _ v: Data?) {
+        if let v, !v.isEmpty {
+            v.withUnsafeBytes { raw in
+                sqlite3_bind_blob(stmt, i, raw.baseAddress, Int32(v.count), Self.sqliteTransient)
+            }
+        } else {
+            sqlite3_bind_null(stmt, i)
+        }
     }
 
     @discardableResult
@@ -520,6 +541,27 @@ public final class ChatStore {
                 && dbExec("PRAGMA user_version = 5")
             if !ok { return false }
         }
+        if version < 6 {
+            // Офлайн-очередь отправки (0.15.0 §3): сообщения, отправленные в
+            // офлайне, переживают рестарт приложения — сессия восстанавливает
+            // очередь при init (LoadedArchive.offlineSends) и сбрасывает при
+            // подключении. data — закодированный ToRadio целиком (BLOB);
+            // conv_kind/conv_id — цель восстановления («node»/nodeNum —
+            // личный текст, «chan»/индекс канала — broadcast канала)
+            let ok = dbExec("""
+                CREATE TABLE IF NOT EXISTS offline_sends (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    packet_id INTEGER NOT NULL,
+                    conv_kind TEXT NOT NULL,
+                    conv_id INTEGER NOT NULL,
+                    needs_ack INTEGER NOT NULL,
+                    portnum INTEGER NOT NULL,
+                    data BLOB NOT NULL,
+                    queue_note TEXT NOT NULL DEFAULT '',
+                    ts INTEGER NOT NULL)
+            """) && dbExec("PRAGMA user_version = 6")
+            if !ok { return false }
+        }
         // Ретенция heard-events (30 дней) — один раз на экземпляр (ensureDB
         // открывает БД единственный раз); очистка использует idx_heard_ts
         let heardCutoff = Int64(Date().timeIntervalSince1970) - Self.heardRetentionSec
@@ -657,6 +699,94 @@ public final class ChatStore {
             }
             return result
         }
+    }
+
+    // MARK: - Офлайн-очередь отправки: персист (0.15.0 §3)
+
+    /// Запись офлайн-очереди (схема v6): при init сессии сообщение
+    /// восстанавливается в OfflineSend (обработчик сбоя пересоздаётся сессией
+    /// из conv_kind — see MeshSession.restoredSendFailure). Паритет с
+    /// Android ChatStore.OfflineSendRecord.
+    public struct OfflineSendRecord {
+        public var packetID: UInt32
+        /// «node» — личный текст (conv_id = nodeNum); «chan» — broadcast
+        /// канала (conv_id = индекс канала)
+        public var convKind: String
+        public var convID: Int64
+        public var needsAck: Bool
+        public var portnum: UInt32
+        /// Закодированный ToRadio целиком (BLOB) — при flush уходит как есть
+        public var data: Data
+        public var queueNote: String
+        /// Момент постановки в очередь (Unix epoch, секунды)
+        public var ts: Int64
+
+        public init(packetID: UInt32, convKind: String, convID: Int64,
+                    needsAck: Bool, portnum: UInt32, data: Data,
+                    queueNote: String, ts: Int64) {
+            self.packetID = packetID
+            self.convKind = convKind
+            self.convID = convID
+            self.needsAck = needsAck
+            self.portnum = portnum
+            self.data = data
+            self.queueNote = queueNote
+            self.ts = ts
+        }
+    }
+
+    /// Постановка сообщения в очередь (один INSERT; порядок — порядок
+    /// вставки id). D2-контейнер синхронизируется (очередь — редкая запись:
+    /// только офлайн-отправка)
+    public func addOfflineSend(_ r: OfflineSendRecord) {
+        queue.sync {
+            guard ensureDB() else { return }
+            dbRun("INSERT INTO offline_sends (packet_id, conv_kind, conv_id, needs_ack, portnum, data, queue_note, ts) VALUES (?,?,?,?,?,?,?,?)") { stmt in
+                bindInt(stmt, 1, Int64(r.packetID))
+                bindText(stmt, 2, r.convKind)
+                bindInt(stmt, 3, r.convID)
+                bindInt(stmt, 4, r.needsAck ? 1 : 0)
+                bindInt(stmt, 5, Int64(r.portnum))
+                bindData(stmt, 6, r.data)
+                bindText(stmt, 7, r.queueNote)
+                bindInt(stmt, 8, r.ts)
+            }
+            syncContainerLocked()
+        }
+    }
+
+    /// Удаление сброшенных записей по packet_id (flushOfflineQueue)
+    public func removeOfflineSends(_ packetIDs: [UInt32]) {
+        guard !packetIDs.isEmpty else { return }
+        queue.sync {
+            guard ensureDB() else { return }
+            let placeholders = packetIDs.map { _ in "?" }.joined(separator: ",")
+            dbRun("DELETE FROM offline_sends WHERE packet_id IN (\(placeholders))") { stmt in
+                for (i, id) in packetIDs.enumerated() {
+                    bindInt(stmt, Int32(i + 1), Int64(id))
+                }
+            }
+            syncContainerLocked()
+        }
+    }
+
+    /// Очередь (порядок вставки) — readArchive наполняет
+    /// LoadedArchive.offlineSends (восстановление при init сессии)
+    private func loadOfflineSendsLocked() -> [OfflineSendRecord] {
+        var result: [OfflineSendRecord] = []
+        dbQuery("SELECT packet_id, conv_kind, conv_id, needs_ack, portnum, data, queue_note, ts FROM offline_sends ORDER BY id") { stmt in
+            guard let kind = colText(stmt, 1) else { return }
+            result.append(OfflineSendRecord(
+                packetID: colInt(stmt, 0).flatMap { UInt32(exactly: $0) } ?? 0,
+                convKind: kind,
+                convID: colInt(stmt, 2) ?? 0,
+                needsAck: (colInt(stmt, 3) ?? 0) != 0,
+                portnum: colInt(stmt, 4).flatMap { UInt32(exactly: $0) } ?? 0,
+                data: colData(stmt, 5) ?? Data(),
+                queueNote: colText(stmt, 6) ?? "",
+                ts: colInt(stmt, 7) ?? 0))
+        }
+        return result
     }
 
     // MARK: - Персист телеметрии (0.13.0 §5)
@@ -943,7 +1073,17 @@ public final class ChatStore {
         ('node_heard_events','node_num','Номер ноды (известная нода — источник сущности node_info).'),
         ('node_heard_events','ts','Время события (Unix epoch, секунды).'),
         ('node_heard_events','rssi','Уровень сигнала, dBm — зарезервировано (пока NULL: в точке «услышал» недоступен).'),
-        ('node_heard_events','snr','Отношение сигнал/шум, дБ — зарезервировано (пока NULL).')
+        ('node_heard_events','snr','Отношение сигнал/шум, дБ — зарезервировано (пока NULL).'),
+        ('offline_sends','','Офлайн-очередь отправки (0.15.0 §3, схема v6): сообщения, отправленные в офлайне, переживают рестарт приложения — сессия восстанавливает очередь при init и сбрасывает при подключении. Порядок — порядок вставки (id).'),
+        ('offline_sends','id','Номер строки (первичный ключ, автоинкремент — порядок вставки).'),
+        ('offline_sends','packet_id','ID пакета Meshtastic (коррелирует с сообщением в архиве чатов).'),
+        ('offline_sends','conv_kind','Цель восстановления: «node» — личный текст, «chan» — broadcast канала.'),
+        ('offline_sends','conv_id','nodeNum для «node» / индекс канала для «chan».'),
+        ('offline_sends','needs_ack','1 — личный текст (при flush регистрирует pendingAcks + ACK-таймаут); 0 — broadcast канала (ACK не ждёт).'),
+        ('offline_sends','portnum','portnum пакета (TEXT_MESSAGE_APP = 1).'),
+        ('offline_sends','data','Закодированный ToRadio целиком (BLOB) — при flush уходит как есть.'),
+        ('offline_sends','queue_note','Заметка статуса для UI (очередь rate-limit).'),
+        ('offline_sends','ts','Момент постановки в очередь (Unix epoch, секунды).')
         """
 
     /// Представления с русскими именами и колонками — для просмотра в DBeaver.
@@ -1433,6 +1573,8 @@ public final class ChatStore {
                                  pskSize: 0, psk: Data(), pskKnown: false)
             loaded.channelInfos.append(ch)
         }
+        // Офлайн-очередь отправки (0.15.0 §3): восстановление при init сессии
+        loaded.offlineSends = loadOfflineSendsLocked()
         return loaded
     }
 }

@@ -1207,6 +1207,12 @@ private fun NodeInfoPanel(
                 // время, аптайм, окружение/питание (TELEMETRY_APP), время
                 // последнего пакета (порт TelemetryInfoGrid.swift)
                 TelemetryInfoRows(node)
+                // Активность (0.15.0 §2): таймлайн heard-событий + почасовая
+                // гистограмма за 24 ч (порт NodeActivitySection.swift)
+                NodeActivitySection(session, node.num)
+                // Тренды телеметрии (0.15.0 §4): спарклайны батареи/напряжения/
+                // температуры (порт TelemetryTrendsSection.swift)
+                TelemetryTrendsSection(session, node.num)
                 // Трассировка (TRACEROUTE_APP): маршрут до ноды через mesh
                 if (node.traceroutePending) {
                     Row(

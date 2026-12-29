@@ -153,6 +153,10 @@ class ChatStore(
          *  channels не трогать (порт macOS save(channelInfos: nil)). Сессия
          *  передаёт только при configReady */
         var channelInfos: Map<Int, ChannelInfo>? = null
+        /** Офлайн-очередь отправки (0.15.0 §3, схема v6): сообщения,
+         *  отправленные в офлайне, переживают рестарт приложения — сессия
+         *  восстанавливает очередь при init и сбрасывает при подключении */
+        val offlineSends = mutableListOf<OfflineSendRecord>()
     }
 
     // ---- Даты: ISO8601 UTC (зеркало macOS; старый JSON хранил epoch millis) ----
@@ -186,8 +190,9 @@ class ChatStore(
      *  (PRAGMA user_version; ревью 0.11.0, finding 5).
      *  v2 — FTS5-глобальный поиск (0.13.0 §4); v3 — персист телеметрии
      *  (0.13.0 §5); v4 — конфигурация каналов без PSK (0.13.1);
-     *  v5 — heard-events: время ↔ активность видимых нод. */
-    private val schemaVersion = 5
+     *  v5 — heard-events: время ↔ активность видимых нод;
+     *  v6 — персист офлайн-очереди отправки (0.15.0 §3). */
+    private val schemaVersion = 6
 
     private fun ensureSchema(): Boolean {
         if (schemaInstalled) return true
@@ -421,6 +426,22 @@ class ChatStore(
             backend.exec("CREATE INDEX IF NOT EXISTS idx_heard_ts ON node_heard_events(ts)")
             backend.exec("PRAGMA user_version = 5")
         }
+        if (readUserVersion() < 6) {
+            // Офлайн-очередь отправки (0.15.0 §3): сообщения, отправленные
+            // в офлайне, переживают рестарт приложения — сессия восстанавливает
+            // очередь при init (Archive.offlineSends) и сбрасывает при
+            // подключении. data — закодированный ToRadio целиком (BLOB);
+            // conv_kind/conv_id — цель восстановления («node»/nodeNum —
+            // личный текст, «chan»/индекс канала — broadcast канала)
+            backend.exec(
+                "CREATE TABLE IF NOT EXISTS offline_sends (" +
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, packet_id INTEGER NOT NULL, " +
+                    "conv_kind TEXT NOT NULL, conv_id INTEGER NOT NULL, " +
+                    "needs_ack INTEGER NOT NULL, portnum INTEGER NOT NULL, " +
+                    "data BLOB NOT NULL, queue_note TEXT NOT NULL DEFAULT '', " +
+                    "ts INTEGER NOT NULL)")
+            backend.exec("PRAGMA user_version = 6")
+        }
         // Ретенция heard-events (30 дней) — один раз на экземпляр; очистка
         // использует idx_heard_ts (таблица ограничена даунсемплингом)
         backend.run(
@@ -483,6 +504,85 @@ class ChatStore(
                 tsSec = row[1] as Long,
                 rssi = (row[2] as Long?)?.toInt(),
                 snr = row[3] as Double?,
+            )
+        }
+        return result
+    }
+
+    // ---- Офлайн-очередь отправки: персист (0.15.0 §3) ----
+
+    /** Запись офлайн-очереди (схема v6): при init сессии сообщение
+     *  восстанавливается в OfflineSend (паритет с macOS
+     *  ChatStore.OfflineSendRecord). */
+    data class OfflineSendRecord(
+        val packetID: UInt,
+        /** «node» — личный текст (convID = nodeNum); «chan» — broadcast
+         *  канала (convID = индекс канала) */
+        val convKind: String,
+        val convID: Long,
+        val needsAck: Boolean,
+        val portnum: UInt,
+        /** Закодированный ToRadio целиком (BLOB) — при flush уходит как есть */
+        val data: ByteArray,
+        val queueNote: String,
+        /** Момент постановки в очередь (Unix epoch, секунды) */
+        val ts: Long,
+    )
+
+    /** Постановка сообщения в очередь (один INSERT; порядок — порядок
+     *  вставки id). D2-контейнер синхронизируется (очередь — редкая запись:
+     *  только офлайн-отправка) */
+    fun addOfflineSend(r: OfflineSendRecord) {
+        if (closed) return
+        try {
+            if (!ensureSchema()) return
+            backend.run(
+                "INSERT INTO offline_sends (packet_id, conv_kind, conv_id, needs_ack, " +
+                    "portnum, data, queue_note, ts) VALUES (?,?,?,?,?,?,?,?)",
+                listOf(r.packetID.toLong(), r.convKind, r.convID,
+                    if (r.needsAck) 1L else 0L, r.portnum.toLong(), r.data,
+                    r.queueNote, r.ts))
+            // Долг D2: контейнер синхронизируется (очередь — редкая запись)
+            syncContainer()
+        } catch (e: Exception) {
+            Diagnostics.log("ChatStore: addOfflineSend error: ${e.message}")
+        }
+    }
+
+    /** Удаление сброшенных записей по packet_id (flushOfflineQueue) */
+    fun removeOfflineSends(packetIDs: List<UInt>) {
+        if (packetIDs.isEmpty()) return
+        if (closed) return
+        try {
+            if (!ensureSchema()) return
+            val placeholders = packetIDs.joinToString(",") { "?" }
+            backend.run(
+                "DELETE FROM offline_sends WHERE packet_id IN ($placeholders)",
+                packetIDs.map { it.toLong() })
+            syncContainer()
+        } catch (e: Exception) {
+            Diagnostics.log("ChatStore: removeOfflineSends error: ${e.message}")
+        }
+    }
+
+    /** Очередь (порядок вставки) — readArchive наполняет Archive.offlineSends
+     *  (восстановление при init сессии) */
+    private fun loadOfflineSendsLocked(): List<OfflineSendRecord> {
+        val result = mutableListOf<OfflineSendRecord>()
+        backend.query(
+            "SELECT packet_id, conv_kind, conv_id, needs_ack, portnum, data, queue_note, ts " +
+                "FROM offline_sends ORDER BY id",
+            emptyList()) { row ->
+            val kind = row[1] as? String ?: return@query
+            result += OfflineSendRecord(
+                packetID = (row[0] as? Long)?.toUInt() ?: 0u,
+                convKind = kind,
+                convID = (row[2] as? Long) ?: 0L,
+                needsAck = ((row[3] as? Long) ?: 0L) != 0L,
+                portnum = (row[4] as? Long)?.toUInt() ?: 0u,
+                data = row[5] as? ByteArray ?: ByteArray(0),
+                queueNote = row[6] as? String ?: "",
+                ts = (row[7] as? Long) ?: 0L,
             )
         }
         return result
@@ -768,6 +868,16 @@ class ChatStore(
             Triple("node_heard_events", "ts", "Время события (Unix epoch, секунды)."),
             Triple("node_heard_events", "rssi", "Уровень сигнала, dBm — зарезервировано (пока NULL: в точке «услышал» недоступен)."),
             Triple("node_heard_events", "snr", "Отношение сигнал/шум, дБ — зарезервировано (пока NULL)."),
+            Triple("offline_sends", "", "Офлайн-очередь отправки (0.15.0 §3, схема v6): сообщения, отправленные в офлайне, переживают рестарт приложения — сессия восстанавливает очередь при init и сбрасывает при подключении. Порядок — порядок вставки (id)."),
+            Triple("offline_sends", "id", "Номер строки (первичный ключ, автоинкремент — порядок вставки)."),
+            Triple("offline_sends", "packet_id", "ID пакета Meshtastic (коррелирует с сообщением в архиве чатов)."),
+            Triple("offline_sends", "conv_kind", "Цель восстановления: «node» — личный текст, «chan» — broadcast канала."),
+            Triple("offline_sends", "conv_id", "nodeNum для «node» / индекс канала для «chan»."),
+            Triple("offline_sends", "needs_ack", "1 — личный текст (при flush регистрирует pendingAcks + ACK-таймаут); 0 — broadcast канала (ACK не ждёт)."),
+            Triple("offline_sends", "portnum", "portnum пакета (TEXT_MESSAGE_APP = 1)."),
+            Triple("offline_sends", "data", "Закодированный ToRadio целиком (BLOB) — при flush уходит как есть."),
+            Triple("offline_sends", "queue_note", "Заметка статуса для UI (очередь rate-limit)."),
+            Triple("offline_sends", "ts", "Момент постановки в очередь (Unix epoch, секунды)."),
         )
 
         /** Представления с русскими именами и колонками — для просмотра в DBeaver. */
@@ -1063,6 +1173,8 @@ class ChatStore(
             )
         }
         archive.channelInfos = channelMap
+        // Офлайн-очередь отправки (0.15.0 §3): восстановление при init сессии
+        archive.offlineSends.addAll(loadOfflineSendsLocked())
         return archive
     }
 

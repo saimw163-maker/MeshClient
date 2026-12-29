@@ -3186,6 +3186,279 @@ runTest("B8: отмена ACK-таймаута при обрыве (failPendingO
     testDisconnectCancelsAckTimeout()
 }
 
+/// 0.15.0 (follow-up S6 из 0.10.1 п.1.7): таймаут ACK для реакций — личная
+/// реакция не висит «⏳» навсегда: нет ACK/NAK за 60 с → failed «нет
+/// подтверждения доставки». Паритет с Android ManualScheduler-тестом.
+func testReactionAckTimeoutManualScheduler() {
+    MainActor.assumeIsolated {
+        let fx = makeTimeoutFixture()
+        let mark = fx.sched.mark()   // watermark до действия (см. B8-1)
+        fx.session.sendReaction(toNode: 12345, emoji: "👍", targetPacketID: 999)
+        pumpMain()
+        check(fx.session.reactionChips(convKey: "node:12345", targetPacketID: 999)
+            .first?.myStatus == .sending, "reaction timeout: «sending» до таймаута")
+
+        fx.sched.fireNewerThan(mark)   // фаерим 60-секундный таймаут реакции
+        pumpMain()
+        check(fx.session.reactionChips(convKey: "node:12345", targetPacketID: 999)
+            .first?.myStatus == .failed, "reaction timeout: 60 с без ACK → failed")
+
+        // Самоочистка: повторный фаер no-op (запись реестра снята)
+        fx.sched.fireNewerThan(mark)
+        pumpMain()
+        check(fx.session.reactionChips(convKey: "node:12345", targetPacketID: 999)
+            .first?.myStatus == .failed, "reaction timeout: самоочистка — повторный фаер no-op")
+    }
+}
+runTest("0.15.0: таймаут ACK реакции (ManualScheduler) — 60 с → failed (S6 follow-up)") {
+    testReactionAckTimeoutManualScheduler()
+}
+
+/// 0.15.0: ACK гасит таймаут реакции — статус delivered, фаер таймаута
+/// no-op. packet_id реакции сессия назначает случайно — берём его из
+/// закодированного ToRadio (декод SwiftProtobuf, как testReplyCodecRoundTrip).
+func testReactionAckCancelsTimeout() {
+    MainActor.assumeIsolated {
+        let fx = makeTimeoutFixture()
+        let mark = fx.sched.mark()
+        fx.session.sendReaction(toNode: 12345, emoji: "👍", targetPacketID: 999)
+        pumpMain()
+        guard let sent = fx.ble.sent.last,
+              let toRadio = try? ToRadio(serializedBytes: [UInt8](sent)),
+              case let .some(.packet(pkt))? = toRadio.payloadVariant else {
+            failures.append("reaction ACK: не декодировался отправленный ToRadio")
+            return
+        }
+        // Routing ACK (пустой Routing — без error reason), request_id = packet_id реакции
+        do {
+            var data = DataMessage()
+            data.portnum = .routingApp
+            data.requestID = pkt.id
+            data.payload = try Routing().serializedData()
+            var ackPkt = MeshPacket()
+            ackPkt.id = UInt32.random(in: 1...UInt32.max)
+            ackPkt.from = 12345
+            ackPkt.to = fx.session.myNodeNum
+            ackPkt.decoded = data
+            var fr = FromRadio()
+            fr.payloadVariant = .packet(ackPkt)
+            fx.ble.emitFromRadio(try fr.serializedData())
+        } catch {
+            failures.append("reaction ACK: не закодировался ACK: \(error)")
+            return
+        }
+        pumpMain()
+        check(fx.session.reactionChips(convKey: "node:12345", targetPacketID: 999)
+            .first?.myStatus == .delivered, "reaction ACK: ACK пришёл → delivered")
+
+        // Таймаут отменён — фаер no-op (статус не меняется)
+        fx.sched.fireNewerThan(mark)
+        pumpMain()
+        check(fx.session.reactionChips(convKey: "node:12345", targetPacketID: 999)
+            .first?.myStatus == .delivered, "reaction ACK: отменённый таймаут — no-op")
+    }
+}
+runTest("0.15.0: ACK реакции гасит таймаут (delivered, без failed)") {
+    testReactionAckCancelsTimeout()
+}
+
+/// 0.15.0: обрыв соединения гасит таймаут реакции через общий реестр
+/// (failPendingOnDisconnect отменяет весь ackTimeoutTasks): реакция failed
+/// «разорвано до ACK», фаер таймаута — no-op.
+func testDisconnectCancelsReactionTimeout() {
+    MainActor.assumeIsolated {
+        let fx = makeTimeoutFixture()
+        let mark = fx.sched.mark()
+        fx.session.sendReaction(toNode: 12345, emoji: "👍", targetPacketID: 999)
+        pumpMain()
+        fx.ble.emitConnection(false)   // обрыв → failPendingOnDisconnect
+        pumpMain()
+        check(fx.session.reactionChips(convKey: "node:12345", targetPacketID: 999)
+            .first?.myStatus == .failed, "reaction disconnect: обрыв → failed")
+        // Таймаут отменён — фаер no-op (статус не меняется)
+        fx.sched.fireNewerThan(mark)
+        pumpMain()
+        check(fx.session.reactionChips(convKey: "node:12345", targetPacketID: 999)
+            .first?.myStatus == .failed, "reaction disconnect: отменённый таймаут — no-op")
+    }
+}
+runTest("0.15.0: обрыв гасит таймаут реакции (failPendingOnDisconnect)") {
+    testDisconnectCancelsReactionTimeout()
+}
+
+/// 0.15.0 §3: персист офлайн-очереди (схема v6) — round-trip
+/// addOfflineSend → load (новый экземпляр на том же файле) →
+/// removeOfflineSends. BLOB (закодированный ToRadio) — побайтовый round-trip.
+func testChatStoreOfflineSendsPersistence() throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("meshctests-offline-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    let fileURL = tmpDir.appendingPathComponent("chats.json")
+    let store = ChatStore(fileURL: fileURL)
+    let rec1 = ChatStore.OfflineSendRecord(
+        packetID: 111, convKind: "node", convID: 12345, needsAck: true,
+        portnum: 1, data: Data([0x0a, 0x05, 0x08, 0x01, 0x10, 0x02]),
+        queueNote: "заметка 1", ts: 1000)
+    let rec2 = ChatStore.OfflineSendRecord(
+        packetID: 222, convKind: "chan", convID: 2, needsAck: false,
+        portnum: 1, data: Data([0x0a, 0x03, 0x08, 0x02]),
+        queueNote: "заметка 2", ts: 1001)
+    store.addOfflineSend(rec1)
+    store.addOfflineSend(rec2)
+    // Новый экземпляр на том же файле — «рестарт приложения»
+    let loaded = ChatStore(fileURL: fileURL).load()
+    check(loaded.offlineSends.count == 2, "offline persist: 2 записи после рестарта")
+    check(loaded.offlineSends[0].packetID == 111, "offline persist: порядок вставки")
+    check(loaded.offlineSends[0].convKind == "node", "offline persist: conv_kind node")
+    check(loaded.offlineSends[0].convID == 12345, "offline persist: conv_id")
+    check(loaded.offlineSends[0].needsAck == true, "offline persist: needs_ack")
+    check(loaded.offlineSends[0].data == rec1.data, "offline persist: BLOB round-trip")
+    check(loaded.offlineSends[0].queueNote == "заметка 1", "offline persist: queue_note")
+    check(loaded.offlineSends[1].convKind == "chan", "offline persist: conv_kind chan")
+    // Удаление сброшенных записей (flushOfflineQueue)
+    ChatStore(fileURL: fileURL).removeOfflineSends([111])
+    let after = ChatStore(fileURL: fileURL).load()
+    check(after.offlineSends.count == 1 && after.offlineSends[0].packetID == 222,
+          "offline persist: removeOfflineSends — остаток")
+}
+runTest("0.15.0 §3: персист офлайн-очереди — round-trip + remove (schema v6)") {
+    try testChatStoreOfflineSendsPersistence()
+}
+
+/// 0.15.0 §3: восстановление офлайн-очереди при init сессии — вторая сессия
+/// с тем же стором видит очередь («sending» + ненулевой offlineQueueCount);
+/// при подключении flush обычным путём (пакет в транспорт, запись персиста
+/// удалена, pendingAcks + ACK-таймаут на личные).
+func testOfflineQueueRestoredAfterRestart() {
+    MainActor.assumeIsolated {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meshctests-offline-session-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let fileURL = tmpDir.appendingPathComponent("chats.json")
+        // Сессия 1: офлайн — sendText встаёт в очередь (персистится сразу)
+        let store1 = ChatStore(fileURL: fileURL)
+        let ble1 = FakeTransport()
+        let session1 = MeshSession(store: store1, ble: ble1)
+        session1.sendText(to: 12345, text: "офлайн сообщение")
+        pumpMain()
+        check(session1.offlineQueueCount == 1, "offline restore: очередь 1 в офлайне")
+        check(session1.conversations[12345]?.last?.status == .sending,
+              "offline restore: статус sending в архиве")
+        let queuedPacketID = session1.conversations[12345]?.last?.packetID ?? 0
+        store1.flushNow()   // архив (debounce) — в БД до «рестарта»
+        check(store1.load().offlineSends.count == 1, "offline restore: запись персистится")
+        // «Рестарт»: сессия 2 на том же сторе
+        let store2 = ChatStore(fileURL: fileURL)
+        let ble2 = FakeTransport()
+        let session2 = MeshSession(store: store2, ble: ble2)
+        pumpMain()
+        check(session2.offlineQueueCount == 1, "offline restore: очередь восстановлена при init")
+        check(session2.conversations[12345]?.last?.status == .sending,
+              "offline restore: сообщение восстановлено из архива")
+        // Подключение — flush: want_config + пакет очереди в транспорт
+        ble2.emitConnection(true)
+        pumpMain()
+        check(ble2.sent.count == 2, "offline restore: flush при подключении — пакет отправлен")
+        check(session2.offlineQueueCount == 0, "offline restore: очередь пуста после flush")
+        check(store2.load().offlineSends.isEmpty, "offline restore: запись персиста удалена")
+        // Закодированный пакет — то же сообщение (адрес/portnum/packet_id)
+        guard ble2.sent.count == 2,
+              let toRadio = try? ToRadio(serializedBytes: [UInt8](ble2.sent[1])),
+              case let .some(.packet(pkt))? = toRadio.payloadVariant else {
+            failures.append("offline restore: flush-пакет не декодировался")
+            return
+        }
+        check(pkt.to == 12345, "offline restore: flush — адрес верный")
+        check(pkt.decoded.portnum == .textMessageApp, "offline restore: flush — TEXT portnum")
+        check(pkt.id == queuedPacketID, "offline restore: flush — packet_id очереди")
+    }
+}
+runTest("0.15.0 §3: очередь восстановлена после рестарта + flush при подключении") {
+    testOfflineQueueRestoredAfterRestart()
+}
+
+/// 0.15.0 §2: NodeActivity — векторы паритета почасовых корзин и
+/// плюрализации (Android NodeActivityTest.kt, 1:1).
+func testNodeActivityParityVectors() {
+    let now: Int64 = 1_700_000_000
+    func ev(_ ts: Int64) -> ChatStore.HeardEvent {
+        ChatStore.HeardEvent(nodeNum: 7, tsSec: ts, rssi: nil, snr: nil)
+    }
+    // Пусто — 24 нуля
+    check(NodeActivity.hourlyBuckets(events: [], now: now) == [Int](repeating: 0, count: 24),
+          "node activity: пусто — 24 нуля")
+    // Внутри окна: текущий час / 5 ч назад / граница окна (включительно)
+    let buckets = NodeActivity.hourlyBuckets(events: [
+        ev(now - 3600), ev(now - 3600), ev(now - 5 * 3600), ev(now - 86400),
+    ], now: now)
+    check(buckets.count == 24, "node activity: 24 корзины")
+    check(buckets[23] == 2, "node activity: текущий час — 2")
+    check(buckets[19] == 1, "node activity: 5 ч назад — корзина 19")
+    check(buckets[0] == 1, "node activity: граница окна (включительно) — корзина 0")
+    check(buckets.reduce(0, +) == 4, "node activity: сумма внутри окна")
+    // Старше окна — не считается
+    let old = NodeActivity.hourlyBuckets(events: [ev(now - 86400 - 1)], now: now)
+    check(old.reduce(0, +) == 0, "node activity: старше окна — не считается")
+    // Параметр hours
+    let two = NodeActivity.hourlyBuckets(events: [ev(now - 3600), ev(now - 7200), ev(now - 7201)],
+                                         now: now, hours: 2)
+    check(two == [1, 1], "node activity: hours=2 — корзины")
+    // Плюрализация (1 событие / 2 события / 5 событий; 11-14 — событий)
+    check(NodeActivity.eventsPlural(0) == "событий", "plural: 0 событий")
+    check(NodeActivity.eventsPlural(1) == "событие", "plural: 1 событие")
+    check(NodeActivity.eventsPlural(2) == "события", "plural: 2 события")
+    check(NodeActivity.eventsPlural(5) == "событий", "plural: 5 событий")
+    check(NodeActivity.eventsPlural(11) == "событий", "plural: 11 событий")
+    check(NodeActivity.eventsPlural(12) == "событий", "plural: 12 событий")
+    check(NodeActivity.eventsPlural(21) == "событие", "plural: 21 событие")
+    check(NodeActivity.eventsPlural(22) == "события", "plural: 22 события")
+    check(NodeActivity.eventsPlural(25) == "событий", "plural: 25 событий")
+    check(NodeActivity.eventsPlural(100) == "событий", "plural: 100 событий")
+    check(NodeActivity.eventsPlural(101) == "событие", "plural: 101 событие")
+    check(NodeActivity.eventsPlural(111) == "событий", "plural: 111 событий")
+    // 112 = сто двенадцать СОБЫТИЙ (правило 11-14 смотрит на две последние
+    // цифры: 12 — teen → genitive plural); 122 = сто двадцать два события
+    check(NodeActivity.eventsPlural(112) == "событий", "plural: 112 событий (teen)")
+    check(NodeActivity.eventsPlural(122) == "события", "plural: 122 события")
+}
+runTest("0.15.0 §2: NodeActivity — почасовые корзины + плюрализация (векторы паритета)") {
+    testNodeActivityParityVectors()
+}
+
+/// 0.15.0 §4: TelemetryTrends — векторы паритета серий и форматирования
+/// (Android TelemetryTrendsTest.kt, 1:1).
+func testTelemetryTrendsParityVectors() {
+    func s(_ ts: UInt32, battery: UInt32? = nil, voltage: Double? = nil,
+           temperature: Double? = nil) -> ChatStore.TelemetrySample {
+        var sample = ChatStore.TelemetrySample(nodeNum: 7, ts: ts, kind: 1)
+        sample.battery = battery
+        sample.voltage = voltage
+        sample.temperature = temperature
+        return sample
+    }
+    // Пусто — пустые серии (секция скрывается)
+    let empty = TelemetryTrends.series(samples: [])
+    check(empty.battery.isEmpty && empty.voltage.isEmpty && empty.temperature.isEmpty,
+          "trends: пусто — пустые серии")
+    // Вход свежие-первыми → серии старая→новая; поля без данных пропущены
+    let series = TelemetryTrends.series(samples: [
+        s(300, battery: 80, temperature: 21.0),
+        s(200, battery: 85, voltage: 4.1),
+        s(100, voltage: 4.2, temperature: 20.5),
+    ])
+    check(series.battery.map { $0.ts } == [200, 300], "trends: батарея — сортировка по ts")
+    check(series.battery.map { $0.value } == [85.0, 80.0], "trends: батарея — значения")
+    check(series.voltage.map { $0.ts } == [100, 200], "trends: напряжение — ts")
+    check(series.temperature.map { $0.value } == [20.5, 21.0], "trends: температура — значения")
+    // Форматирование (паритет строк на обеих платформах)
+    check(TelemetryTrends.formatBattery(87.0) == "87%", "trends fmt: батарея")
+    check(TelemetryTrends.formatVoltage(4.05) == "4.05 V", "trends fmt: напряжение")
+    check(TelemetryTrends.formatTemperature(23.46) == "23.5 °C", "trends fmt: температура")
+}
+runTest("0.15.0 §4: TelemetryTrends — серии + форматирование (векторы паритета)") {
+    testTelemetryTrendsParityVectors()
+}
+
 // ---- 0.13.0 §1: PSK-аудит — векторы паритета с Android PskAuditTest ----
 func testPskAudit() {
     func vector(_ psk: Data, _ expected: PskAudit, _ expectWarning: Bool, _ what: String) {

@@ -1182,6 +1182,154 @@ class SessionPipelineTest {
         assertEquals(MessageStatus.Delivered, session.conversation(1234u)[0].status)
     }
 
+    // ---- 0.15.0: таймаут ACK реакции (follow-up S6 из 0.10.1 п.1.7) ----
+    // Личная реакция не висит «⏳» навсегда: нет ACK/NAK за 60 с → Failed
+    // («нет подтверждения доставки»). Broadcast-реакции не ждут ACK по
+    // политике (оптимистично Delivered, без регистрации в reactionPackets) —
+    // паритет с macOS sendReactionPacket. ManualScheduler фаерит таймаут
+    // вручную; зеркала macOS testReactionAck*ManualScheduler.
+
+    @Test
+    fun testReactionAckTimeoutMarksFailed() {
+        val sched = ManualScheduler()
+        val sent = mutableListOf<ByteArray>()
+        val session = MeshSession(
+            transport = MeshSession.Transport { sent.add(it) },
+            store = null,
+            scheduler = sched,
+            rateClock = { 0L },
+        )
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        val mark = sched.mark()
+        session.sendReaction(1234u, "👍", 999u)
+        assertEquals(MessageStatus.Sending,
+            session.reactionChips("node:1234", 999u).first().myStatus)
+        // ACK не пришёл → таймаут помечает реакцию Failed
+        sched.fireNewerThan(mark)
+        assertEquals(MessageStatus.Failed,
+            session.reactionChips("node:1234", 999u).first().myStatus)
+    }
+
+    @Test
+    fun testReactionAckCancelsTimeout() {
+        val sched = ManualScheduler()
+        val sent = mutableListOf<ByteArray>()
+        val session = MeshSession(
+            transport = MeshSession.Transport { sent.add(it) },
+            store = null,
+            scheduler = sched,
+            rateClock = { 0L },
+        )
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        val mark = sched.mark()
+        sent.clear()   // want_config_id setup'а не считаем
+        session.sendReaction(1234u, "👍", 999u)
+        // packet_id реакции сессия назначает случайно — из закодированного
+        // ToRadio (локальный sent: decodeSentPacket ссылается на классовое
+        // поле — здесь инлайн-декод)
+        assertEquals(1, sent.size)
+        val pktJson = MeshCBridge.nativeDecodeFromRadio(wrapToRadioAsFromRadio(sent[0]))
+        assertNotNull(pktJson)
+        val pktID = (MeshEventParser.parse(pktJson!!) as MeshEvent.MeshPacketEvent).id
+        session.handleFromRadioBytes(routingPacket(requestID = pktID, errorReason = null, from = 1234u))
+        assertEquals(MessageStatus.Delivered,
+            session.reactionChips("node:1234", 999u).first().myStatus)
+        // Таймаут отменён — фаерим: доставленная реакция остаётся Delivered
+        sched.fireNewerThan(mark)
+        assertEquals(MessageStatus.Delivered,
+            session.reactionChips("node:1234", 999u).first().myStatus)
+    }
+
+    @Test
+    fun testDisconnectCancelsReactionTimeout() {
+        val sched = ManualScheduler()
+        val sent = mutableListOf<ByteArray>()
+        val session = MeshSession(
+            transport = MeshSession.Transport { sent.add(it) },
+            store = null,
+            scheduler = sched,
+            rateClock = { 0L },
+        )
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        val mark = sched.mark()
+        session.sendReaction(1234u, "👍", 999u)
+        session.handleConnectionChanged(false)   // обрыв → failPendingOnDisconnect
+        assertEquals(MessageStatus.Failed,
+            session.reactionChips("node:1234", 999u).first().myStatus)
+        // Таймаут отменён (общий реестр ackTimeouts) — фаер no-op
+        sched.fireNewerThan(mark)
+        assertEquals(MessageStatus.Failed,
+            session.reactionChips("node:1234", 999u).first().myStatus)
+    }
+
+    @Test
+    fun testBroadcastReactionNoAckWait() {
+        // 0.15.0 паритет: канальная реакция не ждёт ACK — оптимистично
+        // Delivered; обрыв НЕ помечает её Failed (не в reactionPackets —
+        // подтверждения от всех нод затопили бы канал, та же политика,
+        // что у текста/позиции канала; паритет с macOS)
+        val sched = ManualScheduler()
+        val sent = mutableListOf<ByteArray>()
+        val session = MeshSession(
+            transport = MeshSession.Transport { sent.add(it) },
+            store = null,
+            scheduler = sched,
+            rateClock = { 0L },
+        )
+        session.handleConnectionChanged(true)
+        session.handleFromRadioBytes(myInfoPacket(7u))
+        sched.mark()
+        session.sendReaction(2, "❤", 999u)   // channelIndex 2 — broadcast
+        assertEquals(MessageStatus.Delivered,
+            session.reactionChips("chan:2", 999u).first().myStatus)
+        session.handleConnectionChanged(false)
+        assertEquals(MessageStatus.Delivered,
+            session.reactionChips("chan:2", 999u).first().myStatus)
+    }
+
+    @Test
+    fun testOfflineQueueRestoredAfterRestart() {
+        // 0.15.0 §3: персист офлайн-очереди — вторая сессия с тем же стором
+        // видит очередь после «рестарта» («sending» + offlineQueueCount);
+        // при подключении flush обычным путём, запись персиста удалена
+        // (паритет с macOS testOfflineQueueRestoredAfterRestart)
+        val storeFile = File.createTempFile("meshclient-offline-test", ".json")
+        storeFile.deleteOnExit()
+        val store = jdbcChatStore(storeFile)
+        val sent1 = mutableListOf<ByteArray>()
+        val session1 = MeshSession(
+            transport = MeshSession.Transport { sent1.add(it) },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        // Офлайн: sendText встаёт в очередь (персистится сразу)
+        session1.sendText(1234u, "офлайн сообщение")
+        assertEquals(1, session1.offlineQueueCount)
+        assertEquals(MessageStatus.Sending, session1.conversation(1234u)[0].status)
+        store.flushPending()   // архив (debounce) — в БД до «рестарта»
+        assertEquals(1, store.load().offlineSends.size)
+
+        // «Рестарт»: сессия 2 на том же сторе
+        val sent2 = mutableListOf<ByteArray>()
+        val session2 = MeshSession(
+            transport = MeshSession.Transport { sent2.add(it) },
+            store = store,
+            scheduler = noOpScheduler,
+        )
+        assertEquals(1, session2.offlineQueueCount)
+        assertEquals(MessageStatus.Sending, session2.conversation(1234u)[0].status)
+
+        // Подключение — flush: пакет очереди ушёл в транспорт
+        session2.handleConnectionChanged(true)
+        assertEquals(0, session2.offlineQueueCount)
+        assertTrue(sent2.isNotEmpty())
+        // Запись персиста удалена после flush
+        assertEquals(0, store.load().offlineSends.size)
+    }
+
     @Test
     fun testOversizedTextRejected() {
         // Валидация длины (живая находка 2026-12-23): oversized-пакет (>~215 байт

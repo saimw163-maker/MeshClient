@@ -273,6 +273,9 @@ class MeshSession(
     private data class OfflineSend(
         val packetID: UInt,
         val nodeNum: UInt,
+        /** Канал для текста канала (-1 — личный) — 0.15.0 §3: персист
+         *  очереди (conv_id в таблице offline_sends) */
+        val channelIndex: Int,
         val needsAck: Boolean,
         val portnum: UInt,
         val data: ByteArray,
@@ -370,6 +373,27 @@ class MeshSession(
                 // список каналов доступен до подключения; при подключении
                 // очищается (новый дамп — паритет с nodes)
                 archive.channelInfos?.let { channels.putAll(it) }
+                // Офлайн-очередь отправки (0.15.0 §3): переживает рестарт
+                // приложения — восстанавливаем из архива (без I/O в init:
+                // preloadedArchive уже содержит очередь); при подключении
+                // flush обычным путём (rate gate S9; личный текст —
+                // pendingAcks + ACK-таймаут). Статусы сообщений уже в архиве
+                if (archive.offlineSends.isNotEmpty()) {
+                    archive.offlineSends.forEach { rec ->
+                        offlineSends.add(OfflineSend(
+                            packetID = rec.packetID,
+                            nodeNum = if (rec.convKind == "node") rec.convID.toUInt() else 0u,
+                            channelIndex = if (rec.convKind == "chan") rec.convID.toInt() else -1,
+                            needsAck = rec.needsAck,
+                            portnum = rec.portnum,
+                            data = rec.data,
+                            queueNote = rec.queueNote,
+                        ))
+                    }
+                    offlineQueueCount = offlineSends.size
+                    statusText = "В очереди: $offlineQueueCount сообщ. (после перезапуска) — отправлю при подключении"
+                    Diagnostics.log("offline: очередь восстановлена — $offlineQueueCount [MeshC]")
+                }
             }
         }
     }
@@ -1066,6 +1090,16 @@ class MeshSession(
         store?.addHeardEvent(nodeNum, nowSec)
     }
 
+    /** Heard-события ноды (0.15.0 §2 — UI «активность нод»): свежие первыми
+     *  (порт macOS MeshSession.heardEvents) */
+    fun heardEvents(nodeNum: UInt, limit: Int = 100): List<ChatStore.HeardEvent> =
+        store?.heardEvents(nodeNum, limit) ?: emptyList()
+
+    /** Сэмплы телеметрии ноды (0.15.0 §4 — UI «Тренды»): свежие первыми
+     *  (порт macOS MeshSession.telemetrySamples) */
+    fun telemetrySamples(nodeNum: UInt, limit: Int = 500): List<ChatStore.TelemetrySample> =
+        store?.telemetrySamples(nodeNum, limit) ?: emptyList()
+
     private fun handlePacketEvent(pkt: MeshEvent.MeshPacketEvent) {
         // S3: любой входящий пакет обновляет lastHeard известной ноды —
         // индикаторы «в эфире»/«слышу за час» и алерт «не слышна N часов»
@@ -1128,6 +1162,7 @@ class MeshSession(
                 // Доставка моей реакции
                 reactionPackets[requestID]?.let { (convKey, targetID) ->
                     reactionPackets.remove(requestID)
+                    cancelAckTimeout(requestID)   // 0.15.0: ACK/NAK гасит таймаут реакции
                     val status = if (errorReason != null && errorReason != 0)
                         MessageStatus.Failed else MessageStatus.Delivered
                     updateReactionStatus(convKey, targetID, requestID, status)
@@ -2005,7 +2040,8 @@ class MeshSession(
             // статус уже «доставлено» (рация не подтверждает эхом)
             if (!isSelf) {
                 enqueueOfflineSend(OfflineSend(
-                    packetID = packetID, nodeNum = nodeNum, needsAck = true,
+                    packetID = packetID, nodeNum = nodeNum, channelIndex = -1,
+                    needsAck = true,
                     portnum = MeshEventParser.PORT_TEXT_MESSAGE, data = encoded,
                     queueNote = "Сообщение в очереди — рация ограничивает частую отправку",
                 ))
@@ -2065,7 +2101,8 @@ class MeshSession(
             // Офлайн-очередь (0.13.0 §2): broadcast — статус «доставлено»
             // (ACK нет), но пакет отправится при подключении
             enqueueOfflineSend(OfflineSend(
-                packetID = packetID, nodeNum = 0u, needsAck = false,
+                packetID = packetID, nodeNum = 0u, channelIndex = channelIndex,
+                needsAck = false,
                 portnum = MeshEventParser.PORT_TEXT_MESSAGE, data = encoded,
                 queueNote = "Сообщение канала в очереди — рация ограничивает частую отправку",
             ))
@@ -2087,6 +2124,18 @@ class MeshSession(
             offlineSends.add(item)
             offlineQueueCount = offlineSends.size
             statusText = "В очереди: $offlineQueueCount сообщ. (офлайн) — отправлю при подключении"
+            // 0.15.0 §3: персист — сообщение переживает рестарт приложения
+            store?.addOfflineSend(ChatStore.OfflineSendRecord(
+                packetID = item.packetID,
+                convKind = if (item.needsAck) "node" else "chan",
+                convID = if (item.needsAck) item.nodeNum.toLong()
+                    else item.channelIndex.toLong().coerceAtLeast(0L),
+                needsAck = item.needsAck,
+                portnum = item.portnum,
+                data = item.data,
+                queueNote = item.queueNote,
+                ts = System.currentTimeMillis() / 1000,
+            ))
             Diagnostics.log("offline: отправка в очереди (размер $offlineQueueCount) [MeshC]")
         }
     }
@@ -2101,6 +2150,8 @@ class MeshSession(
             val items = offlineSends.toList()
             offlineSends.clear()
             offlineQueueCount = 0
+            // 0.15.0 §3: сброшенные записи удаляются из персиста
+            store?.removeOfflineSends(items.map { it.packetID })
             Diagnostics.log("offline: сброс очереди — ${items.size} отправ. [MeshC]")
             for (item in items) {
                 if (item.needsAck) {
@@ -2341,20 +2392,36 @@ class MeshSession(
         val trimmed = emoji.trim()
         if (trimmed.isEmpty()) return
         val packetID = randomPacketID()
+        // 0.15.0 паритет (macOS sendReactionPacket): канальные broadcast-реакции
+        // — без ACK (подтверждения от всех нод затопили бы канал — та же политика,
+        // что у текста/позиции канала); личные реакции — с ACK (отслеживаем
+        // доставку, таймаут 60 с). Hop limit — из настройки рации (паттерн
+        // sendText; раньше был зашит 3 — уже, чем настраивает рация)
+        val isBroadcast = toAddr == MeshEventParser.BROADCAST_ADDR.toInt()
+        val cfgHop = loraInfo?.hopLimit ?: 0u
+        val hopLimit = if (cfgHop > 0u) cfgHop else 7u
         val encoded = MeshCBridge.nativeEncodeTextMessage(
             packetID.toInt(), toAddr, channel,
             trimmed.toByteArray(Charsets.UTF_8),
-            true, 3, targetPacketID.toInt(), 1, // emojiFlag=1 — tapback
+            !isBroadcast, hopLimit.toInt(), targetPacketID.toInt(), 1, // emojiFlag=1 — tapback
         )
         if (encoded == null) {
             lastError = "MeshC: ошибка кодирования реакции"
             return
         }
-        reactionPackets[packetID] = convKey to targetPacketID
-        // Оптимистично добавляем свою реакцию
+        // Реестр и реакция — ДО отправки (0.15.0: broadcast не регистрируется —
+        // ACK не ждёт; паритет с macOS)
+        if (!isBroadcast) {
+            reactionPackets[packetID] = convKey to targetPacketID
+            // 0.15.0 (follow-up S6 из 0.10.1 п.1.7): личная реакция ждёт ACK —
+            // таймаут 60 с (симметрично sendText)
+            scheduleReactionAckTimeout(packetID, convKey, targetPacketID)
+        }
+        // Broadcast-реакция оптимистично «доставлено» (ACK не ждём);
+        // личная — «⏳» до ACK/NAK (паритет с macOS)
         addReaction(convKey, targetPacketID,
             Reaction(emoji = trimmed, fromNode = myNodeNum, packetID = packetID,
-                status = MessageStatus.Sending))
+                status = if (isBroadcast) MessageStatus.Delivered else MessageStatus.Sending))
         sendWithRateLimit(encoded, MeshEventParser.PORT_TEXT_MESSAGE,
             "Реакция в очереди — рация ограничивает частую отправку")
         Diagnostics.log("reaction: send $trimmed → target $targetPacketID ($convKey)")
@@ -3526,6 +3593,27 @@ class MeshSession(
     private fun cancelAckTimeout(packetID: UInt) {
         ackTimeouts[packetID]?.invoke()
         ackTimeouts.remove(packetID)
+    }
+
+    /** Запланировать таймаут ACK для ЛИЧНОЙ реакции (0.15.0, follow-up S6 из
+        0.10.1 п.1.7): если ACK/NAK не пришёл за ACK_TIMEOUT_MS — Failed
+        («нет подтверждения доставки»). Тот же шаблон, что у scheduleAckTimeout:
+        самоочистка через реестр reactionPackets (ACK/обрыв уже сняли запись —
+        молча выходим); общий реестр ackTimeouts — обрыв гасит весь реестр
+        (failPendingOnDisconnect). Broadcast-реакции таймаут не получают
+        (ACK не ждут по политике — паритет с macOS scheduleReactionAckTimeout). */
+    private fun scheduleReactionAckTimeout(packetID: UInt, convKey: String, targetPacketID: UInt) {
+        ackTimeouts[packetID]?.invoke()
+        ackTimeouts[packetID] = scheduler.schedule(ACK_TIMEOUT_MS) {
+            synchronized(this) {
+                ackTimeouts.remove(packetID)
+                if (reactionPackets[packetID] != null) {
+                    reactionPackets.remove(packetID)
+                    updateReactionStatus(convKey, targetPacketID, packetID, MessageStatus.Failed)
+                    Diagnostics.log("reaction-timeout: реакция $packetID ($convKey) — нет подтверждения, failed [MeshC]")
+                }
+            }
+        }
     }
 
     private fun updateMessageStatus(packetID: UInt, nodeNum: UInt,

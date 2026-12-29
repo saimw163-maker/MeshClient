@@ -1,5 +1,6 @@
 package org.meshtastic.meshclient
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -488,5 +489,37 @@ class ChatStoreTest {
         store.save(archive2)
         val loaded = jdbcChatStore(file).load()
         assertEquals("Samara", loaded.channelInfos?.get(0)?.name)
+    }
+
+    @Test
+    fun testOfflineSendsPersistence() {
+        // 0.15.0 §3: персист офлайн-очереди (схема v6) — round-trip
+        // addOfflineSend → load → removeOfflineSends; BLOB (закодированный
+        // ToRadio) — побайтовый round-trip (паритет с macOS
+        // testChatStoreOfflineSendsPersistence)
+        val file = File(tempDir.root, "chats.json")
+        val store = jdbcChatStore(file)
+        val data1 = byteArrayOf(0x0a, 0x05, 0x08, 0x01, 0x10, 0x02)
+        store.addOfflineSend(ChatStore.OfflineSendRecord(
+            packetID = 111u, convKind = "node", convID = 12345L, needsAck = true,
+            portnum = 1u, data = data1, queueNote = "заметка 1", ts = 1000L))
+        store.addOfflineSend(ChatStore.OfflineSendRecord(
+            packetID = 222u, convKind = "chan", convID = 2L, needsAck = false,
+            portnum = 1u, data = byteArrayOf(0x0a, 0x03, 0x08, 0x02),
+            queueNote = "заметка 2", ts = 1001L))
+        val loaded = store.load()
+        assertEquals(2, loaded.offlineSends.size)
+        assertEquals(111u, loaded.offlineSends[0].packetID)
+        assertEquals("node", loaded.offlineSends[0].convKind)
+        assertEquals(12345L, loaded.offlineSends[0].convID)
+        assertTrue(loaded.offlineSends[0].needsAck)
+        assertArrayEquals(data1, loaded.offlineSends[0].data)
+        assertEquals("заметка 1", loaded.offlineSends[0].queueNote)
+        assertEquals("chan", loaded.offlineSends[1].convKind)
+        // Удаление сброшенных записей (flushOfflineQueue)
+        store.removeOfflineSends(listOf(111u))
+        val after = store.load()
+        assertEquals(1, after.offlineSends.size)
+        assertEquals(222u, after.offlineSends[0].packetID)
     }
 }
