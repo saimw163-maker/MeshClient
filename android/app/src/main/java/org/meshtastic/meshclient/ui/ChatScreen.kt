@@ -80,6 +80,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import org.meshtastic.meshclient.BuildConfig
 import org.meshtastic.meshclient.ChatExport
 import org.meshtastic.meshclient.ChatMessage
 import org.meshtastic.meshclient.Diagnostics
@@ -353,7 +354,13 @@ private fun ChatScreenScaffold(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                // «MeshClient <версия>» — постоянно (паритет заголовка окна
+                // macOS; раньше шапка чата прятала версию); за ней — нод/канал,
+                // где находишься (0.15.0 UI)
+                title = {
+                    Text("MeshClient ${BuildConfig.VERSION_NAME} · $title",
+                         maxLines = 1, overflow = TextOverflow.Ellipsis)
+                },
                 navigationIcon = {
                     IconButton(onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, "Назад")

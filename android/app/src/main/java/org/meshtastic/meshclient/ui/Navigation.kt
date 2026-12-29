@@ -50,7 +50,9 @@ private sealed class ChatScreen {
     data class Group(val channelIndex: Int) : ChatScreen()
 }
 
-private enum class Tab { Nodes, Channels, Map, Settings }
+private enum class Tab(val label: String) {
+    Nodes("Узлы"), Channels("Каналы"), Map("Карта"), Settings("Настройки"),
+}
 
 /**
  * Корневой экран: нижняя навигация (Узлы/Каналы/Карта/Настройки) +
@@ -196,7 +198,10 @@ fun MeshClientApp() {
         // скрыт (NoActionBar-тема) — у чатов своя шапка с именем ноды.
         topBar = {
             TopAppBar(
-                title = { Text("MeshClient ${BuildConfig.VERSION_NAME}") },
+                // «MeshClient <версия>» — постоянно (паритет заголовка окна
+                // macOS, видимого на любом экране); за ней — раздел, где
+                // находишься (0.15.0 UI: версия + навигация в одном заголовке)
+                title = { Text("MeshClient ${BuildConfig.VERSION_NAME} · ${tab.label}") },
                 actions = {
                     ownerName?.let { name ->
                         // Заголовок «MeshClient» рендерится стилем titleTextStyle
@@ -226,25 +231,25 @@ fun MeshClientApp() {
                     selected = tab == Tab.Nodes,
                     onClick = { tab = Tab.Nodes },
                     icon = { Icon(Icons.Default.Face, "Узлы") },
-                    label = { Text("Узлы") },
+                    label = { Text(Tab.Nodes.label) },
                 )
                 NavigationBarItem(
                     selected = tab == Tab.Channels,
                     onClick = { tab = Tab.Channels },
                     icon = { Icon(Icons.Default.List, "Каналы") },
-                    label = { Text("Каналы") },
+                    label = { Text(Tab.Channels.label) },
                 )
                 NavigationBarItem(
                     selected = tab == Tab.Map,
                     onClick = { tab = Tab.Map },
                     icon = { Icon(Icons.Default.Place, "Карта") },
-                    label = { Text("Карта") },
+                    label = { Text(Tab.Map.label) },
                 )
                 NavigationBarItem(
                     selected = tab == Tab.Settings,
                     onClick = { tab = Tab.Settings },
                     icon = { Icon(Icons.Default.Settings, "Настройки") },
-                    label = { Text("Настройки") },
+                    label = { Text(Tab.Settings.label) },
                 )
             }
         },
