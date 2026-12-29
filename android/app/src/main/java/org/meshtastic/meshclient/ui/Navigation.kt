@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Place
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -38,8 +39,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import org.meshtastic.meshclient.BuildConfig
 import org.meshtastic.meshclient.Diagnostics
 import org.meshtastic.meshclient.MeshtasticService
@@ -146,6 +150,13 @@ fun MeshClientApp() {
 
     // Сервис ещё поднимается
     if (MeshtasticService.instance == null) {
+        // 0.15.1: разрешения не выданы — сервис не стартует (гейт Android
+        // 14+): объясняем и даём путь восстановления (находка 29.12,
+        // Samsung M55 / Android 16 — бесконечный экран загрузки без
+        // подсказки). Выдача из системных настроек → возврат в приложение
+        // → onResume запускает сервис (гейт MainActivity).
+        val context = LocalContext.current
+        val permsDenied = !org.meshtastic.meshclient.blePermissionsGranted(context)
         // Локальная анимация точек: живой экран загрузки, пока сервис стартует
         // (не зависит от тика сервиса — его poll ещё не запущен).
         var dots by remember { mutableStateOf(1) }
@@ -159,13 +170,36 @@ fun MeshClientApp() {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
+                modifier = Modifier.padding(horizontal = 32.dp),
             ) {
-                CircularProgressIndicator()
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    "Запуск BLE-сервиса${".".repeat(dots)}",
-                    color = androidx.compose.material3.MaterialTheme.colorScheme.secondary,
-                )
+                if (permsDenied) {
+                    Text(
+                        "Bluetooth-разрешения не выданы",
+                        color = MaterialTheme.colorScheme.onSurface,
+                        fontWeight = FontWeight.Medium,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Без них приложение не может подключиться к рации. " +
+                            "Выдайте разрешения Bluetooth в настройках — " +
+                            "после возвращения в приложение сервис запустится сам.",
+                        color = MaterialTheme.colorScheme.secondary,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(16.dp))
+                    Button(onClick = { org.meshtastic.meshclient.openAppSettings(context) }) {
+                        Text("Открыть настройки")
+                    }
+                } else {
+                    CircularProgressIndicator()
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "Запуск BLE-сервиса${".".repeat(dots)}",
+                        color = androidx.compose.material3.MaterialTheme.colorScheme.secondary,
+                    )
+                }
             }
         }
         return
