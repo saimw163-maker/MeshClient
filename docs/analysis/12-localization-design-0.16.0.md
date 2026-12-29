@@ -53,10 +53,17 @@
 `<area>_<item>`, area-префиксы: `common_`, `chat_`, `group_chat_`,
 `node_card_`, `settings_`, `device_settings_`, `map_`, `alerts_`, `nav_`,
 `search_`, `canned_`, `channel_editor_`, `trace_`, `emoji_`, `position_`,
-`export_`, `session_` (задел под фазу 2). Ключи macOS-таблицы и Android-
-ресурсов **совпадают по имени** (конвенция; побайтовый паритет контрактов
-не требуется — паритет поведения и coverage). Общие концепты — общие ключи
+`export_`, `session_` (задел под фазу 2). Общие концепты — общие ключи
 (`common_cancel`, `common_delete`, …).
+
+**Итог v1 (29.12): ключи per-platform.** Два выноса шли параллельно, имена
+разошлись (macOS — 413 ключей в таблице L10n, Android — 351 ключ/локаль в
+strings.xml; пересекаются ~65). Решение: паритет-гейт v1 — **coverage +
+поведение** (полнота и одинаковый UI на одном языке), а не побайтовое
+совпадение имён; сведение ~630 имён — механический риск без продуктовой
+ценности (опциональный follow-up: генератор маппинга «концепт → macOS-ключ
+→ Android-ключ» для сопровождения переводов). Компилятор Android-сборки
+проверяет составы values/ ↔ values-en/ бесплатно.
 
 ## Верификация coverage
 
@@ -72,5 +79,12 @@
 - Локализация статусов/ошибок сессии: Android — инжектируемый resolver
   (`MeshSession(stringProvider)`, дефолт — ресурсы приложения, тесты —
   русская таблица-fallback); macOS — таблица `L10n` в core (тех же ключей
-  `session_*`); паритет — общие ключи.
+  `session_*`); паритет — общие ключи. Сюда же: тексты логики-слоя с
+  векторами паритета (Models-форматтеры, NodeActivity.eventsPlural,
+  TraceRoutePath.legend, PhoneGpsLocator, HardwareModelLabels) + плейралы.
 - Уведомления (Notifier) — те же ключи.
+- **HelpContent** (Markdown-справка, ~160 строк): в v1 не локализована —
+  документ-артефакт, зеркало `docs/HELP.md` + android assets/help.md; перевод —
+  контентная задача с паритетом трёх копий (ключ help_markdown или секции).
+- Android layout-балун (`map_node_balloon.xml`) локализован в v1
+  (`map_open_chat`) — layout не Compose, но строка user-visible.

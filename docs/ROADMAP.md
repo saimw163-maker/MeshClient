@@ -403,7 +403,7 @@ Android 100% / паритет 17/17 (включая 16/17 — офлайн-оч�
 |---|---|---|---|---|
 | 1 | **API пагинации истории** (остаток плана 1.0.0 п.2) ✅ 29.12 (обе платформы: macOS `9d08d34`+`c50ca33`, Android `3760108` — схема v7 msg_key + UNIQUE (идемпотентная миграция), окно 50/чат + курсорные страницы, инкрементальная запись INSERT OR REPLACE, явные удаления (deleteMessageRow/deleteConversationRows), полный экспорт allMessages, removeNode стирает строки чата; дубли доставки в ту же секунду схлопываются при миграции; MeshCTests 1 200 904 + Android 165/165 + паритет 17/17; чек-лист — `docs/analysis/11-live-checklist-0.16.0.md`) | Оконная выборка сообщений: read-API ChatStore обеих платформ (страницы по чату, индексированная выборка, курсор/offset); UI — догрузка старых сообщений в чате; поиск FTS5 и экспорт остаются полными выборками | ChatStore (обе платформы) + сессии + UI | S |
 | 2 | **MCP-сервер под D2** (follow-up 0.14.0) ✅ 29.12 (MCP 0.3.0: дефолт `chats.db.work`, read-only open_mode=1 + query_only + busy_timeout, msg_key условно под v7, полные выборки get_messages; аудит SQL против v1–v7; `docs/analysis/10` §10; код — в tools/, вне git по существующей политике) | Инструменты фазы 1 (9 read + 2 ресурса) снова работают: чтение `chats.db.work` при работающем приложении (вариант A) и/или поддержка дешифратора MCHDBE1; обновление контрактов под схему v6 | `tools/mcp-meshclient/` | S |
-| 3 | **Локализация UI (ru/en)** (план 1.0.0 п.3) | Вынос строк в ресурсы (String Catalog macOS / strings.xml Android), English UI, выбор языка (system default + переключатель); ~750/990 уникальных строк; разблокирует волну 2 (трекер-режим, NeighborInfo-топология) | все UI-файлы обеих платформ | M |
+| 3 | **Локализация UI (ru/en)** (план 1.0.0 п.3) ✅ 29.12 v1 (обе платформы: macOS — 413 ключей, таблица L10n в `MeshClientCore/Localization.swift` + `L()`-хелперы, выбор языка system/ru/en (UserDefaults), rebuild `.id(rootIdentifier)`, пикер в настройках; Android — 351 ключ/локаль (`strings.xml` ru-дефолт + `values-en`), `LanguageStore` + обёртка локали в `attachBaseContext` + `recreate()`, плейралы через `<plurals>`; coverage-grep чист на обеих платформах (логи/эндонимы — on-purpose); тесты: MeshCTests 1 200 913 (+L10n-тест) + Android 165/165; ключи per-platform (решение — `docs/analysis/12`); фаза 2 (тексты логики-слоя, HelpContent) — беклог) | Вынос строк в ресурсы (String Catalog macOS / strings.xml Android), English UI, выбор языка (system default + переключатель); ~750/990 уникальных строк; разблокирует волну 2 (трекер-режим, NeighborInfo-топология) | все UI-файлы обеих платформ | M |
 
 ### Порядок работ и зависимости
 
@@ -488,6 +488,15 @@ Android 100% / паритет 17/17 (включая 16/17 — офлайн-оч�
 
 ### Follow-up'ы и осознанно отложенное (релизы 0.10.1–0.15.x)
 
+- **Локализация текстов логики-слоя — фаза 2** (0.16.0 §3 v1 покрывает
+  статические UI-строки; русскими остаются: статусы/ошибки сессии
+  (`statusText`/`lastError` — ~113/~209 строк), уведомления (Notifier),
+  тексты логики с векторами паритета — Models-форматтеры, NodeActivity
+  (плералы «событий»), TraceRoutePath (легенды «N хопов»), PhoneGpsLocator,
+  HardwareModelLabels; дизайн — `docs/analysis/12` §Фаза 2: Android —
+  инжектируемый string-resolver в MeshSession (тесты JVM — fallback) +
+  `<plurals>`; macOS — таблица L10n (чистый Swift); общие ключи `session_*`):
+  M.
 - **In-chat поиск через FTS по всей БД** (0.16.0 §1: строка поиска внутри
   чата фильтрует загруженное окно — до пагинации вся история; глобальный
   поиск (sidebar) ходит в FTS по всей БД и не затронут; чек-лист —
