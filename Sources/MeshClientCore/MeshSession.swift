@@ -36,6 +36,21 @@ public final class MeshSession: ObservableObject {
         (state == .connected && !configReady) || refreshingNodes
     }
     @Published public var statusText = "Bluetooth недоступен"
+
+    /// Локализация (0.16.0 §3): тик смены языка — надёжный путь propagation
+    /// внутри контента WindowGroup: инкремент даёт objectWillChange →
+    /// перерисовку вью, читающих session через @EnvironmentObject (так же
+    /// работают обновления списка нод). @AppStorage в контенте WindowGroup
+    /// НЕ срабатывает (находка 29.12). Сам язык хранится в UserDefaults
+    /// (L10n); тик — только триггер перерисовки
+    @Published public private(set) var languageTick: Int = 0
+
+    /// Установить язык UI (Настройки → Язык): запись в UserDefaults +
+    /// триггер перерисовки
+    public func setLanguage(_ preference: L10n.Preference) {
+        L10n.preference = preference
+        languageTick += 1
+    }
     /// Текущий выбранный чат: личный (узел) или групповой (канал)
     @Published public var selection: ChatSelection? {
         didSet {

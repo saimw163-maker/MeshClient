@@ -10,6 +10,9 @@ import MeshClientCore
 ///   (`showsDoneButton = false` — окно закрывается штатно, ⌘W/красная кнопка).
 struct HelpView: View {
     @Environment(\.dismiss) private var dismiss
+    // Локализация (0.16.0 §3): при открытой справке смена языка не
+    // перерисовывает её (окно справки не читает session); при закрытии/
+    // повторном открытии контент пересоздаётся — L() читает актуальный язык
     var showsDoneButton: Bool = true
 
     var body: some View {

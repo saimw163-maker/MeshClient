@@ -3,6 +3,9 @@ import MeshClientCore
 
 struct ContentView: View {
     @EnvironmentObject var session: MeshSession
+    // Локализация (0.16.0 §3): смена языка приходит через session.languageTick
+    // (перерисовка @EnvironmentObject-вью — надёжный путь в контенте
+    // WindowGroup; @AppStorage там не срабатывает — находка 29.12)
     /// Открытие окна настроек (кнопка-слайдеры в тулбаре)
     @Environment(\.openWindow) private var openWindow
 

@@ -35,10 +35,11 @@ enum AppTheme: String, CaseIterable, Identifiable {
 struct SettingsView: View {
     @EnvironmentObject var session: MeshSession
     @AppStorage("appTheme") private var appTheme: AppTheme = .system
-    /// Локализация (0.16.0 §3): выбор языка — зеркало Android
-    /// Настройки → «Язык» (SharedPreferences); изменение применяется
-    /// мгновенно (rebuild корневого вью через .id(L10n.rootIdentifier))
-    @State private var languagePref = L10n.preference
+    /// Локализация (0.16.0 §3): выбор языка пишется через
+    /// session.setLanguage (UserDefaults + languageTick — перерисовка
+    /// @EnvironmentObject-вью; @AppStorage в контенте окон не срабатывает —
+    /// находка 29.12). Зеркало Android Настройки → «Язык» (LanguageStore +
+    /// recreate — иной механизм, там работает)
     @State private var showDiagnostics = false
     @State private var showHelp = false
     /// Ошибка экспорта истории (alert; текст — в exportErrorMessage)
@@ -48,15 +49,15 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section(L("settings_language_title")) {
-                Picker(L("settings_language_title"), selection: $languagePref) {
+                Picker(L("settings_language_title"), selection: Binding(
+                    get: { L10n.preference },
+                    set: { session.setLanguage($0) }
+                )) {
                     ForEach(L10n.Preference.allCases, id: \.self) { pref in
                         Text(languageLabel(pref)).tag(pref)
                     }
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: languagePref) { _, newValue in
-                    L10n.preference = newValue
-                }
 
                 Text(L("settings_language_caption"))
                     .font(.caption)
