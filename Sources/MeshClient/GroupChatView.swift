@@ -43,7 +43,7 @@ struct GroupChatView: View {
     }
 
     private var channelName: String {
-        session.channels[channelIndex]?.name ?? "Канал \(channelIndex)"
+        session.channels[channelIndex]?.name ?? L("common_channel_fallback", Int(channelIndex))
     }
     private var messages: [ChatMessage] { session.channelMessages[channelIndex] ?? [] }
 
@@ -74,12 +74,12 @@ struct GroupChatView: View {
                                 _ = session.loadOlderMessages(channelIndex: channelIndex)
                                 hasMoreHistory = session.hasMoreHistory(channelIndex: channelIndex)
                             } label: {
-                                Label("Загрузить более старые", systemImage: "arrow.up.to.line")
+                                Label(L("chat_load_older"), systemImage: "arrow.up.to.line")
                                     .font(.callout)
                             }
                             .buttonStyle(.plain)
                             .padding(.vertical, 4)
-                            .accessibilityHint("Загрузить предыдущие сообщения этого канала")
+                            .accessibilityHint(L("group_chat_load_older_hint"))
                         }
                         ForEach(displayedMessages) { message in
                             MessageBubble(
@@ -148,7 +148,7 @@ struct GroupChatView: View {
         .background(TelegramPatternBackground())
         // Без navigationTitle: заголовок окна держит ContentView.windowTitle
         // («MeshClient <версия> · <место>», 0.15.0) — внутренний перекрывал бы его
-        .navigationSubtitle("Групповой чат · все участники канала \(channelIndex)")
+        .navigationSubtitle(L("group_chat_subtitle", Int(channelIndex)))
         .onAppear {
             inputFocused = true
             // Пагинация истории (0.16.0): начальное значение флага кнопки
@@ -160,9 +160,9 @@ struct GroupChatView: View {
                 showSearch.toggle()
                 if !showSearch { searchText = "" }
             } label: {
-                Label("Поиск в чате", systemImage: "magnifyingglass")
+                Label(L("chat_search"), systemImage: "magnifyingglass")
             }
-            .help("Поиск по сообщениям канала")
+            .help(L("group_chat_search_help"))
             // Экспорт истории канала (JSON/CSV/HTML; фича 0.10.0)
             ChatExportUI.ExportMenu(session: session, target: .channel(channelIndex),
                               chatTitle: channelName,
@@ -174,27 +174,27 @@ struct GroupChatView: View {
             Button {
                 showClearConfirm = true
             } label: {
-                Label("Очистить историю канала…", systemImage: "trash")
+                Label(L("group_chat_clear_history"), systemImage: "trash")
             }
-            .help("Удалить всю историю канала на этом устройстве (локально)")
+            .help(L("group_chat_clear_help"))
             .disabled(messages.isEmpty)
             // Mute канала (порт кнопки mute в шапке личного чата): локальная
             // настройка, персист в ChatStore; сообщения остаются в истории
             Button {
                 session.toggleChannelMuted(channelIndex)
             } label: {
-                Label(session.isChannelMuted(channelIndex) ? "Включить уведомления канала" : "Заглушить уведомления канала",
+                Label(session.isChannelMuted(channelIndex) ? L("group_chat_unmute_channel") : L("group_chat_mute_channel"),
                       systemImage: session.isChannelMuted(channelIndex) ? "bell" : "bell.slash")
             }
             .help(session.isChannelMuted(channelIndex)
-                  ? "Уведомлять о сообщениях этого канала"
-                  : "Не уведомлять о сообщениях этого канала (сообщения остаются в истории)")
+                  ? L("group_chat_unmute_help")
+                  : L("group_chat_mute_help"))
             Button {
                 showEditor = true
             } label: {
-                Label("Редактировать канал", systemImage: "pencil")
+                Label(L("group_chat_edit_channel"), systemImage: "pencil")
             }
-            .help("Изменить имя, ключ и роль канала")
+            .help(L("group_chat_edit_channel_help"))
         }
         .sheet(isPresented: $showEditor) {
             ChannelEditorView(mode: .edit(channelInfo))
@@ -204,44 +204,41 @@ struct GroupChatView: View {
             ForwardSheet(message: message)
                 .environmentObject(session)
         }
-        .alert("Удалить сообщение?", isPresented: $showDeleteConfirm) {
-            Button("Отмена", role: .cancel) {}
-            Button("Удалить", role: .destructive) {
+        .alert(Text(L("chat_delete_confirm_title")), isPresented: $showDeleteConfirm) {
+            Button(L("common_cancel"), role: .cancel) {}
+            Button(L("common_delete"), role: .destructive) {
                 if let message = deleteTarget {
                     session.deleteMessage(message, toChannel: channelIndex)
                 }
                 deleteTarget = nil
             }
         } message: {
-            Text("Сообщение исчезнет только из истории на этом устройстве. Протокол Meshtastic не передаёт удаления — на других устройствах оно останется.")
+            Text(L("chat_delete_confirm_message"))
         }
-        .alert("Очистить историю канала?", isPresented: $showClearConfirm) {
-            Button("Отмена", role: .cancel) {}
-            Button("Очистить", role: .destructive) {
+        .alert(Text(L("group_chat_clear_confirm_title")), isPresented: $showClearConfirm) {
+            Button(L("common_cancel"), role: .cancel) {}
+            Button(L("common_clear"), role: .destructive) {
                 session.clearConversation(channelIndex: channelIndex)
             }
         } message: {
-            Text("Вся история канала на этом устройстве будет удалена. На других устройствах сообщения останутся.")
+            Text(L("group_chat_clear_confirm_message"))
         }
-        .alert("Ошибка экспорта", isPresented: $showExportError) {
-            Button("ОК", role: .cancel) {}
+        .alert(Text(L("export_error_title")), isPresented: $showExportError) {
+            Button(L("common_ok"), role: .cancel) {}
         } message: {
             Text(exportErrorMessage)
         }
-        .alert("Отправить геопозицию?", isPresented: $showSendPositionConfirm) {
-            Button("Отмена", role: .cancel) {}
-            Button("Отправить") {
+        .alert(Text(L("position_send_confirm_title")), isPresented: $showSendPositionConfirm) {
+            Button(L("common_cancel"), role: .cancel) {}
+            Button(L("common_send")) {
                 session.sendPosition(toChannel: channelIndex)
             }
         } message: {
             if let pos = session.effectivePosition {
-                Text("Вы хотите отправить своё местонахождение?\n\n"
-                   + "Будут переданы координаты: "
-                   + String(format: "%.5f, %.5f", pos.lat, pos.lon)
-                   + "\n\nКоординаты увидят ВСЕ участники канала.")
+                Text(L("position_confirm_channel",
+                        String(format: "%.5f, %.5f", pos.lat, pos.lon)))
             } else {
-                Text("Вы хотите отправить своё местонахождение?\n\n"
-                   + "Координаты увидят ВСЕ участники канала.")
+                Text(L("position_confirm_channel_short"))
             }
         }
     }
@@ -269,7 +266,7 @@ struct GroupChatView: View {
             Image(systemName: "arrowshape.turn.up.left.fill")
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Ответ • \(senderName(for: reply.fromNode))")
+                Text(L("group_chat_reply_label", senderName(for: reply.fromNode)))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 Text(String(reply.text.prefix(80)))
@@ -284,7 +281,7 @@ struct GroupChatView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help("Отменить ответ")
+            .help(L("chat_cancel_reply"))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -304,7 +301,7 @@ struct GroupChatView: View {
                 Image(systemName: "mappin.and.ellipse")
             }
             .buttonStyle(.borderless)
-            .help("Отправить геопозицию в канал (POSITION_APP)")
+            .help(L("position_send_channel_help"))
             .disabled(session.state != .connected)
             // Быстрый ответ: заготовки сообщений рации (CannedMessageModule).
             // Тап по заготовке отправляет её текст в канал как обычное сообщение
@@ -318,7 +315,7 @@ struct GroupChatView: View {
                 Image(systemName: "bolt.fill")
             }
             .buttonStyle(.borderless)
-            .help("Быстрый ответ (заготовки рации)")
+            .help(L("canned_quick_reply_help"))
             .disabled(session.state != .connected)
             .popover(isPresented: $showCannedPicker, arrowEdge: .top) {
                 CannedMessagesPicker { msg in
@@ -332,10 +329,10 @@ struct GroupChatView: View {
                 Image(systemName: "face.smiling")
             }
             .buttonStyle(.borderless)
-            .help("Эмодзи")
+            .help(L("emoji_help"))
             .disabled(session.state != .connected)
             .popover(isPresented: $showEmojiPicker, arrowEdge: .top) {
-                EmojiPickerView(title: reactionTarget != nil ? "Реакция" : nil) { emoji in
+                EmojiPickerView(title: reactionTarget != nil ? L("emoji_reaction_title") : nil) { emoji in
                     if let target = reactionTarget {
                         // Режим реакции: эмодзи уходит как tapback, поповер
                         // закрывается (одна реакция на открытие)
@@ -355,7 +352,7 @@ struct GroupChatView: View {
                 }
             }
 
-            TextField("Сообщение в канал…", text: $draft, axis: .vertical)
+            TextField(L("group_chat_input_placeholder"), text: $draft, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(1...4)
                 .focused($inputFocused)

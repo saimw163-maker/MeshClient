@@ -20,14 +20,14 @@ struct NodeActivitySection: View {
         let maxCount = max(1, buckets.max() ?? 1)
 
         VStack(alignment: .leading, spacing: 5) {
-            Text("Активность")
+            Text(L("node_card_activity"))
                 .font(.callout.weight(.semibold))
 
             if events.isEmpty {
-                Text("Данных об активности пока нет")
+                Text(L("node_card_activity_empty"))
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                Text("История накапливается во время работы приложения")
+                Text(L("node_card_activity_empty_hint"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -44,7 +44,7 @@ struct NodeActivitySection: View {
                 }
                 .frame(height: 28, alignment: .bottom)
 
-                Text("За 24 ч: \(total24) \(NodeActivity.eventsPlural(total24))")
+                Text(L("node_card_activity_24h", total24, eventsWord(total24)))
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -62,5 +62,14 @@ struct NodeActivitySection: View {
                 }
             }
         }
+    }
+
+    /// Слово-счётчик событий: ru — плюрализация core (NodeActivity, фаза 2);
+    /// en — локальные ключи (в en-UI русские окончания не показываем)
+    private func eventsWord(_ n: Int) -> String {
+        if L10n.language == "en" {
+            return L(n == 1 ? "node_card_event_one" : "node_card_event_many")
+        }
+        return NodeActivity.eventsPlural(n)
     }
 }

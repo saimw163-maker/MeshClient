@@ -29,13 +29,13 @@ struct ChannelEditorView: View {
                 .font(.headline)
 
             Form {
-                TextField("Имя канала", text: $name)
+                TextField(L("channel_editor_name_placeholder"), text: $name)
                 HStack {
                     Group {
                         if showPSK {
-                            TextField("PSK (base64 или hex)", text: $pskText)
+                            TextField(L("channel_editor_psk_placeholder"), text: $pskText)
                         } else {
-                            SecureField("PSK (base64 или hex)", text: $pskText)
+                            SecureField(L("channel_editor_psk_placeholder"), text: $pskText)
                         }
                     }
                     .font(.body.monospaced())
@@ -45,7 +45,7 @@ struct ChannelEditorView: View {
                         Image(systemName: showPSK ? "eye.slash" : "eye")
                     }
                     .buttonStyle(.borderless)
-                    .accessibilityLabel(showPSK ? "Скрыть PSK" : "Показать PSK")
+                    .accessibilityLabel(showPSK ? L("channel_editor_hide_psk") : L("channel_editor_show_psk"))
                 }
 
                 // PSK-аудит (0.13.0 §1): предупреждение о публичном/слабом
@@ -56,7 +56,7 @@ struct ChannelEditorView: View {
                         .foregroundStyle(.orange)
                 }
 
-                Picker("Роль", selection: $role) {
+                Picker(L("channel_editor_role"), selection: $role) {
                     ForEach(ChannelRole.allCases) { r in
                         Text(r.label).tag(r)
                     }
@@ -82,9 +82,9 @@ struct ChannelEditorView: View {
 
             HStack {
                 Spacer()
-                Button("Отмена") { dismiss() }
+                Button(L("common_cancel")) { dismiss() }
                     .keyboardShortcut(.cancelAction)
-                Button("Сохранить") { save() }
+                Button(L("common_save")) { save() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -97,17 +97,17 @@ struct ChannelEditorView: View {
 
     private var title: String {
         switch mode {
-        case .edit(let info): return "Канал \(info.index): \(info.name)"
-        case .create: return "Новый канал"
+        case .edit(let info): return L("channel_editor_title", Int(info.index), info.name)
+        case .create: return L("channel_editor_new")
         }
     }
 
     private var hintText: String {
         switch mode {
         case .edit(let info):
-            return "Ключ: \(info.keyKindText). PSK можно скопировать из приложения Meshtastic с другого устройства сети — он должен совпадать у всех участников канала."
+            return L("channel_editor_hint_edit", info.keyKindText)
         case .create:
-            return "Новый канал будет secondary на первом свободном индексе. Укажите тот же PSK, что у канала вашей сети (например, LongFast), чтобы сообщения доходили до других нод."
+            return L("channel_editor_hint_create")
         }
     }
 
@@ -175,12 +175,12 @@ struct ChannelEditorView: View {
             // base64→стандартный, затем hex→стандартный, затем «как есть».
             // Общий декодер — live-аудит ниже (0.13.0 §1).
             guard let decoded = Self.decodePSK(pskInput) else {
-                errorMsg = "Не удалось декодировать PSK — ожидается base64 или hex"
+                errorMsg = L("channel_editor_psk_decode_error")
                 return
             }
             psk = decoded
             if psk.count != 16 && psk.count != 32 && psk.count != 1 {
-                warningMsg = "Нестандартный размер ключа (\(psk.count) байт) — сохранено, но проверьте ключ"
+                warningMsg = L("channel_editor_psk_size_warning", psk.count)
             }
         }
 

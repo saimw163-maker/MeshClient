@@ -44,7 +44,7 @@ struct ForwardSheet: View {
             return session.nodes[message.fromNode]?.displayName
                 ?? String(format: "!%08x", message.fromNode)
         }
-        return "Вы"
+        return L("common_you")
     }
 
     private var trimmedText: String {
@@ -53,7 +53,7 @@ struct ForwardSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Переслать сообщение")
+            Text(L("chat_forward_title"))
                 .font(.headline)
 
             // Превью оригинала
@@ -72,7 +72,7 @@ struct ForwardSheet: View {
                     .fill(Color.secondary.opacity(0.08))
             )
 
-            Text("Назначение")
+            Text(L("chat_forward_destination"))
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -97,7 +97,7 @@ struct ForwardSheet: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .frame(width: 18)
-                        Text(session.channels[index]?.name ?? "Канал \(index)")
+                        Text(session.channels[index]?.name ?? L("common_channel_fallback", Int(index)))
                             .lineLimit(1)
                     }
                     Spacer()
@@ -111,16 +111,16 @@ struct ForwardSheet: View {
             }
             .listStyle(.bordered)
 
-            TextField("Текст сообщения", text: $text, axis: .vertical)
+            TextField(L("chat_forward_text_placeholder"), text: $text, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(2...5)
 
             HStack {
-                Button("Отмена") {
+                Button(L("common_cancel")) {
                     dismiss()
                 }
                 Spacer()
-                Button("Переслать") {
+                Button(L("chat_forward_action")) {
                     send()
                     dismiss()
                 }

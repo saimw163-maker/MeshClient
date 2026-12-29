@@ -3862,6 +3862,49 @@ runTest("ChatStore: миграция v6→v7 — бэкфилл msg_key + дед
     try testChatStoreHistoryPaginationMigrationV6toV7()
 }
 
+// ---- Локализация UI (0.16.0 §3) ----
+// L10n: разрешение языка (ru/en/system), seed-ключи, fallback на ключ при
+// отсутствии записи, rootIdentifier для rebuild. Конвенция ключей —
+// docs/analysis/12-localization-design-0.16.0.md (паритет с Android
+// strings.xml: составы локалей проверяет компилятор Android-сборки).
+
+func testL10nSeedKeys() throws {
+    let saved = UserDefaults.standard.string(forKey: "appLanguage")
+    defer {
+        if let saved { UserDefaults.standard.set(saved, forKey: "appLanguage") }
+        else { UserDefaults.standard.removeObject(forKey: "appLanguage") }
+    }
+
+    // ru: seed-ключи по-русски
+    L10n.preference = .ru
+    check(L10n.language == "ru", "L10n: preference ru → язык ru")
+    check(L("menu_settings") == "Настройки…", "L10n: ru menu_settings")
+    check(L("settings_language_title") == "Язык", "L10n: ru settings_language_title")
+
+    // en: seed-ключи по-английски
+    L10n.preference = .en
+    check(L10n.language == "en", "L10n: preference en → язык en")
+    check(L("menu_settings") == "Settings…", "L10n: en menu_settings")
+    check(L("settings_language_system") == "System", "L10n: en settings_language_system")
+
+    // Отсутствующий ключ → ключ виден (сигнал разработки, не пустота)
+    check(L("no_such_key_xyz") == "no_such_key_xyz", "L10n: отсутствующий ключ → ключ")
+
+    // system: разрешение в ru/en (локаль тест-процесса не контролируется)
+    L10n.preference = .system
+    check(L10n.language == "ru" || L10n.language == "en", "L10n: system → ru/en")
+
+    // rootIdentifier меняется при переключении (rebuild корневого вью)
+    L10n.preference = .ru
+    let idRu = L10n.rootIdentifier
+    L10n.preference = .en
+    let idEn = L10n.rootIdentifier
+    check(idRu != idEn, "L10n: rootIdentifier меняется при смене языка")
+}
+runTest("L10n: seed-ключи ru/en + fallback + rootIdentifier (0.16.0 §3)") {
+    try testL10nSeedKeys()
+}
+
 // ---- Шифрование БД at rest (долг D2) ----
 // Контейнер MCHDBE1: magic(7) + nonce(12) + AES-256-GCM(файл). Вектор
 // паритета: Android DbCipherTest/ChatStoreTest — golden-вектор формата

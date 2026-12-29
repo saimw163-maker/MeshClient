@@ -1,4 +1,5 @@
 import SwiftUI
+import MeshClientCore
 
 /// Экран справки: Markdown-документ `HelpContent` (зеркало docs/HELP.md
 /// и Android assets/help.md), отрисовка через `MarkdownText` (порт Android
@@ -17,11 +18,11 @@ struct HelpView: View {
                 MarkdownText(markdown: HelpContent.markdown)
                     .padding(20)
             }
-            .navigationTitle("Справка")
+            .navigationTitle(L("menu_help"))
             .toolbar {
                 if showsDoneButton {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Готово") { dismiss() }
+                        Button(L("common_done")) { dismiss() }
                             .keyboardShortcut(.defaultAction)
                     }
                 }

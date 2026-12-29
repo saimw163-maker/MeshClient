@@ -96,7 +96,7 @@ struct ChatView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, 6)
                 } label: {
-                    Label("Информация о ноде", systemImage: "info.circle")
+                    Label(L("chat_node_info"), systemImage: "info.circle")
                         .font(.callout.weight(.semibold))
                 }
                 .padding(.horizontal, 12)
@@ -122,12 +122,12 @@ struct ChatView: View {
                                 _ = session.loadOlderMessages(nodeNum: nodeNum)
                                 hasMoreHistory = session.hasMoreHistory(nodeNum: nodeNum)
                             } label: {
-                                Label("Загрузить более старые", systemImage: "arrow.up.to.line")
+                                Label(L("chat_load_older"), systemImage: "arrow.up.to.line")
                                     .font(.callout)
                             }
                             .buttonStyle(.plain)
                             .padding(.vertical, 4)
-                            .accessibilityHint("Загрузить предыдущие сообщения этого чата")
+                            .accessibilityHint(L("chat_load_older_hint"))
                         }
                         ForEach(messagesWithExcerpts) { item in
                             let message = item.message
@@ -231,8 +231,8 @@ struct ChatView: View {
                         .padding(.trailing, 16)
                         .padding(.bottom, 16)
                         .transition(.scale.combined(with: .opacity))
-                        .accessibilityLabel("К последним сообщениям")
-                        .help("Прокрутить к последним сообщениям")
+                        .accessibilityLabel(L("chat_scroll_latest"))
+                        .help(L("chat_scroll_latest_help"))
                     }
                 }
             }
@@ -259,43 +259,41 @@ struct ChatView: View {
             ForwardSheet(message: message)
                 .environmentObject(session)
         }
-        .alert("Удалить сообщение?", isPresented: $showDeleteConfirm) {
-            Button("Отмена", role: .cancel) {}
-            Button("Удалить", role: .destructive) {
+        .alert(Text(L("chat_delete_confirm_title")), isPresented: $showDeleteConfirm) {
+            Button(L("common_cancel"), role: .cancel) {}
+            Button(L("common_delete"), role: .destructive) {
                 if let message = deleteTarget {
                     session.deleteMessage(message, to: nodeNum)
                 }
                 deleteTarget = nil
             }
         } message: {
-            Text("Сообщение исчезнет только из истории на этом устройстве. Протокол Meshtastic не передаёт удаления — на других устройствах оно останется.")
+            Text(L("chat_delete_confirm_message"))
         }
-        .alert("Очистить историю чата?", isPresented: $showClearConfirm) {
-            Button("Отмена", role: .cancel) {}
-            Button("Очистить", role: .destructive) {
+        .alert(Text(L("chat_clear_confirm_title")), isPresented: $showClearConfirm) {
+            Button(L("common_cancel"), role: .cancel) {}
+            Button(L("common_clear"), role: .destructive) {
                 session.clearConversation(nodeNum: nodeNum)
             }
         } message: {
-            Text("Вся история этого чата на этом устройстве будет удалена. На других устройствах сообщения останутся.")
+            Text(L("chat_clear_confirm_message"))
         }
-        .alert("Ошибка экспорта", isPresented: $showExportError) {
-            Button("ОК", role: .cancel) {}
+        .alert(Text(L("export_error_title")), isPresented: $showExportError) {
+            Button(L("common_ok"), role: .cancel) {}
         } message: {
             Text(exportErrorMessage)
         }
-        .alert("Отправить геопозицию?", isPresented: $showSendPositionConfirm) {
-            Button("Отмена", role: .cancel) {}
-            Button("Отправить") {
+        .alert(Text(L("position_send_confirm_title")), isPresented: $showSendPositionConfirm) {
+            Button(L("common_cancel"), role: .cancel) {}
+            Button(L("common_send")) {
                 session.sendPosition(to: nodeNum)
             }
         } message: {
             if let pos = session.effectivePosition {
-                Text("Вы хотите отправить своё местонахождение?\n\n"
-                   + "Будут переданы координаты: "
-                   + String(format: "%.5f, %.5f", pos.lat, pos.lon)
-                   + "\n\nКоординаты получит собеседник в этом чате.")
+                Text(L("position_confirm_node",
+                        String(format: "%.5f, %.5f", pos.lat, pos.lon)))
             } else {
-                Text("Вы хотите отправить своё местонахождение?")
+                Text(L("position_confirm_plain"))
             }
         }
         .toolbar {
@@ -303,9 +301,9 @@ struct ChatView: View {
                 showSearch.toggle()
                 if !showSearch { searchText = "" }
             } label: {
-                Label("Поиск в чате", systemImage: "magnifyingglass")
+                Label(L("chat_search"), systemImage: "magnifyingglass")
             }
-            .help("Поиск по сообщениям этого чата")
+            .help(L("chat_search_help"))
             // Экспорт истории чата (JSON/CSV/HTML; фича 0.10.0)
             ChatExportUI.ExportMenu(session: session, target: .node(nodeNum),
                               chatTitle: node?.displayName ?? String(format: "!%08x", nodeNum),
@@ -317,9 +315,9 @@ struct ChatView: View {
             Button {
                 showClearConfirm = true
             } label: {
-                Label("Очистить историю чата…", systemImage: "trash")
+                Label(L("chat_clear_history"), systemImage: "trash")
             }
-            .help("Удалить всю историю этого чата на этом устройстве (локально)")
+            .help(L("chat_clear_help"))
             .disabled(messages.isEmpty)
         }
     }
@@ -337,7 +335,7 @@ struct ChatView: View {
                 Image(systemName: "mappin.and.ellipse")
             }
             .buttonStyle(.borderless)
-            .help("Отправить геопозицию сообщением (POSITION_APP)")
+            .help(L("position_send_message_help"))
             .disabled(session.state != .connected)
             // Быстрый ответ: заготовки сообщений рации (CannedMessageModule).
             // Тап по заготовке отправляет её текст как обычное сообщение чата
@@ -351,7 +349,7 @@ struct ChatView: View {
                 Image(systemName: "bolt.fill")
             }
             .buttonStyle(.borderless)
-            .help("Быстрый ответ (заготовки рации)")
+            .help(L("canned_quick_reply_help"))
             .disabled(session.state != .connected)
             .popover(isPresented: $showCannedPicker, arrowEdge: .top) {
                 CannedMessagesPicker { msg in
@@ -365,10 +363,10 @@ struct ChatView: View {
                 Image(systemName: "face.smiling")
             }
             .buttonStyle(.borderless)
-            .help("Эмодзи")
+            .help(L("emoji_help"))
             .disabled(session.state != .connected)
             .popover(isPresented: $showEmojiPicker, arrowEdge: .top) {
-                EmojiPickerView(title: reactionTarget != nil ? "Реакция" : nil) { emoji in
+                EmojiPickerView(title: reactionTarget != nil ? L("emoji_reaction_title") : nil) { emoji in
                     if let target = reactionTarget {
                         // Режим реакции: эмодзи уходит как tapback, поповер
                         // закрывается (одна реакция на открытие)
@@ -389,7 +387,7 @@ struct ChatView: View {
                 }
             }
 
-            TextField("Сообщение…", text: $draft, axis: .vertical)
+            TextField(L("chat_input_placeholder"), text: $draft, axis: .vertical)
                 .textFieldStyle(.roundedBorder)
                 .lineLimit(1...4)
                 .focused($inputFocused)
@@ -430,7 +428,7 @@ struct ChatView: View {
             Image(systemName: "arrowshape.turn.up.left.fill")
                 .foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 1) {
-                Text("Ответ").font(.caption2).foregroundStyle(.secondary)
+                Text(L("chat_reply")).font(.caption2).foregroundStyle(.secondary)
                 Text(String(reply.text.prefix(80)))
                     .font(.caption)
                     .lineLimit(1)
@@ -443,7 +441,7 @@ struct ChatView: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help("Отменить ответ")
+            .help(L("chat_cancel_reply"))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -542,7 +540,7 @@ struct MessageBubble: View {
                                     chip.mine ? Color.accentColor : Color.clear, lineWidth: 1))
                             }
                             .buttonStyle(.plain)
-                            .help(chip.mine ? "Убрать мою реакцию" : "Реакций: \(chip.count)")
+                            .help(chip.mine ? L("chat_reaction_remove_help") : L("chat_reaction_count_help", chip.count))
                         }
                     }
                 }
@@ -556,7 +554,7 @@ struct MessageBubble: View {
                     // до получателя)
                     if let hopsAway {
                         Image(systemName: "point.3.connected.trianglepath.dotted")
-                        Text("\(hopsAway) хоп.")
+                        Text(hopsAway == 1 ? L("chat_hops_one", hopsAway) : L("chat_hops_many", hopsAway))
                     }
                     if !message.isIncoming {
                         statusIcon
@@ -592,7 +590,7 @@ struct MessageBubble: View {
                     Image(systemName: "mappin.circle.fill")
                     Text(message.text)
                 }
-                Text("Тап — показать на карте")
+                Text(L("chat_location_tap_hint"))
                     .font(.caption2)
                     .foregroundStyle(quoteColor)
             } else {
@@ -617,18 +615,18 @@ struct MessageBubble: View {
                 Button {
                     onOpenMap()
                 } label: {
-                    Label("Показать на карте", systemImage: "map")
+                    Label(L("chat_show_on_map"), systemImage: "map")
                 }
             }
             if let onReply {
                 Button {
                     onReply()
                 } label: {
-                    Label("Ответить", systemImage: "arrowshape.turn.up.left")
+                    Label(L("chat_reply_action"), systemImage: "arrowshape.turn.up.left")
                 }
             }
             if let onQuickReact {
-                Menu("Реакция") {
+                Menu(L("emoji_reaction_title")) {
                     ForEach(Self.quickReactionEmojis, id: \.self) { emoji in
                         Button(emoji) { onQuickReact(emoji) }
                     }
@@ -637,7 +635,7 @@ struct MessageBubble: View {
                         Button {
                             onCustomReaction()
                         } label: {
-                            Label("Своя реакция…", systemImage: "face.smiling")
+                            Label(L("chat_custom_reaction"), systemImage: "face.smiling")
                         }
                     }
                 }
@@ -646,13 +644,13 @@ struct MessageBubble: View {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(message.text, forType: .string)
             } label: {
-                Label("Копировать", systemImage: "doc.on.doc")
+                Label(L("common_copy"), systemImage: "doc.on.doc")
             }
             if let onForward {
                 Button {
                     onForward()
                 } label: {
-                    Label("Переслать…", systemImage: "arrowshape.turn.up.right")
+                    Label(L("chat_forward"), systemImage: "arrowshape.turn.up.right")
                 }
             }
             if let onDelete {
@@ -660,11 +658,11 @@ struct MessageBubble: View {
                 Button(role: .destructive) {
                     onDelete()
                 } label: {
-                    Label("Удалить", systemImage: "trash")
+                    Label(L("common_delete"), systemImage: "trash")
                 }
             }
             ShareLink(item: message.text) {
-                Label("Поделиться", systemImage: "square.and.arrow.up")
+                Label(L("chat_share"), systemImage: "square.and.arrow.up")
             }
         }
     }
@@ -694,32 +692,32 @@ struct NodeInfoPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Grid(horizontalSpacing: 14, verticalSpacing: 5) {
-                infoRow("ID узла", "\(node.nodeIDString)  (\(node.num))")
+                infoRow(L("node_card_id"), "\(node.nodeIDString)  (\(node.num))")
                 if !node.userID.isEmpty && node.userID != node.nodeIDString {
                     infoRow("User ID", node.userID)
                 }
-                if !node.longName.isEmpty { infoRow("Имя", node.longName) }
-                if !node.shortName.isEmpty { infoRow("Сокр. имя", node.shortName) }
-                if let hw = node.hwModelText { infoRow("Аппаратное обеспечение", hw) }
-                if let role = node.roleText { infoRow("Роль", role) }
+                if !node.longName.isEmpty { infoRow(L("node_card_name"), node.longName) }
+                if !node.shortName.isEmpty { infoRow(L("node_card_short_name"), node.shortName) }
+                if let hw = node.hwModelText { infoRow(L("node_card_hw"), hw) }
+                if let role = node.roleText { infoRow(L("node_card_role"), role) }
 
                 // (0,0) = GPS без фикса / позиция не задана: не показываем
                 // как реальную (паритет с картой, списком и расчётом расстояний;
                 // единая проверка MeshNode.hasValidPosition)
                 if node.hasValidPosition, let lat = node.latitude, let lon = node.longitude {
                     GridRow {
-                        Text("Позиция").foregroundStyle(.secondary)
+                        Text(L("node_card_position")).foregroundStyle(.secondary)
                         HStack(spacing: 8) {
                             Text(String(format: "%.5f, %.5f", lat, lon)).monospacedDigit()
                             if let alt = node.altitude {
-                                Text("выс. \(alt) м").foregroundStyle(.secondary)
+                                Text(L("node_card_altitude", Int(alt))).foregroundStyle(.secondary)
                             }
                             if node.num == session.myNodeNum, session.manualPosition != nil {
-                                Label("зафиксирована вручную", systemImage: "lock.fill")
+                                Label(L("node_card_position_manual"), systemImage: "lock.fill")
                                     .font(.caption2)
                                     .foregroundStyle(.green)
                             }
-                            Button("На карте") {
+                            Button(L("node_card_on_map")) {
                                 session.mapFocusNodeNum = node.num
                                 session.selection = .map
                             }
@@ -730,7 +728,7 @@ struct NodeInfoPanel: View {
 
                 if let lastHeard = node.lastHeard {
                     GridRow {
-                        Text("В сети").foregroundStyle(.secondary)
+                        Text(L("node_card_online")).foregroundStyle(.secondary)
                         Text(lastHeard.formatted(.relative(presentation: .named)))
                             + Text(" · \(lastHeard.formatted(date: .abbreviated, time: .shortened))")
                             .foregroundStyle(.secondary)
@@ -740,20 +738,20 @@ struct NodeInfoPanel: View {
                 // Расстояние и пеленг до ноды (haversine; есть координаты
                 // у ноды и у нас — manual-позиция имеет приоритет)
                 if let dist = session.distanceText(to: node.num) {
-                    infoRow("Расстояние", dist)
+                    infoRow(L("node_card_distance"), dist)
                 }
 
                 if let snr = node.snr {
                     infoRow("SNR", String(format: "%.1f dB", snr))
                 }
                 if let hops = node.hopsAway {
-                    infoRow("Хопов до нас", "\(hops)")
+                    infoRow(L("node_card_hops_to_us"), "\(hops)")
                 }
                 if node.channel > 0 {
-                    infoRow("Канал", "индекс \(node.channel)")
+                    infoRow(L("node_card_channel"), L("node_card_channel_index", node.channel))
                 }
                 if node.viaMqtt {
-                    infoRow("MQTT", "через MQTT-шлюз")
+                    infoRow("MQTT", L("node_card_via_mqtt"))
                 }
             } // Grid
             .font(.callout)
@@ -761,8 +759,8 @@ struct NodeInfoPanel: View {
             // Локальная заметка ноды: метка «чья это нода» в сети на сотни
             // нод (персистится в ChatStore, показывается в списке нод)
             HStack(spacing: 8) {
-                Text("Заметка").foregroundStyle(.secondary)
-                TextField("локальная метка ноды", text: $noteDraft)
+                Text(L("node_card_note")).foregroundStyle(.secondary)
+                TextField(L("node_card_note_placeholder"), text: $noteDraft)
                     .textFieldStyle(.roundedBorder)
                     .onSubmit { session.setNodeNote(noteDraft, for: node.num) }
             }
@@ -789,27 +787,27 @@ struct NodeInfoPanel: View {
                 if node.traceroutePending {
                     HStack(spacing: 6) {
                         ProgressView().controlSize(.small)
-                        Text("Построение маршрута до \(node.displayName)…")
+                        Text(L("trace_building", node.displayName))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
                 if let route = node.tracerouteRoute, !route.isEmpty {
                     HStack(spacing: 4) {
-                        Text("Маршрут").foregroundStyle(.secondary)
+                        Text(L("trace_route_label")).foregroundStyle(.secondary)
                         Text(route.map { num in
                             session.nodes[num]?.displayName ?? String(format: "!%08x", num)
                         }.joined(separator: " → "))
                     }
                     .font(.callout)
                     if let at = node.tracerouteAt {
-                        Text("запрошено \(at.formatted(.relative(presentation: .named)))")
+                        Text(L("trace_requested", at.formatted(.relative(presentation: .named))))
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }
                 }
                 if let err = node.tracerouteError {
-                    Text("Маршрут не построен: \(err)")
+                    Text(L("trace_failed", err))
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
@@ -820,7 +818,7 @@ struct NodeInfoPanel: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
-                Button("Запросить маршрут") {
+                Button(L("trace_request")) {
                     session.sendTraceroute(to: node.num)
                 }
                 .font(.caption)
@@ -836,25 +834,25 @@ struct NodeInfoPanel: View {
                     if node.rxLevelPending {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
-                            Text("Запрашиваю уровень приёма…")
+                            Text(L("trace_rxlevel_pending"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
                     if let level = session.rxLevelText(for: node.num) {
                         HStack(spacing: 4) {
-                            Text("Уровень приёма").foregroundStyle(.secondary)
+                            Text(L("trace_rxlevel_label")).foregroundStyle(.secondary)
                             Text(level)
                         }
                         .font(.callout)
                         if let at = node.rxLevelAt {
-                            Text("запрошено \(at.formatted(.relative(presentation: .named)))")
+                            Text(L("trace_requested", at.formatted(.relative(presentation: .named))))
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
                         }
                     }
                     if let km = session.rxLevelDistanceKm(for: node.num) {
-                        Text("≈ \(GeoMath.distanceText(km)) по уровню приёма — грубая оценка (модель затухания; точное расстояние — по GPS выше)")
+                        Text(L("trace_rxlevel_distance", GeoMath.distanceText(km)))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -863,7 +861,7 @@ struct NodeInfoPanel: View {
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
-                    Button("Запросить уровень приёма") {
+                    Button(L("trace_rxlevel_request")) {
                         session.sendRxLevelRequest(to: node.num)
                     }
                     .font(.caption)
@@ -898,10 +896,10 @@ struct MessageSearchBar: View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
-            TextField("Поиск по сообщениям…", text: $searchText)
+            TextField(L("search_message_placeholder"), text: $searchText)
                 .textFieldStyle(.roundedBorder)
             if !searchText.isEmpty {
-                Text("\(matchCount) \(MessagePlural.matches(matchCount))")
+                Text(L("search_matches_count", matchCount, MessagePlural.matches(matchCount)))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize()
@@ -911,7 +909,7 @@ struct MessageSearchBar: View {
                     .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
-            .help("Закрыть поиск")
+            .help(L("search_close_help"))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -922,11 +920,16 @@ struct MessageSearchBar: View {
 /// Русская плюрализация для «N совпадений/совпадение/совпадения»
 enum MessagePlural {
     static func matches(_ n: Int) -> String {
+        // en: простая форма (match/matches); ru: три формы русской
+        // плюрализации (ключи таблицы; поведение 1:1 как раньше)
+        if L10n.language == "en" {
+            return L(n == 1 ? "search_match_one" : "search_match_many")
+        }
         let mod10 = n % 10
         let mod100 = n % 100
-        if mod10 == 1 && mod100 != 11 { return "совпадение" }
-        if (2...4).contains(mod10) && !(12...14).contains(mod100) { return "совпадения" }
-        return "совпадений"
+        if mod10 == 1 && mod100 != 11 { return L("search_match_one") }
+        if (2...4).contains(mod10) && !(12...14).contains(mod100) { return L("search_match_few") }
+        return L("search_match_many")
     }
 }
 
@@ -946,38 +949,38 @@ struct NodeActionButtons: View {
             Button {
                 session.toggleFavorite(nodeNum)
             } label: {
-                Label(isFavorite ? "Не избранное" : "В избранное",
+                Label(isFavorite ? L("node_card_unfavorite") : L("node_card_add_favorite"),
                       systemImage: isFavorite ? "star.slash" : "star")
             }
             Button {
                 session.toggleMuted(nodeNum)
             } label: {
-                Label(isMuted ? "Разглушить" : "Заглушить",
+                Label(isMuted ? L("node_card_unmute") : L("node_card_mute"),
                       systemImage: isMuted ? "bell" : "bell.slash")
             }
             Button {
                 session.toggleIgnored(nodeNum)
             } label: {
-                Label(isIgnored ? "Не игнорировать" : "Игнорировать",
+                Label(isIgnored ? L("node_card_unignore") : L("node_card_ignore"),
                       systemImage: isIgnored ? "eye" : "eye.slash")
             }
             Spacer()
             Button(role: .destructive) {
                 confirmDelete = true
             } label: {
-                Label("Удалить ноду…", systemImage: "trash")
+                Label(L("node_card_delete"), systemImage: "trash")
             }
         }
         .buttonStyle(.bordered)
         .controlSize(.small)
         .disabled(session.state != .connected)
-        .alert("Удалить ноду?", isPresented: $confirmDelete) {
-            Button("Отмена", role: .cancel) {}
-            Button("Удалить", role: .destructive) {
+        .alert(Text(L("node_card_delete_confirm_title")), isPresented: $confirmDelete) {
+            Button(L("common_cancel"), role: .cancel) {}
+            Button(L("common_delete"), role: .destructive) {
                 session.removeNode(nodeNum)
             }
         } message: {
-            Text("Нода будет удалена из памяти рации (admin remove_by_nodenum), а её история чата — на этом устройстве. Это действие необратимо.")
+            Text(L("node_card_delete_confirm_message"))
         }
     }
 }

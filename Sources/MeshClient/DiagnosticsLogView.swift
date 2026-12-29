@@ -17,7 +17,7 @@ struct DiagnosticsLogView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                Text("Журнал диагностики").font(.headline)
+                Text(L("settings_diagnostics_log_title")).font(.headline)
                 Spacer()
                 if let statusNote {
                     Text(statusNote)
@@ -25,9 +25,9 @@ struct DiagnosticsLogView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                Button("Копировать") { copyToClipboard() }
-                Button("Сохранить…") { saveCopy() }
-                Button("Обновить") { reload() }
+                Button(L("common_copy")) { copyToClipboard() }
+                Button(L("common_save_ellipsis")) { saveCopy() }
+                Button(L("common_refresh")) { reload() }
             }
             Text(Diagnostics.url.path)
                 .font(.caption2)
@@ -36,7 +36,7 @@ struct DiagnosticsLogView: View {
                 .truncationMode(.middle)
                 .textSelection(.enabled)
             ScrollView {
-                Text(text.isEmpty ? "(журнал пуст)" : text)
+                Text(text.isEmpty ? L("settings_diagnostics_empty") : text)
                     .font(.system(size: 10, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -59,7 +59,7 @@ struct DiagnosticsLogView: View {
         guard let contents = try? String(contentsOf: Diagnostics.url, encoding: .utf8) else {
             if !quiet {
                 text = ""
-                statusNote = "журнал не найден"
+                statusNote = L("settings_diagnostics_not_found")
             }
             return
         }
@@ -71,7 +71,7 @@ struct DiagnosticsLogView: View {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
-        statusNote = "Скопировано в буфер (~\(max(1, text.count / 1024)) КБ)"
+        statusNote = L("settings_diagnostics_copied", max(1, text.count / 1024))
     }
 
     private func saveCopy() {
@@ -82,9 +82,9 @@ struct DiagnosticsLogView: View {
             guard response == .OK, let url = panel.url else { return }
             do {
                 try text.write(to: url, atomically: true, encoding: .utf8)
-                statusNote = "Сохранено: \(url.lastPathComponent)"
+                statusNote = L("settings_diagnostics_saved", url.lastPathComponent)
             } catch {
-                statusNote = "Ошибка сохранения: \(error.localizedDescription)"
+                statusNote = L("settings_diagnostics_save_error", error.localizedDescription)
             }
         }
     }

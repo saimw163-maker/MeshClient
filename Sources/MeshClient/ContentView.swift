@@ -30,11 +30,11 @@ struct ContentView: View {
         case .node(let num):
             return session.nodes[num]?.displayName ?? String(format: "!%08x", num)
         case .channel(let idx):
-            return session.channels[idx]?.name ?? "Канал \(idx)"
+            return session.channels[idx]?.name ?? L("common_channel_fallback", Int(idx))
         case .device:
-            return "Устройство"
+            return L("nav_device")
         case .map:
-            return "Карта"
+            return L("nav_map")
         case .none:
             return ""
         }
@@ -77,9 +77,9 @@ struct ContentView: View {
                 Button {
                     openWindow(id: "app-settings")
                 } label: {
-                    Label("Настройки приложения", systemImage: "slider.horizontal.3")
+                    Label(L("settings_app_label"), systemImage: "slider.horizontal.3")
                 }
-                .help("Настройки приложения (⌘,): внешний вид, чаты, алерты, диагностика")
+                .help(L("settings_app_help"))
             }
             // Справка — отдельная кнопка тулбара (на уровне палитры), со своей
             // иконкой; дублирует «MeshClient → Справка» в строке меню
@@ -87,17 +87,17 @@ struct ContentView: View {
                 Button {
                     openWindow(id: "help")
                 } label: {
-                    Label("Справка", systemImage: "questionmark.circle")
+                    Label(L("menu_help"), systemImage: "questionmark.circle")
                 }
-                .help("Справка по всем возможностям приложения")
+                .help(L("nav_help_tooltip"))
             }
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     session.selection = .map
                 } label: {
-                    Label("Карта", systemImage: "map")
+                    Label(L("nav_map"), systemImage: "map")
                 }
-                .help("Карта узлов mesh-сети (позиции из NodeInfo)")
+                .help(L("nav_map_tooltip"))
                 .disabled(session.state != .connected && session.state != .connecting)
             }
             ToolbarItem(placement: .primaryAction) {
@@ -107,11 +107,11 @@ struct ContentView: View {
                 Button {
                     session.refreshNodes()
                 } label: {
-                    Label(session.refreshingNodes ? "Обновляю…" : "Обновить ноды",
+                    Label(session.refreshingNodes ? L("nav_nodes_refreshing") : L("nav_nodes_refresh"),
                           systemImage: session.refreshingNodes
                               ? "arrow.triangle.2.circlepath" : "arrow.clockwise")
                 }
-                .help("Принудительно запросить базу узлов с рации (полный дамп node_info)")
+                .help(L("nav_nodes_refresh_tooltip"))
                 .disabled(session.state != .connected || session.refreshingNodes)
             }
         }
@@ -126,17 +126,17 @@ enum NodeFilter: String, CaseIterable {
 
     var label: String {
         switch self {
-        case .all: return "Все"
-        case .favorite: return "Избранные"
-        case .heard: return "Слышимые"
+        case .all: return L("nav_filter_all")
+        case .favorite: return L("nav_filter_favorite")
+        case .heard: return L("nav_filter_heard")
         }
     }
 
     var help: String {
         switch self {
-        case .all: return "Без фильтров — все ноды"
-        case .favorite: return "Только избранные ноды"
-        case .heard: return "Ноды, слышанные за последний час («в эфире»)"
+        case .all: return L("nav_filter_all_help")
+        case .favorite: return L("nav_filter_favorite_help")
+        case .heard: return L("nav_filter_heard_help")
         }
     }
 }
@@ -188,7 +188,7 @@ struct SidebarView: View {
 
     var body: some View {
         List(selection: $session.selection) {
-            Section("Устройство") {
+            Section(L("nav_device")) {
                 DeviceSection()
                     .tag(ChatSelection.device)
             }
@@ -208,19 +208,19 @@ struct SidebarView: View {
                 Button {
                     showChannelCreator = true
                 } label: {
-                    Label("Новый канал", systemImage: "plus.circle")
+                    Label(L("channel_editor_new"), systemImage: "plus.circle")
                         .font(.caption)
                 }
                 .buttonStyle(.plain)
                 .disabled(session.state != .connected)
             } header: {
-                Text("Каналы (\(filteredChannels.count))")
+                Text(L("nav_channels_count", filteredChannels.count))
             }
 
             // Результаты глобального поиска сообщений (0.13.0 §4) — над
             // списком нод; тап открывает чат (порт Android NodesScreen)
             if !messageHits.isEmpty {
-                Section("Сообщения (\(messageHits.count))") {
+                Section(L("nav_messages_count", messageHits.count)) {
                     ForEach(Array(messageHits.enumerated()), id: \.offset) { _, hit in
                         Button {
                             session.selection = selectionForHit(hit)
@@ -252,13 +252,13 @@ struct SidebarView: View {
                     Button {
                         sortNearby.toggle()
                     } label: {
-                        Label(sortNearby ? "По расстоянию ✓" : "По расстоянию",
+                        Label(sortNearby ? L("nav_sort_by_distance") + " ✓" : L("nav_sort_by_distance"),
                               systemImage: "arrow.up.arrow.down")
                             .font(.caption)
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(sortNearby ? Color.accentColor : Color.secondary)
-                    .help("Сортировать ноды по расстоянию от нашей позиции")
+                    .help(L("nav_sort_by_distance_help"))
                 }
 
                 if session.nodesSyncInProgress {
@@ -270,7 +270,7 @@ struct SidebarView: View {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Идет обновление")
+                        Text(L("nav_updating"))
                         Spacer()
                     }
                     .font(.caption)
@@ -283,7 +283,7 @@ struct SidebarView: View {
                     // Сводка приёмки: ноды, чей nodeinfo слышен за последний час
                     HStack(spacing: 6) {
                         Image(systemName: "dot.radiowaves.left.and.right")
-                        Text("Слышу за час: \(recentlyHeardCount) из \(visibleNodes.count)")
+                        Text(L("nav_heard_summary", recentlyHeardCount, visibleNodes.count))
                         Spacer()
                     }
                     .font(.caption)
@@ -298,12 +298,12 @@ struct SidebarView: View {
                 }
 
             } header: {
-                Text("Узлы (\(filteredNodes.count))")
+                Text(L("nav_nodes_count", filteredNodes.count))
             }
         }
         .listStyle(.sidebar)
         .searchable(text: $searchText, placement: .sidebar,
-                    prompt: "Поиск нод, каналов и сообщений")
+                    prompt: L("search_prompt"))
         .onChange(of: searchText) { _, newValue in
             // Глобальный поиск сообщений (0.13.0 §4): синхронный FTS5/LIKE-
             // запрос к локальной SQLite (очередь store) — дебаунс не нужен
@@ -320,11 +320,11 @@ struct SidebarView: View {
 
     private var emptyChannelsText: String {
         if !searchText.isEmpty && messageHits.isEmpty {
-            return "Ничего не найдено по запросу «\(searchText)»"
+            return L("nav_search_no_results", searchText)
         }
         return session.state == .connected || session.state == .connecting
-            ? "Каналы появятся после загрузки конфигурации"
-            : "Нет подключения к рации"
+            ? L("nav_channels_loading")
+            : L("nav_no_radio")
     }
 
     /// Открыть чат из результата поиска сообщений (0.13.0 §4):
@@ -343,19 +343,19 @@ struct SidebarView: View {
             return session.nodes[num]?.displayName ?? String(format: "!%08x", num)
         }
         let idx = Int32(String(hit.convKey.dropFirst(5))) ?? 0
-        return session.channels[idx]?.name ?? "Канал \(idx)"
+        return session.channels[idx]?.name ?? L("common_channel_fallback", Int(idx))
     }
 
     /// Текст пустого списка нод: учитывает активный быстрый фильтр и поиск
     private var emptyNodesText: String {
         if nodeFilter != .all {
-            let base = "По фильтру «\(nodeFilter.label)» нод нет"
+            let base = L("nav_filter_empty", nodeFilter.label)
             return searchText.isEmpty
                 ? base
-                : "\(base) — и по запросу «\(searchText)» тоже"
+                : L("nav_filter_empty_and_search", nodeFilter.label, searchText)
         }
         return searchText.isEmpty || !messageHits.isEmpty ? configStatusText
-             : "Ничего не найдено по запросу «\(searchText)»"
+             : L("nav_search_no_results", searchText)
     }
 
     /// Узлы, отфильтрованные быстрым фильтром (избранное / слышимые за час)
@@ -420,14 +420,14 @@ struct SidebarView: View {
 
     private var configStatusText: String {
         if session.state != .connected && session.state != .connecting {
-            return "Нет подключения к рации. Нажмите «Найти рацию»."
+            return L("nav_no_radio_scan", L("nav_find_radio"))
         }
         if session.configReady {
-            return "Пока нет узлов. Они появятся, когда рация услышит другие ноды в mesh-сети."
+            return L("nav_no_nodes_yet")
         }
         return session.configPacketsReceived > 0
-            ? "Загружаю базу узлов… (\(session.configPacketsReceived) пакетов)"
-            : "Загружаю базу узлов…"
+            ? L("nav_loading_nodes_packets", session.configPacketsReceived)
+            : L("nav_loading_nodes")
     }
 
     /// Все узлы mesh-сети, кроме нас самих — по клику открывается (или создаётся) чат
@@ -472,7 +472,7 @@ struct SidebarView: View {
     private var visibleChannels: [ChannelInfo] {
         var result = session.channels
         for (index, messages) in session.channelMessages where result[index] == nil {
-            result[index] = ChannelInfo(index: index, name: "Канал \(index)", uplinkEnabled: false, roleRaw: 2)
+            result[index] = ChannelInfo(index: index, name: L("common_channel_fallback", Int(index)), uplinkEnabled: false, roleRaw: 2)
         }
         return result.values
             .filter { !$0.isDisabled }
@@ -515,7 +515,7 @@ struct ChannelRow: View {
                     Image(systemName: "bell.slash")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .help("Уведомления канала заглушены")
+                        .help(L("nav_channel_muted_help"))
                 }
                 Spacer()
                 if unread > 0 {
@@ -528,13 +528,13 @@ struct ChannelRow: View {
                 }
             }
             if let lastMessage {
-                Text((lastMessage.isIncoming ? "" : "Вы: ") + lastMessage.text)
+                Text((lastMessage.isIncoming ? "" : L("common_you") + ": ") + lastMessage.text)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             } else {
                 HStack(spacing: 4) {
-                    Text("Групповой чат канала")
+                    Text(L("nav_channel_group_chat"))
                     Text("·")
                     Text(info.keyKindText)
                         .foregroundStyle(info.pskSize == 1 ? Color.orange : Color.secondary)
@@ -555,7 +555,7 @@ struct ChannelRow: View {
             Button {
                 session.toggleChannelMuted(info.index)
             } label: {
-                Label(session.isChannelMuted(info.index) ? "Включить уведомления" : "Заглушить уведомления",
+                Label(session.isChannelMuted(info.index) ? L("common_unmute_notifications") : L("common_mute_notifications"),
                       systemImage: session.isChannelMuted(info.index) ? "bell" : "bell.slash")
             }
         }
@@ -585,35 +585,35 @@ struct DeviceSection: View {
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                     Spacer()
-                    Button("Отключить") { session.disconnect() }
+                    Button(L("common_disconnect")) { session.disconnect() }
                         .buttonStyle(.bordered)
                 }
                 if let mode = session.pairingModeText {
                     HStack(spacing: 6) {
                         Image(systemName: session.pairingIsOpen ? "lock.open" : "lock.fill")
-                        Text("Спаривание: \(mode)")
+                        Text(L("nav_pairing_mode", mode))
                     }
                     .font(.caption)
                     .foregroundStyle(session.pairingIsOpen ? .orange : .secondary)
                 }
                 if let fw = session.firmwareVersion {
-                    Text("Прошивка: \(fw)")
+                    Text(L("nav_firmware", fw))
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
             case .scanning:
                 HStack {
                     ProgressView().controlSize(.small)
-                    Text("Сканирую…")
+                    Text(L("nav_scanning"))
                     Spacer()
-                    Button("Стоп") { session.stopScanning() }
+                    Button(L("common_stop")) { session.stopScanning() }
                         .buttonStyle(.bordered)
                 }
             default:
                 Button {
                     session.scan()
                 } label: {
-                    Label("Найти рацию", systemImage: "magnifyingglass")
+                    Label(L("nav_find_radio"), systemImage: "magnifyingglass")
                 }
                 .buttonStyle(.borderedProminent)
             }
@@ -647,7 +647,7 @@ struct DeviceRow: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Button("Подключить") {
+            Button(L("common_connect")) {
                 session.connect(device)
             }
             .buttonStyle(.bordered)
@@ -689,28 +689,28 @@ struct ConversationRow: View {
                         .fill(node?.isRecentlyHeard() == true ? Color.green : Color.clear)
                         .frame(width: 7, height: 7)
                         .help(node?.isRecentlyHeard() == true
-                              ? "В эфире: nodeinfo слышался за последний час"
-                              : "Позиция/nodeinfo не слышался за последний час")
+                              ? L("nav_row_on_air_help")
+                              : L("nav_row_off_air_help"))
                     Text(title)
                         .font(.body)
                         .fontWeight(isSelected || unread > 0 ? .semibold : .regular)
                         .lineLimit(1)
                     // Локальная заметка ноды («чья это нода» в большой сети)
                     if let note = session.nodeNotes[nodeNum], !note.isEmpty {
-                        Text("«\(note)»")
+                        Text(L("nav_node_note_quoted", note))
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .help(note)
                     }
                     if let hops = node?.hopsAway {
-                        Text("\(hops) хоп.")
+                        Text(hops == 1 ? L("chat_hops_one", hops) : L("chat_hops_many", hops))
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
                             .background(Capsule().fill(Color.secondary.opacity(0.12)))
-                            .help("Хопов от этой ноды до нас (NodeInfo.hops_away)")
+                            .help(L("nav_row_hops_help"))
                     }
                     if let lat = node?.latitude, let lon = node?.longitude,
                        !(lat == 0 && lon == 0) {
@@ -718,7 +718,7 @@ struct ConversationRow: View {
                         Image(systemName: "mappin")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .help(String(format: "Геопозиция: %.4f, %.4f — показывается на карте", lat, lon))
+                            .help(L("node_card_geo_tooltip", lat, lon))
                     }
                     // Географическое расстояние до ноды (haversine; полный
                     // текст с пеленгом — в тултипе и в панели ноды)
@@ -734,19 +734,19 @@ struct ConversationRow: View {
                         Image(systemName: "star.fill")
                             .font(.caption2)
                             .foregroundStyle(.yellow)
-                            .help("Избранная нода")
+                            .help(L("nav_row_is_favorite"))
                     }
                     if isMuted {
                         Image(systemName: "bell.slash")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .help("Уведомления заглушены")
+                            .help(L("nav_row_is_muted"))
                     }
                     if isIgnored {
                         Image(systemName: "eye.slash")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
-                            .help("Игнорируется: рация игнорирует пакеты этой ноды")
+                            .help(L("nav_row_is_ignored"))
                     }
                 }
                 Spacer()
@@ -760,12 +760,12 @@ struct ConversationRow: View {
                 }
             }
             if let lastMessage {
-                Text((lastMessage.isIncoming ? "" : "Вы: ") + lastMessage.text)
+                Text((lastMessage.isIncoming ? "" : L("common_you") + ": ") + lastMessage.text)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             } else {
-                Text("Нет сообщений")
+                Text(L("nav_no_messages"))
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             }
@@ -781,35 +781,35 @@ struct ConversationRow: View {
             Button {
                 session.toggleFavorite(nodeNum)
             } label: {
-                Label(isFavorite ? "Убрать из избранного" : "В избранное",
+                Label(isFavorite ? L("node_card_unfavorite_ctx") : L("node_card_add_favorite"),
                       systemImage: isFavorite ? "star.slash" : "star")
             }
             Button {
                 session.toggleMuted(nodeNum)
             } label: {
-                Label(isMuted ? "Включить уведомления" : "Заглушить уведомления",
+                Label(isMuted ? L("common_unmute_notifications") : L("common_mute_notifications"),
                       systemImage: isMuted ? "bell" : "bell.slash")
             }
             Button {
                 session.toggleIgnored(nodeNum)
             } label: {
-                Label(isIgnored ? "Прекратить игнорировать" : "Игнорировать",
+                Label(isIgnored ? L("node_card_stop_ignoring") : L("node_card_ignore"),
                       systemImage: isIgnored ? "eye" : "eye.slash")
             }
             Divider()
             Button(role: .destructive) {
                 confirmDelete = true
             } label: {
-                Label("Удалить ноду…", systemImage: "trash")
+                Label(L("node_card_delete"), systemImage: "trash")
             }
         }
-        .alert("Удалить ноду?", isPresented: $confirmDelete) {
-            Button("Отмена", role: .cancel) {}
-            Button("Удалить", role: .destructive) {
+        .alert(Text(L("node_card_delete_confirm_title")), isPresented: $confirmDelete) {
+            Button(L("common_cancel"), role: .cancel) {}
+            Button(L("common_delete"), role: .destructive) {
                 session.removeNode(nodeNum)
             }
         } message: {
-            Text("Нода будет удалена из памяти рации (admin remove_by_nodenum), а её история чата — на этом устройстве. Это действие необратимо.")
+            Text(L("node_card_delete_confirm_message"))
         }
     }
 }
@@ -866,7 +866,7 @@ struct DetailPlaceholder: View {
                 .foregroundStyle(.tertiary)
             Text("MeshClient")
                 .font(.title2.bold())
-            Text("Найдите и подключитесь к рации Meshtastic по Bluetooth, затем выберите узел в списке чатов.")
+            Text(L("app_welcome_hint"))
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

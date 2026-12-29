@@ -76,7 +76,7 @@ enum ChatExportUI {
             .replacingOccurrences(of: #"[/\\:*?"<>|\r\n\t]"#,
                                   with: "_", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = safe.isEmpty ? "чат" : safe
+        let title = safe.isEmpty ? L("export_chat_fallback") : safe
         return "MeshClient-\(title)-\(datePart).\(format.fileExtension)"
     }
 
@@ -95,8 +95,8 @@ enum ChatExportUI {
     static func save(snapshot: ChatExport.Snapshot, format: ChatExport.Format,
                      chatTitle: String, onError: @escaping (String) -> Void) {
         let panel = NSSavePanel()
-        panel.title = "Экспорт истории"
-        panel.prompt = "Сохранить"
+        panel.title = L("export_panel_title")
+        panel.prompt = L("common_save")
         panel.allowedContentTypes = [contentType(format)]
         panel.nameFieldStringValue = suggestedFilename(chatTitle: chatTitle, format: format)
         panel.begin { response in
@@ -113,7 +113,7 @@ enum ChatExportUI {
                 } catch {
                     Diagnostics.log("Ошибка экспорта истории: \(error.localizedDescription)")
                     DispatchQueue.main.async {
-                        onError("Не удалось сохранить файл: \(error.localizedDescription)")
+                        onError(L("export_save_failed", error.localizedDescription))
                     }
                 }
             }
@@ -132,8 +132,8 @@ enum ChatExportUI {
     /// состояние сессии на момент клика).
     /// Имя отличается от SwiftUI.Menu намеренно (без коллизии имён)
     struct ExportMenu: View {
-        var label: String = "Экспорт истории…"
-        var help: String = "Сохранить историю в файл (JSON, CSV или HTML)"
+        var label: String = L("export_menu_label")
+        var help: String = L("export_menu_help")
         let session: MeshSession
         let target: Target
         /// Заголовок чата для suggested filename
@@ -176,8 +176,8 @@ enum NodePositionsSave {
                      format: NodePositionsExport.Format,
                      onError: @escaping (String) -> Void) {
         let panel = NSSavePanel()
-        panel.title = "Экспорт позиций"
-        panel.prompt = "Сохранить"
+        panel.title = L("export_positions")
+        panel.prompt = L("common_save")
         // gpx/kml — расширенные типы; нет в системе — без ограничения
         if let ext = UTType(filenameExtension: format.rawValue) {
             panel.allowedContentTypes = [ext]
@@ -194,7 +194,7 @@ enum NodePositionsSave {
                 } catch {
                     Diagnostics.log("Ошибка экспорта позиций: \(error.localizedDescription)")
                     DispatchQueue.main.async {
-                        onError("Не удалось сохранить файл: \(error.localizedDescription)")
+                        onError(L("export_save_failed", error.localizedDescription))
                     }
                 }
             }

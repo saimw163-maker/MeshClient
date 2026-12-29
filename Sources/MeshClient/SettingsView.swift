@@ -13,9 +13,9 @@ enum AppTheme: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
-        case .system: return "Системная"
-        case .light: return "Светлая"
-        case .dark: return "Тёмная"
+        case .system: return L("settings_theme_system")
+        case .light: return L("settings_theme_light")
+        case .dark: return L("settings_theme_dark")
         }
     }
 
@@ -64,114 +64,97 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Section("Внешний вид") {
-                Picker("Тема", selection: $appTheme) {
+            Section(L("settings_appearance")) {
+                Picker(L("settings_theme_label"), selection: $appTheme) {
                     ForEach(AppTheme.allCases) { theme in
                         Text(theme.label).tag(theme)
                     }
                 }
                 .pickerStyle(.segmented)
 
-                Text("Применяется мгновенно: окно, пузыри чатов и фон "
-                   + "в стиле Telegram следуют выбранной теме. «Системная» "
-                   + "переключается вместе с темой macOS.")
+                Text(L("settings_appearance_caption"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Section("Чаты") {
-                Toggle("Показывать позиционные рассылки каналов", isOn: Binding(
+            Section(L("settings_chats")) {
+                Toggle(L("settings_show_channel_positions"), isOn: Binding(
                     get: { session.showChannelPositions },
                     set: { session.setShowChannelPositions($0) }
                 ))
-                Text("Выключено (по умолчанию): позиции, которые рации других "
-                   + "узлов транслируют в канал (LongFast и др.), обновляют их "
-                   + "координаты на карте, но не создают сообщения в чатах "
-                   + "каналов — как в официальном клиенте Meshtastic. Личные "
-                   + "позиции (отправленные в личный чат) показываются всегда.")
+                Text(L("settings_channel_positions_caption"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Section("Экспорт истории") {
+            Section(L("settings_export_history")) {
                 // Экспорт всей истории одним файлом (фича 0.10.0; паритет
                 // с Android SettingsScreen → «Экспорт всей истории…»)
-                ChatExportUI.ExportMenu(label: "Экспорт всей истории…",
-                                  help: "Сохранить все личные чаты и каналы в один файл (JSON, CSV или HTML)",
+                ChatExportUI.ExportMenu(label: L("export_all_history"),
+                                  help: L("export_all_history_help"),
                                   session: session, target: .all,
-                                  chatTitle: "Все чаты",
+                                  chatTitle: L("export_all_chats"),
                                   onError: {
                                       exportErrorMessage = $0
                                       showExportError = true
                                   })
                     .disabled(!ChatExportUI.hasAnyHistory(session: session))
-                Text("Все личные чаты и каналы одним файлом в формате JSON, "
-                   + "CSV или HTML. Tapback-реакции не экспортируются.")
+                Text(L("settings_export_caption"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Section("Алерты") {
-                Toggle("Включить алерты нод", isOn: Binding(
+            Section(L("alerts_title")) {
+                Toggle(L("alerts_enable"), isOn: Binding(
                     get: { session.alertsEnabled },
                     set: { session.setAlertsEnabled($0) }
                 ))
-                Toggle("Новая нода в сети", isOn: Binding(
+                Toggle(L("alerts_new_node"), isOn: Binding(
                     get: { session.notifyAboutNewNodes },
                     set: { session.setNotifyAboutNewNodes($0) }
                 ))
-                Toggle("Нода пропала (не слышна N часов)", isOn: Binding(
+                Toggle(L("alerts_not_heard"), isOn: Binding(
                     get: { session.notHeardAlertEnabled },
                     set: { session.setNotHeardAlertEnabled($0) }
                 ))
-                Toggle("Только для избранных нод", isOn: Binding(
+                Toggle(L("alerts_favorites_only"), isOn: Binding(
                     get: { session.alertsFavoritesOnly },
                     set: { session.setAlertsFavoritesOnly($0) }
                 ))
-                Stepper("Порог батареи: \(session.batteryAlertThreshold)%",
+                Stepper(L("alerts_battery_threshold", session.batteryAlertThreshold),
                         value: Binding(
                             get: { session.batteryAlertThreshold },
                             set: { session.setBatteryAlertThreshold($0) }
                         ), in: 5...50, step: 5)
-                Stepper("Не слышна: \(session.notHeardAlertHours) ч",
+                Stepper(L("alerts_not_heard_hours", session.notHeardAlertHours),
                         value: Binding(
                             get: { session.notHeardAlertHours },
                             set: { session.setNotHeardAlertHours($0) }
                         ), in: 1...168, step: 1)
-                Text("Уведомление, когда батарея ноды опускается ниже порога "
-                   + "или нода не слышна N часов (сообщения в истории не "
-                   + "погибают). Учитываются только реальные проценты батареи: "
-                   + "питание USB и неизвестный уровень игнорируются. Своя "
-                   + "нода не алертится. Новая нода уведомляется при первом "
-                   + "упоминании в сети после загрузки базы — вне зависимости "
-                   + "от «только для избранных»; при переподключении дамп "
-                   + "базы молчит, чтобы не заспамить уведомлениями.")
+                Text(L("alerts_caption"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Section("Диагностика") {
-                Button("Открыть журнал диагностики…") {
+            Section(L("settings_diagnostics")) {
+                Button(L("settings_diagnostics_open")) {
                     showDiagnostics = true
                 }
-                Text("Журнал работы приложения: подключения, трассировка, ошибки. "
-                   + "Копируйте или сохраняйте копию для отчёта о проблеме.")
+                Text(L("settings_diagnostics_caption"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            Section("Справка") {
-                Button("Открыть справку…") {
+            Section(L("menu_help")) {
+                Button(L("settings_help_open")) {
                     showHelp = true
                 }
-                Text("Описание всех возможностей приложения: подключение, чаты, "
-                   + "карта, управление нодами, трассировка маршрута, уровень "
-                   + "приёма, телеметрия и настройки.")
+                Text(L("settings_help_caption"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -186,8 +169,8 @@ struct SettingsView: View {
         .sheet(isPresented: $showHelp) {
             HelpView()
         }
-        .alert("Ошибка экспорта", isPresented: $showExportError) {
-            Button("ОК", role: .cancel) {}
+        .alert(Text(L("export_error_title")), isPresented: $showExportError) {
+            Button(L("common_ok"), role: .cancel) {}
         } message: {
             Text(exportErrorMessage)
         }

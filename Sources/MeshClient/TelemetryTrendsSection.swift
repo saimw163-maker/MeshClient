@@ -16,21 +16,21 @@ struct TelemetryTrendsSection: View {
         let series = TelemetryTrends.series(samples: samples)
         if !series.battery.isEmpty || !series.voltage.isEmpty || !series.temperature.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Тренды")
+                Text(L("node_card_trends"))
                     .font(.callout.weight(.semibold))
 
                 if let last = series.battery.last {
-                    trendRow("Батарея", TelemetryTrends.formatBattery(last.value), color: .green) {
+                    trendRow(L("node_card_battery"), TelemetryTrends.formatBattery(last.value), color: .green) {
                         sparkline(series.battery, color: .green)
                     }
                 }
                 if let last = series.voltage.last {
-                    trendRow("Напряжение", TelemetryTrends.formatVoltage(last.value), color: .blue) {
+                    trendRow(L("node_card_voltage"), TelemetryTrends.formatVoltage(last.value), color: .blue) {
                         sparkline(series.voltage, color: .blue)
                     }
                 }
                 if let last = series.temperature.last {
-                    trendRow("Температура", TelemetryTrends.formatTemperature(last.value), color: .orange) {
+                    trendRow(L("node_card_temperature"), TelemetryTrends.formatTemperature(last.value), color: .orange) {
                         sparkline(series.temperature, color: .orange)
                     }
                 }
@@ -39,12 +39,12 @@ struct TelemetryTrendsSection: View {
                 // формат даты — как у строки «В сети» (.abbreviated + .shortened)
                 if let firstTs = samples.map({ $0.ts }).min(),
                    let lastTs = samples.map({ $0.ts }).max() {
-                    Text("\(samples.count) наблюдений · "
-                         + Date(timeIntervalSince1970: TimeInterval(firstTs))
-                            .formatted(date: .abbreviated, time: .shortened)
-                         + " — "
-                         + Date(timeIntervalSince1970: TimeInterval(lastTs))
-                            .formatted(date: .abbreviated, time: .shortened))
+                    Text(L("node_card_trends_period",
+                            samples.count,
+                            Date(timeIntervalSince1970: TimeInterval(firstTs))
+                                .formatted(date: .abbreviated, time: .shortened),
+                            Date(timeIntervalSince1970: TimeInterval(lastTs))
+                                .formatted(date: .abbreviated, time: .shortened)))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

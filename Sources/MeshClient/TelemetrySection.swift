@@ -10,10 +10,10 @@ enum TelemetryFormat {
         let h = (total % 86400) / 3600
         let m = (total % 3600) / 60
         let s = total % 60
-        if d > 0 { return "\(d)д \(h)ч \(m)м" }
-        if h > 0 { return "\(h)ч \(m)м" }
-        if m > 0 { return "\(m)м \(s)с" }
-        return "\(s)с"
+        if d > 0 { return L("node_card_uptime_d", d, h, m) }
+        if h > 0 { return L("node_card_uptime_h", h, m) }
+        if m > 0 { return L("node_card_uptime_m", m, s) }
+        return L("node_card_uptime_s", s)
     }
 
     /// Канал PowerMetrics: «5.12 V · 0.250 A» (nil — ни одного значения)
@@ -44,57 +44,57 @@ struct TelemetryInfoGrid: View {
     var body: some View {
         Grid(horizontalSpacing: 14, verticalSpacing: 5) {
             if let battery = node.batteryText {
-                infoRow("Батарея", battery)
+                infoRow(L("node_card_battery"), battery)
             }
             if let voltage = node.voltage, voltage > 0 {
-                infoRow("Напряжение", String(format: "%.2f V", voltage))
+                infoRow(L("node_card_voltage"), String(format: "%.2f V", voltage))
             }
             if let util = node.channelUtilization, util > 0 {
                 // Прошивка шлёт значения в процентах 0–100 (замер на живом
                 // узле: chUtil=1.6–7.9) — показываем как есть, без ×100
                 // (паритет с официальным клиентом: 6.158 → «6.2%»)
-                infoRow("Загрузка канала", String(format: "%.1f%%", util))
+                infoRow(L("node_card_channel_util"), String(format: "%.1f%%", util))
             }
             if let airtime = node.airUtilTx, airtime > 0 {
-                infoRow("Эфирное время (Tx)", String(format: "%.1f%%", airtime))
+                infoRow(L("node_card_airtime"), String(format: "%.1f%%", airtime))
             }
             if let uptime = node.uptimeSeconds {
-                infoRow("Аптайм", TelemetryFormat.uptime(uptime))
+                infoRow(L("node_card_uptime_label"), TelemetryFormat.uptime(uptime))
             }
             if let tel = node.telemetry {
-                infoRow("Телеметрия",
-                        tel.updatedAt.formatted(.relative(presentation: .named)))
+                infoRow(L("node_card_telemetry_label"),
+                         tel.updatedAt.formatted(.relative(presentation: .named)))
                 if tel.hasEnvironment {
                     if let t = tel.temperature {
-                        infoRow("Температура", String(format: "%.1f °C", t))
+                        infoRow(L("node_card_temperature"), String(format: "%.1f °C", t))
                     }
                     if let h = tel.humidity {
-                        infoRow("Влажность", String(format: "%.0f%%", h))
+                        infoRow(L("node_card_humidity"), String(format: "%.0f%%", h))
                     }
                     if let p = tel.pressure {
-                        infoRow("Давление", String(format: "%.0f гПа", p))
+                        infoRow(L("node_card_pressure"), L("node_card_pressure_value", p))
                     }
                     if let g = tel.gasResistance {
-                        infoRow("Газ (сопротивление)", String(format: "%.1f МОм", g))
+                        infoRow(L("node_card_gas_resistance"), L("node_card_gas_value", g))
                     }
                     if let v = tel.envVoltage, v > 0 {
-                        infoRow("Напряжение датчика", String(format: "%.2f V", v))
+                        infoRow(L("node_card_sensor_voltage"), String(format: "%.2f V", v))
                     }
                     if let c = tel.current {
-                        infoRow("Ток", String(format: "%.3f A", c))
+                        infoRow(L("node_card_current"), String(format: "%.3f A", c))
                     }
                     if let i = tel.iaq {
-                        infoRow("Качество воздуха (IAQ)", "\(i)")
+                        infoRow(L("node_card_iaq"), "\(i)")
                     }
                 }
                 if let t = TelemetryFormat.powerText(tel.ch1Voltage, tel.ch1Current) {
-                    infoRow("Питание, канал 1", t)
+                    infoRow(L("node_card_power_channel", 1), t)
                 }
                 if let t = TelemetryFormat.powerText(tel.ch2Voltage, tel.ch2Current) {
-                    infoRow("Питание, канал 2", t)
+                    infoRow(L("node_card_power_channel", 2), t)
                 }
                 if let t = TelemetryFormat.powerText(tel.ch3Voltage, tel.ch3Current) {
-                    infoRow("Питание, канал 3", t)
+                    infoRow(L("node_card_power_channel", 3), t)
                 }
             }
         }

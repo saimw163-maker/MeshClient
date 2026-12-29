@@ -288,10 +288,10 @@ struct MapView: View {
         // Без navigationTitle: заголовок окна держит ContentView.windowTitle
         // («MeshClient <версия> · <место>», 0.15.0) — внутренний перекрывал бы его
         .navigationSubtitle(heardOnly
-                            ? "Нод в эфире (за час): \(positionedNodes.count)"
+                            ? L("map_subtitle_heard", positionedNodes.count)
                             : (positionedNodes.isEmpty
-                               ? "Нет узлов с позицией"
-                               : "Узлов с позицией: \(positionedNodes.count)"))
+                               ? L("map_subtitle_no_nodes")
+                               : L("map_subtitle_nodes", positionedNodes.count)))
         .overlay(alignment: .topTrailing) {
             // Действия карты — ОВЕРЛЕЙ: кнопки работают (SwiftUI-слой
             // поверх MKMapView; ограничением являлись только аннотации
@@ -299,32 +299,32 @@ struct MapView: View {
             HStack(spacing: 8) {
                 // Режим «В эфире»: фильтр карты по слышимости за последний час
                 Toggle(isOn: $heardOnly) {
-                    Label("В эфире", systemImage: "dot.radiowaves.left.and.right")
+                    Label(L("map_heard_toggle"), systemImage: "dot.radiowaves.left.and.right")
                         .font(.caption.weight(.medium))
                 }
                 .toggleStyle(.button)
-                .help("Показывать на карте только ноды, слышанные за последний час; зелёные трассы — от своей ноды к каждой слышимой")
+                .help(L("map_heard_help"))
                 // «Показать все» — вписать все ноды с позициями в вид
                 // (координатор применяет fit-all по изменению счётчика)
                 Button {
                     centerRequest += 1
                 } label: {
-                    Label("Показать все", systemImage: "scope")
+                    Label(L("map_show_all"), systemImage: "scope")
                         .font(.caption.weight(.medium))
                 }
                 .buttonStyle(.bordered)
-                .help("Вписать все узлы с позициями в вид")
+                .help(L("map_show_all_help"))
                 .disabled(positionedNodes.isEmpty)
                 // Экспорт позиций нод (0.13.0 §3): GPX/KML для полевых
                 // сценариев (порт Android MapScreen «📤 Позиции»)
                 Menu {
-                    Button("GPX (маршрутные точки)") { exportPositions(.gpx) }
+                    Button(L("map_export_gpx")) { exportPositions(.gpx) }
                     Button("KML (Google Earth)") { exportPositions(.kml) }
                 } label: {
-                    Label("Экспорт позиций", systemImage: "square.and.arrow.up")
+                    Label(L("export_positions"), systemImage: "square.and.arrow.up")
                         .font(.caption.weight(.medium))
                 }
-                .help("Экспорт позиций нод с координатами (GPX/KML)")
+                .help(L("export_positions_help"))
                 .disabled(allPositionedNodes.isEmpty)
             }
             .padding(10)
@@ -332,10 +332,10 @@ struct MapView: View {
         .overlay(alignment: .topLeading) {
             if positionedNodes.isEmpty {
                 Text(heardOnly
-                     ? "Нет нод, слышанных за последний час"
+                     ? L("map_empty_heard")
                      : (session.state == .connected || session.state == .connecting
-                        ? "Узлы появятся здесь, как только рация услышит ноды с GPS-позицией"
-                        : "Подключитесь к рации — карта заполнится позициями узлов"))
+                        ? L("map_empty_connected")
+                        : L("map_empty_disconnected")))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .padding(10)
@@ -356,7 +356,7 @@ struct MapView: View {
                     .padding(12)
             }
         }
-        .alert("Ошибка экспорта", isPresented: Binding(
+        .alert(Text(L("export_error_title")), isPresented: Binding(
             get: { exportError != nil },
             set: { if !$0 { exportError = nil } }
         )) {
@@ -730,7 +730,7 @@ private struct MeshMapView: NSViewRepresentable {
                 view.annotation = cluster
                 view.image = MapMarkerRenderer.clusterImage(count: cluster.group.members.count)
                 // Метка доступности (иначе аннотации — безымянные AXImage)
-                view.setAccessibilityLabel("Кластер: \(cluster.group.members.count) нод")
+                view.setAccessibilityLabel(L("map_cluster_label", cluster.group.members.count))
                 return view
             }
             if annotation is FocusPointAnnotation {
@@ -740,7 +740,7 @@ private struct MeshMapView: NSViewRepresentable {
                     ?? FocusMarkerView(annotation: annotation, reuseIdentifier: id)
                 view.annotation = annotation
                 view.image = MapMarkerRenderer.focusImage()
-                view.setAccessibilityLabel("Геопозиция")
+                view.setAccessibilityLabel(L("map_focus_label"))
                 return view
             }
             if let node = annotation as? NodeAnnotation {
@@ -863,7 +863,7 @@ private final class ClusterAnnotation: NSObject, MKAnnotation {
     var coordinate: CLLocationCoordinate2D {
         CLLocationCoordinate2D(latitude: group.centroidLat, longitude: group.centroidLon)
     }
-    var title: String? { "Кластер: \(group.members.count) нод" }
+    var title: String? { L("map_cluster_label", group.members.count) }
     init(group: MapClustering.Group) {
         self.group = group
     }
@@ -871,7 +871,7 @@ private final class ClusterAnnotation: NSObject, MKAnnotation {
 
 private final class FocusPointAnnotation: NSObject, MKAnnotation {
     var coordinate: CLLocationCoordinate2D
-    var title: String? { "Геопозиция" }
+    var title: String? { L("map_focus_label") }
     init(coordinate: CLLocationCoordinate2D) {
         self.coordinate = coordinate
     }
@@ -1061,7 +1061,7 @@ private enum MapMarkerRenderer {
     /// Точка геопозиции: красный пин (SF Symbol) + подпись «Геопозиция»
     /// в капсуле (паритет с SwiftUI-версией: mappin.circle.fill + Capsule).
     static func focusImage() -> NSImage {
-        let label = "Геопозиция"
+        let label = L("map_focus_label")
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11, weight: .medium),
             .foregroundColor: NSColor.white,
@@ -1076,7 +1076,7 @@ private enum MapMarkerRenderer {
         return NSImage(size: NSSize(width: width, height: height), flipped: true) { _ in
             let cx = width / 2
             if let symbol = NSImage(systemSymbolName: "mappin.circle.fill",
-                                    accessibilityDescription: "Геопозиция")?
+                                    accessibilityDescription: L("map_focus_label"))?
                 .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: pinSize,
                                                                       weight: .regular)),
                symbol.isTemplate {
@@ -1122,7 +1122,7 @@ fileprivate struct NodeBalloonCard: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Закрыть")
+                .help(L("common_close"))
             }
             if let meshNode {
                 Text(meshNode.nodeIDString)
@@ -1134,7 +1134,7 @@ fileprivate struct NodeBalloonCard: View {
                 }
                 // Хопы до ноды (NodeInfo.hops_away; 0 — слышим напрямую)
                 if let hops = meshNode.hopsAway {
-                    Label("\(hops) хоп.",
+                    Label(hops == 1 ? L("chat_hops_one", hops) : L("chat_hops_many", hops),
                           systemImage: "point.3.connected.trianglepath.dotted")
                         .font(.caption)
                 }
@@ -1146,7 +1146,7 @@ fileprivate struct NodeBalloonCard: View {
                 }
             }
             Button(action: onOpenChat) {
-                Label("Открыть чат", systemImage: "bubble.left")
+                Label(L("map_open_chat"), systemImage: "bubble.left")
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)

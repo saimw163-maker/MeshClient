@@ -14,18 +14,18 @@ struct CannedMessagesPicker: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Быстрые сообщения")
+            Text(L("canned_title"))
                 .font(.headline)
             if session.cannedMessagesBusy {
                 HStack(spacing: 8) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Загрузка с рации…")
+                    Text(L("canned_loading"))
                         .foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 8)
             } else if session.cannedMessages.isEmpty {
-                Text("Заготовки не заданы — добавьте их в настройках устройства (секция «Быстрые сообщения»)")
+                Text(L("canned_empty_add_hint"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: 280, alignment: .leading)

@@ -12,17 +12,17 @@ struct DeviceView: View {
     private var stateText: String {
         switch session.state {
         case .connected:
-            return session.configReady ? "Подключено, готово к работе" : "Подключено, загрузка конфигурации…"
+            return session.configReady ? L("device_state_ready") : L("device_state_config_loading")
         case .connecting:
-            return "Подключение…"
+            return L("device_state_connecting")
         case .scanning:
-            return "Поиск устройств…"
+            return L("device_state_scanning")
         case .disconnected:
-            return "Соединение потеряно"
+            return L("device_state_disconnected")
         case .off:
-            return "Bluetooth выключен или недоступен"
+            return L("device_state_bt_off")
         case .poweredOn:
-            return "Bluetooth включён, устройство не подключено"
+            return L("device_state_bt_on")
         }
     }
 
@@ -50,21 +50,21 @@ struct DeviceView: View {
 
                 Grid(horizontalSpacing: 14, verticalSpacing: 6) {
                     if let num = device.nodeNum {
-                        infoRow("ID узла", String(format: "!%08x  (%u)", num, num))
+                        infoRow(L("node_card_id"), String(format: "!%08x  (%u)", num, num))
                     }
                     if let fw = device.firmwareVersion {
-                        infoRow("Прошивка", fw)
+                        infoRow(L("device_firmware"), fw)
                     }
                     if let edition = device.firmwareEdition {
-                        infoRow("Выпуск прошивки", edition)
+                        infoRow(L("device_firmware_edition"), edition)
                     }
                     if let mode = device.pairingModeText {
                         GridRow {
-                            Text("Спаривание Bluetooth").foregroundStyle(.secondary)
+                            Text(L("device_bt_pairing")).foregroundStyle(.secondary)
                             HStack(spacing: 6) {
                                 Text(mode)
                                 if device.pairingIsOpen {
-                                    Text("открытый API")
+                                    Text(L("device_open_api"))
                                         .font(.caption2)
                                         .foregroundStyle(.orange)
                                         .padding(.horizontal, 4)
@@ -74,17 +74,17 @@ struct DeviceView: View {
                         }
                     }
                     if let reboots = device.rebootCount {
-                        infoRow("Перезагрузок", "\(reboots)")
+                        infoRow(L("device_reboots"), "\(reboots)")
                     }
                     if let nodedb = device.nodedbCount {
-                        infoRow("Узлов в базе рации", "\(nodedb)")
+                        infoRow(L("device_nodedb_count"), "\(nodedb)")
                     }
                     if let deviceID = device.deviceID, !deviceID.isEmpty {
                         infoRow("Device ID", deviceID)
                     }
                     if let connectedAt = device.connectedAt {
                         GridRow {
-                            Text("Соединено с").foregroundStyle(.secondary)
+                            Text(L("device_connected_at")).foregroundStyle(.secondary)
                             Text(connectedAt.formatted(date: .abbreviated, time: .shortened))
                         }
                     }
@@ -100,13 +100,13 @@ struct DeviceView: View {
                    let myNode = session.nodes[session.myNodeNum],
                    TelemetryInfoGrid.hasData(myNode) {
                     Divider()
-                    Text("Телеметрия")
+                    Text(L("node_card_telemetry_label"))
                         .font(.headline)
                     TelemetryInfoGrid(node: myNode)
                 }
 
                 if session.state != .connected {
-                    Text("Подключитесь к рации, чтобы увидеть больше информации.")
+                    Text(L("device_more_info_hint"))
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
@@ -120,9 +120,9 @@ struct DeviceView: View {
             Button {
                 showSettings = true
             } label: {
-                Label("Настройки устройства", systemImage: "gearshape")
+                Label(L("device_settings_nav_title"), systemImage: "gearshape")
             }
-            .help("Имя узла, Bluetooth, LoRa")
+            .help(L("device_settings_entry_help"))
             .disabled(session.state != .connected || !session.configReady)
         }
         .sheet(isPresented: $showSettings) {
@@ -134,10 +134,10 @@ struct DeviceView: View {
     private func loraSummary() -> String? {
         guard let lora = session.loraInfo else { return nil }
         let region = DeviceSettingsView.regionOptions
-            .first { $0.0 == lora.regionRaw }?.1 ?? "код \(lora.regionRaw)"
+            .first { $0.0 == lora.regionRaw }?.1 ?? L("device_code_fallback", lora.regionRaw)
         let preset = DeviceSettingsView.presetOptions
-            .first { $0.0 == lora.modemPresetRaw }?.1 ?? "код \(lora.modemPresetRaw)"
-        return "регион: \(region); preset: \(preset); hop limit: \(lora.hopLimit)"
+            .first { $0.0 == lora.modemPresetRaw }?.1 ?? L("device_code_fallback", lora.modemPresetRaw)
+        return L("device_lora_summary", region, preset, lora.hopLimit)
     }
 
     private func infoRow(_ title: String, _ value: String) -> some View {
