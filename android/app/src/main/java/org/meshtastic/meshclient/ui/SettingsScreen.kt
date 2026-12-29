@@ -41,6 +41,8 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import org.meshtastic.meshclient.R
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -115,6 +117,7 @@ fun SettingsScreen(version: Int) {
         // она перечитывает свежие данные сессии.
         ConnectionSection(service, session, ble, version)
         AppearanceSection(version)
+        LanguageSection()
         DeviceInfoSection(session, version)
         OwnerSection(session, version)
         CannedMessagesSection(session, version)
@@ -1702,6 +1705,60 @@ private fun AppearanceSection(version: Int) {
         Spacer(Modifier.height(4.dp))
         Text(
             "«Система» — как в настройках телефона",
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.outline,
+        )
+    }
+}
+
+// ---- Секция: язык ----
+
+/**
+ * Выбор языка UI (0.16.0 §3; зеркало macOS L10n.Preference): Системный /
+ * Русский / English. Выбор сохраняется (LanguageStore → SharedPreferences)
+ * и применяется через пересоздание Activity (обёртка локали —
+ * attachBaseContext). Названия языков пишутся на своём языке (стандартная
+ * практика — пользователь находит свой язык независимо от текущего языка
+ * UI). Ключи — strings.xml (дефолт ru + values-en en).
+ */
+@Composable
+private fun LanguageSection() {
+    val context = LocalContext.current
+    val current = LanguageStore.get(context)
+    SectionCard(stringResource(R.string.settings_language_title)) {
+        Text(stringResource(R.string.settings_language_title), fontSize = 13.sp,
+             color = MaterialTheme.colorScheme.secondary)
+        Spacer(Modifier.height(4.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            val options = listOf(
+                "" to stringResource(R.string.settings_language_system),
+                "ru" to "Русский",
+                "en" to "English",
+            )
+            options.forEach { (value, label) ->
+                val selected = current == value
+                OutlinedButton(
+                    onClick = {
+                        LanguageStore.set(context, value)
+                        LanguageStore.recreate(context)
+                    },
+                    modifier = Modifier.weight(1f),
+                    border = BorderStroke(
+                        width = if (selected) 2.dp else 1.dp,
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.outlineVariant
+                        },
+                    ),
+                ) {
+                    Text(label, fontSize = 12.sp)
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text(
+            stringResource(R.string.settings_language_caption),
             fontSize = 11.sp,
             color = MaterialTheme.colorScheme.outline,
         )

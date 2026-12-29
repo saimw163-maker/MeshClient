@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Локализация UI (0.16.0 §3; дизайн — docs/analysis/12-localization-design-0.16.0.md).
+     Дефолт — РУССКИЙ (текущее поведение сохранено); values-en/strings.xml —
+     английский. Имена ключей совпадают с таблицей macOS L10n (конвенция
+     паритета). Данные с рации (имена нод/каналов, сообщения) не
+     локализуемы. -->
+<resources>
+    <!-- Настройки → «Язык» (инфраструктура, seed) -->
+    <string name="settings_language_title">Язык</string>
+    <string name="settings_language_system">Системный</string>
+    <string name="settings_language_caption">Перевод интерфейса применяется мгновенно; «Системный» следует языку устройства.</string>
+</resources>

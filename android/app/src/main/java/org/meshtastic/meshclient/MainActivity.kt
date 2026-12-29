@@ -8,6 +8,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import org.meshtastic.meshclient.ui.AppThemeStore
+import org.meshtastic.meshclient.ui.LanguageStore
 import org.meshtastic.meshclient.ui.MeshClientApp
 import org.meshtastic.meshclient.ui.MeshClientTheme
 
@@ -18,6 +19,13 @@ import org.meshtastic.meshclient.ui.MeshClientTheme
  * убита/пересоздана, соединение и история сохраняются.
  */
 class MainActivity : ComponentActivity() {
+
+    // Локализация (0.16.0 §3): обёртка контекста с выбранным языком
+    // (LanguageStore); "" (системный) — как есть. Применняется до первой
+    // композиции (stringResource резолвится из ресурсов контекста).
+    override fun attachBaseContext(newBase: Context) {
+        super.attachBaseContext(LanguageStore.wrap(newBase))
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

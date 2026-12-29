@@ -16,6 +16,8 @@ struct MeshClientApp: App {
                 .environmentObject(session)
                 .frame(minWidth: 760, minHeight: 480)
                 .preferredColorScheme(appTheme.colorScheme)
+                // Локализация (0.16.0 §3): смена языка — полный rebuild UI
+                .id(L10n.rootIdentifier)
                 .onAppear { session.start() }
         }
         .windowStyle(.titleBar)
@@ -26,13 +28,13 @@ struct MeshClientApp: App {
             // сломана (действие возвращает true, но окно НЕ открывается —
             // проверено зондом на 27.2.1); openWindow(id:) — рабочий публичный API
             CommandGroup(after: .appInfo) {
-                Button("Настройки…") {
+                Button(L("menu_settings")) {
                     openWindow(id: "app-settings")
                 }
                 .keyboardShortcut(",", modifiers: .command)
                 // «Справка» — всегда доступна из главного меню (строки меню
                 // macOS), не зависит от окна настроек
-                Button("Справка") {
+                Button(L("menu_help")) {
                     openWindow(id: "help")
                 }
             }
@@ -41,16 +43,18 @@ struct MeshClientApp: App {
         // Окно настроек приложения: внешний вид/тема. Открывается палитрой
         // в тулбаре и командой меню (⌘,). preferredColorScheme не применяем:
         // окно настроек следует системной теме, главное окно — выбранной.
-        Window("Настройки", id: "app-settings") {
+        Window(L("window_settings"), id: "app-settings") {
             SettingsView()
                 .environmentObject(session)
+                .id(L10n.rootIdentifier)
         }
         .windowResizability(.contentSize)
 
         // Окно справки: «MeshClient → Справка» в строке меню. Кнопка
         // «Готово» не нужна — окно закрывается штатно (⌘W/красная кнопка).
-        Window("Справка", id: "help") {
+        Window(L("window_help"), id: "help") {
             HelpView(showsDoneButton: false)
+                .id(L10n.rootIdentifier)
         }
         .windowResizability(.contentSize)
     }

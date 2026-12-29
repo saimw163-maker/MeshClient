@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- English UI (0.16.0 §3). Key names mirror values/strings.xml (default — ru)
+     and the macOS L10n table; the compiler checks locale compositions —
+     missing/extra keys fail the build (free parity gate). -->
+<resources>
+    <string name="settings_language_title">Language</string>
+    <string name="settings_language_system">System</string>
+    <string name="settings_language_caption">Interface language applies instantly; "System" follows the device language.</string>
+</resources>

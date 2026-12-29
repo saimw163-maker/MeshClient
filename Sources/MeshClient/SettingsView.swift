@@ -35,6 +35,10 @@ enum AppTheme: String, CaseIterable, Identifiable {
 struct SettingsView: View {
     @EnvironmentObject var session: MeshSession
     @AppStorage("appTheme") private var appTheme: AppTheme = .system
+    /// Локализация (0.16.0 §3): выбор языка — зеркало Android
+    /// Настройки → «Язык» (SharedPreferences); изменение применяется
+    /// мгновенно (rebuild корневого вью через .id(L10n.rootIdentifier))
+    @State private var languagePref = L10n.preference
     @State private var showDiagnostics = false
     @State private var showHelp = false
     /// Ошибка экспорта истории (alert; текст — в exportErrorMessage)
@@ -43,6 +47,23 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            Section(L("settings_language_title")) {
+                Picker(L("settings_language_title"), selection: $languagePref) {
+                    ForEach(L10n.Preference.allCases, id: \.self) { pref in
+                        Text(languageLabel(pref)).tag(pref)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: languagePref) { _, newValue in
+                    L10n.preference = newValue
+                }
+
+                Text(L("settings_language_caption"))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             Section("Внешний вид") {
                 Picker("Тема", selection: $appTheme) {
                     ForEach(AppTheme.allCases) { theme in
@@ -169,6 +190,21 @@ struct SettingsView: View {
             Button("ОК", role: .cancel) {}
         } message: {
             Text(exportErrorMessage)
+        }
+    }
+}
+
+// MARK: - Локализация (0.16.0 §3)
+
+extension SettingsView {
+    /// Метка в пикере: «Системный» локализуется; названия языков пишутся
+    /// на своём языке (стандартная практика — пользователь должен найти
+    /// свой язык в списке независимо от текущего языка UI)
+    private func languageLabel(_ pref: L10n.Preference) -> String {
+        switch pref {
+        case .system: return L("settings_language_system")
+        case .ru: return "Русский"
+        case .en: return "English"
         }
     }
 }
