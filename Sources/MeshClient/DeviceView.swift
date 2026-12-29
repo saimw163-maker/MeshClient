@@ -114,7 +114,8 @@ struct DeviceView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(20)
         }
-        .navigationTitle("Устройство")
+        // Без navigationTitle: заголовок окна держит ContentView.windowTitle
+        // («MeshClient <версия> · <место>», 0.15.0) — внутренний перекрывал бы его
         .toolbar {
             Button {
                 showSettings = true

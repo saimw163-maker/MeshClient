@@ -223,7 +223,8 @@ struct ChatView: View {
             inputBar
         }
         .background(TelegramPatternBackground())
-        .navigationTitle(node?.displayName ?? String(format: "!%08x", nodeNum))
+        // Без navigationTitle: заголовок окна держит ContentView.windowTitle
+        // («MeshClient <версия> · <место>», 0.15.0) — внутренний перекрывал бы его
         .navigationSubtitle(node?.userID ?? "")
         .onAppear { inputFocused = true }
         .sheet(item: $forwardTarget) { message in

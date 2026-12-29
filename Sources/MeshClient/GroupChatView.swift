@@ -123,7 +123,8 @@ struct GroupChatView: View {
             inputBar
         }
         .background(TelegramPatternBackground())
-        .navigationTitle(channelName)
+        // Без navigationTitle: заголовок окна держит ContentView.windowTitle
+        // («MeshClient <версия> · <место>», 0.15.0) — внутренний перекрывал бы его
         .navigationSubtitle("Групповой чат · все участники канала \(channelIndex)")
         .onAppear { inputFocused = true }
         .toolbar {

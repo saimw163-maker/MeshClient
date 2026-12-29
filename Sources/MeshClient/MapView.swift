@@ -285,7 +285,8 @@ struct MapView: View {
             allNodeCoords: allNodeCoords,
             centerRequest: centerRequest,
         )
-        .navigationTitle("Карта")
+        // Без navigationTitle: заголовок окна держит ContentView.windowTitle
+        // («MeshClient <версия> · <место>», 0.15.0) — внутренний перекрывал бы его
         .navigationSubtitle(heardOnly
                             ? "Нод в эфире (за час): \(positionedNodes.count)"
                             : (positionedNodes.isEmpty
