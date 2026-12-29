@@ -7,6 +7,12 @@ struct MeshClientApp: App {
     /// Внешний вид: Настройки → «Внешний вид» (⌘,); зеркало Android
     /// AppThemeStore (SharedPreferences ↔ UserDefaults)
     @AppStorage("appTheme") private var appTheme: AppTheme = .system
+    /// Локализация (0.16.0 §3): наблюдение ключа языка — L10n.preference
+    /// пишет UserDefaults; @AppStorage (как appTheme выше) отслеживает
+    /// изменения → пересчёт body → перечитывание .id(rootIdentifier)
+    /// (полный rebuild окон). Значение читает L10n; поле нужно только
+    /// для observable-триггера (иначе смена языка не перестраивает UI)
+    @AppStorage("appLanguage") private var appLanguageRaw: String = ""
     /// Открытие окна настроек (команда меню ⌘, и кнопка-слайдеры в тулбаре)
     @Environment(\.openWindow) private var openWindow
 
