@@ -2072,6 +2072,11 @@ public final class MeshSession: ObservableObject {
         guard kind == .remove else { return } // остальные уже в оптимистичном состоянии
         nodes.removeValue(forKey: nodeNum)
         conversations.removeValue(forKey: nodeNum)
+        // Инкрементальная запись (0.16.0 §1): строки чата стираются явно —
+        // полная замена больше не сотрёт их (иначе история переживёт в БД
+        // и вернётся при следующем load(), вопреки документации removeNode)
+        store.deleteConversationRows(convKey: "node:\(nodeNum)")
+        messageCursors.removeValue(forKey: "node:\(nodeNum)")
         persist()
     }
 

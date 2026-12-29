@@ -123,8 +123,13 @@ struct GroupChatView: View {
                     .padding(12)
                 }
                 .defaultScrollAnchor(.bottom)
-                .onChange(of: messages.count) {
-                    // Автопрокрутка вниз — только вне режима поиска
+                .onChange(of: messages.last?.id) {
+                    // Пагинация истории (0.16.0): флаг кнопки обновляется на
+                    // новое сообщение / смену чата / очистку (last → nil)
+                    hasMoreHistory = session.hasMoreHistory(channelIndex: channelIndex)
+                    // Автопрокрутка вниз — только вне режима поиска; триггер —
+                    // id последнего сообщения: подгрузка более старых (пагинация,
+                    // вставка в начало) не «дёргает» вид вниз
                     guard searchText.isEmpty else { return }
                     if let last = messages.last {
                         proxy.scrollTo(last.id, anchor: .bottom)
@@ -144,7 +149,12 @@ struct GroupChatView: View {
         // Без navigationTitle: заголовок окна держит ContentView.windowTitle
         // («MeshClient <версия> · <место>», 0.15.0) — внутренний перекрывал бы его
         .navigationSubtitle("Групповой чат · все участники канала \(channelIndex)")
-        .onAppear { inputFocused = true }
+        .onAppear {
+            inputFocused = true
+            // Пагинация истории (0.16.0): начальное значение флага кнопки
+            // «Загрузить более старые» (окно load() + курсоры)
+            hasMoreHistory = session.hasMoreHistory(channelIndex: channelIndex)
+        }
         .toolbar {
             Button {
                 showSearch.toggle()

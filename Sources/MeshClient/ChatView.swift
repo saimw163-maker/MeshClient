@@ -197,8 +197,13 @@ struct ChatView: View {
                 }
                 .onPreferenceChange(ChatViewportBottomYKey.self) { viewportBottomY = $0 }
                 .defaultScrollAnchor(.bottom)
-                .onChange(of: messages.count) {
-                    // Автопрокрутка вниз — только вне режима поиска
+                .onChange(of: messages.last?.id) {
+                    // Пагинация истории (0.16.0): флаг кнопки обновляется на
+                    // новое сообщение / смену чата / очистку (last → nil)
+                    hasMoreHistory = session.hasMoreHistory(nodeNum: nodeNum)
+                    // Автопрокрутка вниз — только вне режима поиска; триггер —
+                    // id последнего сообщения: подгрузка более старых (пагинация,
+                    // вставка в начало) не «дёргает» вид вниз
                     guard searchText.isEmpty else { return }
                     if let last = messages.last {
                         proxy.scrollTo(last.id, anchor: .bottom)
@@ -244,7 +249,12 @@ struct ChatView: View {
         // Без navigationTitle: заголовок окна держит ContentView.windowTitle
         // («MeshClient <версия> · <место>», 0.15.0) — внутренний перекрывал бы его
         .navigationSubtitle(node?.userID ?? "")
-        .onAppear { inputFocused = true }
+        .onAppear {
+            inputFocused = true
+            // Пагинация истории (0.16.0): начальное значение флага кнопки
+            // «Загрузить более старые» (окно load() + курсоры)
+            hasMoreHistory = session.hasMoreHistory(nodeNum: nodeNum)
+        }
         .sheet(item: $forwardTarget) { message in
             ForwardSheet(message: message)
                 .environmentObject(session)
