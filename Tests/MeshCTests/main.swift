@@ -3440,14 +3440,20 @@ func testTelemetryTrendsParityVectors() {
     let empty = TelemetryTrends.series(samples: [])
     check(empty.battery.isEmpty && empty.voltage.isEmpty && empty.temperature.isEmpty,
           "trends: пусто — пустые серии")
-    // Вход свежие-первыми → серии старая→новая; поля без данных пропущены
+    // Вход свежие-первыми → серии старая→новая; поля без данных пропущены;
+    // спец-значения батареи (101 = USB, 1001 = неизвестно) исключены —
+    // только реальные проценты 0...100 (граница 100 включительно)
     let series = TelemetryTrends.series(samples: [
+        s(500, battery: 101),
+        s(400, battery: 100),
         s(300, battery: 80, temperature: 21.0),
         s(200, battery: 85, voltage: 4.1),
         s(100, voltage: 4.2, temperature: 20.5),
+        s(50, battery: 1001),
     ])
-    check(series.battery.map { $0.ts } == [200, 300], "trends: батарея — сортировка по ts")
-    check(series.battery.map { $0.value } == [85.0, 80.0], "trends: батарея — значения")
+    check(series.battery.map { $0.ts } == [200, 300, 400], "trends: батарея — сортировка по ts")
+    check(series.battery.map { $0.value } == [85.0, 80.0, 100.0], "trends: батарея — значения")
+    check(series.battery.count == 3, "trends: батарея — спец-значения 101/1001 исключены")
     check(series.voltage.map { $0.ts } == [100, 200], "trends: напряжение — ts")
     check(series.temperature.map { $0.value } == [20.5, 21.0], "trends: температура — значения")
     // Форматирование (паритет строк на обеих платформах)

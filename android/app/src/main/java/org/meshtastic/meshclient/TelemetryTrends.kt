@@ -24,7 +24,10 @@ object TelemetryTrends {
      * Серии батарея/напряжение/температура. battery — DeviceMetrics
      * .battery_level (%), voltage — DeviceMetrics.voltage (V), temperature —
      * EnvironmentMetrics.temperature (°C). Сэмплы без поля пропускаются;
-     * серия без данных пуста (график скрывается).
+     * серия без данных пуста (график скрывается). Спец-значения батареи
+     * прошивки (101 = USB, 1001 = неизвестно) не попадают в серию — только
+     * реальные проценты 0...100 (конвенция алертов батареи; batteryText
+     * для спец-значений показывает «Питание USB»/«Неизвестно»).
      */
     fun series(samples: List<ChatStore.TelemetrySample>): Series {
         fun collect(pick: (ChatStore.TelemetrySample) -> Double?): List<Point> =
@@ -33,7 +36,7 @@ object TelemetryTrends {
                 Point(ts = s.ts.toLong(), value = v)
             }.sortedBy { it.ts }
         return Series(
-            battery = collect { it.battery?.toDouble() },
+            battery = collect { s -> s.battery?.takeIf { it <= 100u }?.toDouble() },
             voltage = collect { it.voltage },
             temperature = collect { it.temperature },
         )

@@ -19,6 +19,10 @@ public enum TelemetryTrends {
     /// battery — DeviceMetrics.battery_level (%), voltage — DeviceMetrics.voltage (V),
     /// temperature — EnvironmentMetrics.temperature (°C). Сэмплы без поля
     /// пропускаются; серия без данных пуста (график скрывается).
+    /// Спец-значения батареи прошивки (101 = USB, 1001 = неизвестно) не
+    /// попадают в серию — только реальные проценты 0...100 (конвенция
+    /// алертов батареи; batteryText для спец-значений показывает
+    /// «Питание USB»/«Неизвестно», а не проценты).
     public static func series(samples: [ChatStore.TelemetrySample])
         -> (battery: [TrendPoint], voltage: [TrendPoint], temperature: [TrendPoint]) {
         func collect(_ pick: (ChatStore.TelemetrySample) -> Double?) -> [TrendPoint] {
@@ -29,7 +33,7 @@ public enum TelemetryTrends {
             .sorted { $0.ts < $1.ts }
         }
         return (
-            battery: collect { $0.battery.map { Double($0) } },
+            battery: collect { $0.battery.flatMap { $0 <= 100 ? Double($0) : nil } },
             voltage: collect { $0.voltage },
             temperature: collect { $0.temperature }
         )
