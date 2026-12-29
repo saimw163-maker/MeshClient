@@ -8,12 +8,36 @@ struct ContentView: View {
 
     /// Заголовок окна: имя приложения + версия из Info.plist
     /// (CFBundleShortVersionString — make_app.sh пишет VERSION). В dev-сборке
-    /// без бандла версии нет — тогда просто «MeshClient».
+    /// без бандла версии нет — тогда просто «MeshClient». За версией — место
+    /// навигации (0.15.0 UI, паритет с Android «MeshClient <версия> ·
+    /// <где ты>»): имя ноды/канала или раздел.
     private var windowTitle: String {
+        let base: String
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String, !v.isEmpty {
-            return "MeshClient \(v)"
+            base = "MeshClient \(v)"
+        } else {
+            base = "MeshClient"
         }
-        return "MeshClient"
+        let place = selectionTitle
+        return place.isEmpty ? base : "\(base) · \(place)"
+    }
+
+    /// Место навигации в заголовке окна: имя ноды/канала (тот же формат,
+    /// что у шапки чата Android) или название раздела; пусто — заголовок
+    /// без суффикса.
+    private var selectionTitle: String {
+        switch session.selection {
+        case .node(let num):
+            return session.nodes[num]?.displayName ?? String(format: "!%08x", num)
+        case .channel(let idx):
+            return session.channels[idx]?.name ?? "Канал \(idx)"
+        case .device:
+            return "Устройство"
+        case .map:
+            return "Карта"
+        case .none:
+            return ""
+        }
     }
 
     var body: some View {
