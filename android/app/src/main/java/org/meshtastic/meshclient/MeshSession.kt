@@ -3651,8 +3651,14 @@ class MeshSession(
     private fun appendMessage(message: ChatMessage, nodeNum: UInt) {
         val list = conversations.getOrPut(nodeNum) { mutableListOf() }
         list.add(message)
-        if (list.size > 500) {
-            conversations[nodeNum] = list.takeLast(500).toMutableList()
+        // Кап памяти: с пагинацией (0.16.0 §1) список в памяти может превышать
+        // окно (пользователь грузит страницы) — трим не должен съедать
+        // загруженные сообщения: выпавший диапазон rowid'ов становится
+        // недостижим до рестарта (курсор не перепривязывается — ревью 30.12,
+        // P2-1). 5000 — страховка от патологических сессий, не рабочий лимит.
+        // Полный фикс (перепривязка курсора при триме) — беклог
+        if (list.size > 5000) {
+            conversations[nodeNum] = list.takeLast(5000).toMutableList()
         }
         persist()
     }
@@ -3660,8 +3666,9 @@ class MeshSession(
     private fun appendChannelMessage(message: ChatMessage, channel: Int) {
         val list = channelMessages.getOrPut(channel) { mutableListOf() }
         list.add(message)
-        if (list.size > 500) {
-            channelMessages[channel] = list.takeLast(500).toMutableList()
+        // Кап памяти — см. appendMessage (ревью 30.12, P2-1)
+        if (list.size > 5000) {
+            channelMessages[channel] = list.takeLast(5000).toMutableList()
         }
         persist()
     }

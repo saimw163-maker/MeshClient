@@ -3862,6 +3862,91 @@ runTest("ChatStore: миграция v6→v7 — бэкфилл msg_key + дед
     try testChatStoreHistoryPaginationMigrationV6toV7()
 }
 
+/// Round-trip даунгрейд-пути (ревью 30.12, P3-покрытие): старый билд
+/// (до-0.16.0) пишет строки без msg_key (NULL) в v7-БД; якорь user_version=1
+/// сбрасывает версию при открытии → v7-блок перемигрируется → бэкфилл
+/// заполняет ключи NULL-строк → deleteMessageRow работает по бэкфилленному
+/// ключу. На Android якоря нет (ступенчатые версии) — путь даунгрейда не
+/// перемигрируется; задокументировано в 14-code-review (редкий edge:
+/// понижение установки блокируется versionCode).
+func testChatStoreMsgKeyNullRoundTrip() throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("meshctests-nullkey-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let fileURL = tmpDir.appendingPathComponent("chats.json")
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+
+    let store = ChatStore(fileURL: fileURL)
+    let m1 = ChatMessage(packetID: 101, fromNode: 5, text: "обычное", date: date,
+                         isIncoming: true, status: .delivered, channelIndex: 0)
+    store.save(direct: [5: [m1]], channels: [:], reactions: [:], unread: [:], prefs: NodePrefs())
+    store.flushNow()
+
+    // Старый билд: сырой INSERT без msg_key (NULL) — БД уже v7
+    let dbPath = fileURL.deletingPathExtension().appendingPathExtension("db").path
+    var handle: OpaquePointer?
+    guard sqlite3_open(dbPath, &handle) == SQLITE_OK, let handle else {
+        check(false, "msg_key NULL: не удалось открыть БД для сырого INSERT")
+        return
+    }
+    defer { sqlite3_close(handle) }
+    let ddl = "INSERT INTO messages (conv_key, packet_id, from_node, text, date, is_incoming, status, channel_index) " +
+        "VALUES ('node:5', 202, 5, 'из старого билда', '2023-11-14T22:13:20Z', 1, 'delivered', 0)"
+    guard sqlite3_exec(handle, ddl, nil, nil, nil) == SQLITE_OK else {
+        check(false, "msg_key NULL: сырой INSERT не удался")
+        return
+    }
+
+    // Новый билд: load() → перемигрирует (якорь) → бэкфилл заполняет ключ
+    let reloaded = ChatStore(fileURL: fileURL).load()
+    check(reloaded.direct[5]?.count == 2, "msg_key NULL: бэкфилл — 2 сообщения (получено \(reloaded.direct[5]?.count ?? -1))")
+
+    // deleteMessageRow по бэкфилленному ключу (формула совпала)
+    let m2 = ChatMessage(packetID: 202, fromNode: 5, text: "из старого билда", date: date,
+                         isIncoming: true, status: .delivered, channelIndex: 0)
+    ChatStore(fileURL: fileURL).deleteMessageRow(convKey: "node:5", m2)
+    let after = ChatStore(fileURL: fileURL).load()
+    check(after.direct[5]?.count == 1 && after.direct[5]?.first?.text == "обычное",
+          "msg_key NULL: deleteMessageRow по бэкфилленному ключу")
+}
+runTest("ChatStore: msg_key NULL round-trip (даунгрейд-путь — строки старого билда)") {
+    try testChatStoreMsgKeyNullRoundTrip()
+}
+
+/// FTS-синхронность после INSERT OR REPLACE (ревью 30.12, P3-покрытие):
+/// REPLACE = delete+insert → ad/ai-триггеры держат external-content
+/// консистентным; поиск находит сообщение после обновления статуса, дублей
+/// нет. (FTS-тест удалений переключён с save-replace на deleteMessageRow —
+/// путь REPLACE ранее не проверялся.)
+func testChatStoreFtsAfterReplace() throws {
+    let tmpDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("meshctests-ftsq-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tmpDir) }
+    let store = ChatStore(fileURL: tmpDir.appendingPathComponent("chats.json"))
+    let date = Date(timeIntervalSince1970: 1_700_000_000)
+    var m = ChatMessage(packetID: 301, fromNode: 6, text: "mesh-статус-апдейт", date: date,
+                        isIncoming: false, status: .sending, channelIndex: 0)
+    store.save(direct: [6: [m]], channels: [:], reactions: [:], unread: [:], prefs: NodePrefs())
+    store.flushNow()
+    check(store.search("mesh-статус-апдейт").contains { $0.packetID == 301 },
+          "FTS REPLACE: найдено до обновления статуса")
+
+    // Обновление статуса: тот же msg_key → OR REPLACE (delete+insert)
+    m.status = .delivered
+    store.save(direct: [6: [m]], channels: [:], reactions: [:], unread: [:], prefs: NodePrefs())
+    store.flushNow()
+    check(store.search("mesh-статус-апдейт").contains { $0.packetID == 301 },
+          "FTS REPLACE: найдено после обновления статуса (триггеры синхронны)")
+    let reloaded = store.load()
+    check(reloaded.direct[6]?.count == 1, "FTS REPLACE: без дублей после OR REPLACE")
+    check(reloaded.direct[6]?.first?.status == .delivered, "FTS REPLACE: статус обновлён")
+}
+runTest("ChatStore: FTS-синхронность после INSERT OR REPLACE (обновление статуса)") {
+    try testChatStoreFtsAfterReplace()
+}
+
 // ---- Локализация UI (0.16.0 §3) ----
 // L10n: разрешение языка (ru/en/system), seed-ключи, fallback на ключ при
 // отсутствии записи, rootIdentifier для rebuild. Конвенция ключей —

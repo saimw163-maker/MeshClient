@@ -518,5 +518,6 @@ public enum L10n {
 /// Короткая форма: `L("chat_load_older")`.
 public func L(_ key: String) -> String { L10n.t(key) }
 
-/// Формат с аргументами (printf-стиль): `L("chat_oversized", byteCount)`.
+/// Формат с аргументами (printf-стиль): `L("alerts_battery_threshold", threshold)`
+/// (`%ld` — Int; спеки сверяются с типами аргументов на вызовах).
 public func L(_ key: String, _ args: CVarArg...) -> String { L10n.t(key, args) }

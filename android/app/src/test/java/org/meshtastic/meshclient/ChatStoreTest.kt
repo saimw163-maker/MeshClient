@@ -419,6 +419,34 @@ class ChatStoreTest {
         assertTrue(store.search("mesh-сеть").isEmpty())
     }
 
+    /// FTS-синхронность после INSERT OR REPLACE (ревью 30.12, P3-покрытие):
+    /// REPLACE = delete+insert → ad/ai-триггеры держат external-content
+    /// консистентным; поиск находит сообщение после обновления статуса,
+    /// дублей нет (зеркало macOS testChatStoreFtsAfterReplace).
+    @Test
+    fun testFtsAfterReplace() {
+        val file = File(tempDir.root, "chats.json")
+        val store = jdbcChatStore(file)
+        val date = Date(1700000000_000L)
+        var m = ChatMessage(packetID = 301u, fromNode = 6u, text = "mesh-status-update",
+            date = date, isIncoming = false, status = MessageStatus.Sending)
+        val archive = ChatStore.Archive()
+        archive.direct[6u] = mutableListOf(m)
+        store.save(archive)
+        assertTrue("FTS REPLACE: найдено до обновления статуса",
+            store.search("mesh-status-update").any { it.packetID == 301u })
+
+        // Обновление статуса: тот же msg_key → OR REPLACE (delete+insert)
+        m = m.copy(status = MessageStatus.Delivered)
+        archive.direct[6u] = mutableListOf(m)
+        store.save(archive)
+        assertTrue("FTS REPLACE: найдено после обновления статуса (триггеры синхронны)",
+            store.search("mesh-status-update").any { it.packetID == 301u })
+        val reloaded = store.load()
+        assertEquals(1, reloaded.direct[6u]?.size)
+        assertEquals(MessageStatus.Delivered, reloaded.direct[6u]?.first()?.status)
+    }
+
     // ---- Персист телеметрии (0.13.0 §5) ----
 
     @Test

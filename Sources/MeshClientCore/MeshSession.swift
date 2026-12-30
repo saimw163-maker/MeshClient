@@ -3782,8 +3782,15 @@ public final class MeshSession: ObservableObject {
     /// Добавить сообщение в личный чат
     private func appendMessage(_ message: ChatMessage, to nodeNum: UInt32) {
         conversations[nodeNum, default: []].append(message)
-        if conversations[nodeNum]!.count > 500 {
-            conversations[nodeNum] = Array(conversations[nodeNum]!.suffix(500))
+        // Кап памяти: с пагинацией (0.16.0 §1) список в памяти может превышать
+        // окно (пользователь грузит страницы) — трим не должен съедать
+        // загруженные сообщения: выпавший диапазон rowid'ов становится
+        // недостижим до рестарта (курсор не перепривязывается — ревью 30.12,
+        // P2-1). 5000 — страховка от патологических сессий (окно 50 + явные
+        // страницы + трафик), не рабочий лимит. Полный фикс (перепривязка
+        // курсора при триме — rowid на сообщение) — беклог
+        if conversations[nodeNum]!.count > 5000 {
+            conversations[nodeNum] = Array(conversations[nodeNum]!.suffix(5000))
         }
         persist()
     }
@@ -3791,8 +3798,9 @@ public final class MeshSession: ObservableObject {
     /// Добавить сообщение в групповой чат канала
     private func appendChannelMessage(_ message: ChatMessage, channel: Int32) {
         channelMessages[channel, default: []].append(message)
-        if channelMessages[channel]!.count > 500 {
-            channelMessages[channel] = Array(channelMessages[channel]!.suffix(500))
+        // Кап памяти — см. appendMessage (ревью 30.12, P2-1)
+        if channelMessages[channel]!.count > 5000 {
+            channelMessages[channel] = Array(channelMessages[channel]!.suffix(5000))
         }
         persist()
     }
