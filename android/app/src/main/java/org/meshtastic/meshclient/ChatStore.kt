@@ -191,14 +191,13 @@ class ChatStore(
      *  в main-потоке (ревью 0.11.0, finding 4). */
     private var schemaInstalled = false
 
-    /** Версия схемы — якорь для будущих ALTER TABLE-миграций
-     *  (PRAGMA user_version; ревью 0.11.0, finding 5).
-     *  v2 — FTS5-глобальный поиск (0.13.0 §4); v3 — персист телеметрии
-     *  (0.13.0 §5); v4 — конфигурация каналов без PSK (0.13.1);
-     *  v5 — heard-events: время ↔ активность видимых нод;
-     *  v6 — персист офлайн-очереди отправки (0.15.0 §3);
-     *  v7 — пагинация истории (0.16.0 §1): messages.msg_key. */
-    private val schemaVersion = 7
+    // Версии схемы (PRAGMA user_version; ревью 0.11.0, finding 5) — якорь
+    // для будущих ALTER TABLE-миграций; ступени ставит migrateIfNeeded:
+    // v2 — FTS5-глобальный поиск (0.13.0 §4); v3 — персист телеметрии
+    // (0.13.0 §5); v4 — конфигурация каналов без PSK (0.13.1);
+    // v5 — heard-events: время ↔ активность видимых нод;
+    // v6 — персист офлайн-очереди отправки (0.15.0 §3);
+    // v7 — пагинация истории (0.16.0 §1): messages.msg_key.
 
     private fun ensureSchema(): Boolean {
         if (schemaInstalled) return true
@@ -406,7 +405,7 @@ class ChatStore(
                     "ch2_current REAL, ch3_voltage REAL, ch3_current REAL)")
             backend.exec(
                 "CREATE INDEX IF NOT EXISTS idx_telemetry_node ON telemetry_samples(node_num, ts)")
-            // Версия ступени (не schemaVersion!): каждая миграция ставит свою
+            // Версия ступени: каждая миграция ставит свою
             // версию — иначе следующий блок (< 4) пропустился бы и таблица
             // channels не создалась бы (баг 25.12: 13 падений ChatStoreTest)
             backend.exec("PRAGMA user_version = 3")
@@ -457,10 +456,10 @@ class ChatStore(
             // Бэкфилл существующих строк со схлопыванием точных дублей
             // ключа (дубли доставки одного пакета в ту же секунду — UNIQUE
             // -индекс дубли не держит; хранится самая ранняя строка).
-            // ВАЖНО: миграции обязаны быть идемпотентны (якорь версии);
-            // ALTER не идемпотентен → гейт по наличию колонки (остальные
-            // шаги идемпотентны: WHERE msg_key IS NULL, IF NOT EXISTS,
-            // дедуп — no-op без дублей)
+            // ВАЖНО: ALTER не идемпотентен → гейт по наличию колонки
+            // (остальные шаги идемпотентны: WHERE msg_key IS NULL,
+            // IF NOT EXISTS, дедуп — no-op без дублей; повторный прогон
+            // блока при открытии безопасен — ревью 30.12)
             var hasMsgKey = false
             backend.query(
                 "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='msg_key'",
@@ -639,6 +638,7 @@ class ChatStore(
      *  последние сообщения, как окно load()). Использует idx_messages_conv
      *  (conv_key, id); порядок отображения не меняется (по возрастанию id). */
     fun messagesPage(convKey: String, beforeID: Long?, limit: Int = historyPageSize): MessagePage {
+        if (closed) return MessagePage(emptyList(), null, false)
         if (!ensureSchema()) return MessagePage(emptyList(), null, false)
         val cols = "conv_key, id, packet_id, from_node, text, date, is_incoming, " +
             "status, channel_index, reply_id, lat, lon, alt"
@@ -671,6 +671,7 @@ class ChatStore(
      *  старые» в UI; beforeID == null — нет). */
     fun hasMoreMessages(convKey: String, beforeID: Long?): Boolean {
         if (beforeID == null) return false
+        if (closed) return false
         if (!ensureSchema()) return false
         var found = false
         backend.query(
@@ -683,6 +684,7 @@ class ChatStore(
      *  потребители полной истории (0.16.0 §1: оконная загрузка сессии на
      *  полные выборки не влияет). */
     fun allMessages(convKey: String): List<ChatMessage> {
+        if (closed) return emptyList()
         if (!ensureSchema()) return emptyList()
         val msgs = mutableListOf<ChatMessage>()
         backend.query(

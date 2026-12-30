@@ -5,6 +5,7 @@ import android.os.Looper
 import org.meshtastic.meshc.MeshCBridge
 import java.io.File
 import java.util.Date
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 import kotlin.math.roundToInt
 
@@ -212,8 +213,11 @@ class MeshSession(
     private val unreadCounts = mutableMapOf<String, Int>()
     /** Курсоры пагинации истории (0.16.0 §1): conv_key → rowid самой старой
      *  загруженной строки (окно load() + страницы loadOlderMessages); не
-     *  персистятся — восстанавливаются из Archive.messageCursors */
-    private val messageCursors = mutableMapOf<String, Long>()
+     *  персистятся — восстанавливаются из Archive.messageCursors.
+     *  ConcurrentHashMap: UI-поток (hasMoreHistory/loadOlderPage) читает и
+     *  пишет карту concurrently с потоком пакетов (removeNode ACK — под
+     *  замком); обычная LinkedHashMap дала бы гонку (ревью 30.12, P3) */
+    private val messageCursors = ConcurrentHashMap<String, Long>()
     /** Настройки нод (персистятся + зеркалируются на рацию admin-операциями) */
     private val favoriteNodes = mutableSetOf<UInt>()
     private val ignoredNodes = mutableSetOf<UInt>()
@@ -2299,9 +2303,12 @@ class MeshSession(
     fun deleteMessage(message: ChatMessage, nodeNum: UInt) {
         synchronized(this) {
             val list = conversations[nodeNum] ?: return
-            val updated = list.filterNot { it.id == message.id }
-            if (updated.size == list.size) return
-            conversations[nodeNum] = updated.toMutableList()
+            // Точечное удаление: именно тапнутое сообщение (id включает
+            // fromNode+packetID+date); removeAll снёс бы и дубли доставки —
+            // паритет с macOS firstIndex (ревью 30.12, P3)
+            val idx = list.indexOfFirst { it.id == message.id }
+            if (idx < 0) return
+            conversations[nodeNum] = list.toMutableList().apply { removeAt(idx) }
             // Инкрементальная запись (0.16.0 §1): строка удаляется явно
             // (полная замена больше не стирает строки)
             store?.deleteMessageRow("node:$nodeNum", message)
@@ -2318,9 +2325,10 @@ class MeshSession(
     fun deleteMessage(message: ChatMessage, channelIndex: Int) {
         synchronized(this) {
             val list = channelMessages[channelIndex] ?: return
-            val updated = list.filterNot { it.id == message.id }
-            if (updated.size == list.size) return
-            channelMessages[channelIndex] = updated.toMutableList()
+            // Точечное удаление (см. deleteMessage(message, nodeNum))
+            val idx = list.indexOfFirst { it.id == message.id }
+            if (idx < 0) return
+            channelMessages[channelIndex] = list.toMutableList().apply { removeAt(idx) }
             // Инкрементальная запись (0.16.0 §1): строка удаляется явно
             store?.deleteMessageRow("chan:$channelIndex", message)
             reactions.remove(reactionStoreKey("chan:$channelIndex", message.packetID))

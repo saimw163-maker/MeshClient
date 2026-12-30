@@ -258,7 +258,7 @@ public enum L10n {
         "device_nodedb_count": (ru: "Узлов в базе рации", en: "Nodes in the radio database"),
         "device_connected_at": (ru: "Соединено с", en: "Connected since"),
         "device_more_info_hint": (ru: "Подключитесь к рации, чтобы увидеть больше информации.", en: "Connect to the radio to see more information."),
-        "device_code_fallback": (ru: "код %u", en: "code %u"),
+        "device_code_fallback": (ru: "код %d", en: "code %d"),
         "device_lora_summary": (ru: "регион: %@; preset: %@; hop limit: %u", en: "region: %@; preset: %@; hop limit: %u"),
 
         // — Настройки приложения —

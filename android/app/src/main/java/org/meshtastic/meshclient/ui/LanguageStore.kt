@@ -34,14 +34,6 @@ object LanguageStore {
             .apply()
     }
 
-    /** Разрешённый язык: "ru"/"en" ("" — язык устройства; прочие→ru). */
-    fun resolved(context: Context): String {
-        val pref = get(context)
-        if (pref == "ru" || pref == "en") return pref
-        val primary = Locale.getDefault().language.lowercase()
-        return if (primary == "en") "en" else "ru"
-    }
-
     /** Обёртка контекста с выбранной локалью (MainActivity.attachBaseContext;
      *  "" (системный) — базовый контекст как есть). */
     fun wrap(base: Context): Context {

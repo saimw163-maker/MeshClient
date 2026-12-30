@@ -362,9 +362,11 @@ private fun ChatScreenScaffold(
         messages.filter { it.text.contains(q, ignoreCase = true) }
     }
 
-    // Пагинация истории: актуализируем при появлении экрана (паритет с
-    // macOS — обновление при появлении чата)
-    LaunchedEffect(Unit) {
+    // Пагинация истории: актуализируем при появлении экрана И при смене
+    // последнего сообщения (новое/очистка — паритет с macOS onChange(last?.id);
+    // устаревший флаг после clearConversation самолечился тапом, но здесь
+    // мёртвая кнопка на пустом чате исключена — ревью 30.12, P3)
+    LaunchedEffect(messages.lastOrNull()?.id) {
         hasMoreHistory = hasMoreHistoryFor()
     }
 
